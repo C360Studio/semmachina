@@ -1,15 +1,17 @@
 schema: spec-driven
 
 # Project context shown to AI when creating artifacts. Full context lives in
-# openspec/project.md (Purpose + Product Boundary + Conventions) and CLAUDE.md.
+# openspec/project.md (Purpose + Product Boundary + Conventions) and AGENTS.md.
 context: |
-  SemMachina is a fiction-first AI RPG built framework-native on SemStreams
-  (github.com/c360studio/semstreams — Go 1.26+, NATS JetStream KV/ObjectStore;
-  pinned to latest v1.0.0-beta.*, retargeting v1 on release). SemMachina owns
-  game domain semantics (agentic personas, rule packs, game components,
-  lifecycle workflows); SemStreams owns the substrate. Read openspec/project.md
-  "Product Boundary" before scoping a change; the founding document is
-  docs/proposals/fiction-first-rpg.md.
+  SemMachina is a fiction-first AI RPG migrating off SemStreams (v1.0.0-beta.160)
+  onto SemEngine (github.com/c360studio/semengine — Go 1.26+, NATS JetStream
+  KV/ObjectStore). SemMachina owns game domain semantics (agentic personas, rule
+  packs, game components, lifecycle workflows); SemEngine owns the Tier 0/1
+  substrate and stays out of agentic runtime business. SemMachina owns its
+  narrow bounded persona execution on SemEngine or borrows selectively from
+  SemTeams where justified (legacy SemStreams code requires close audit before
+  porting). Read openspec/project.md "Product Boundary" and
+  docs/proposals/fiction-first-rpg.md before scoping a change.
 
   Design rules to reflect in every proposal/spec:
   - Agentic judges fiction, rules match structure, components execute work.
@@ -17,24 +19,31 @@ context: |
     a closed, rule-matchable vocabulary.
   - Facts vs requests: world facts → KV/ENTITY_STATES; player actions →
     JetStream; prose → ObjectStore with ref-triples.
-  - Substrate gaps are filed upstream as SemStreams engine asks, never
-    hand-rolled here (semdragon's migration arc is the cautionary tale).
+  - Tier 0/1 substrate gaps are filed upstream as SemEngine engine asks, never
+    hand-rolled here.
   - Seeded-deterministic dice; NPC decision/voice split; structurally capped
     NPC cascades; per-session cost governance via admission gate.
 
-  Role split (mirrors semstreams):
+  Role split:
   - openspec/specs/<capability>/spec.md = CURRENT TRUTH (Requirement +
     GIVEN/WHEN/THEN). Seed lazily when a change first touches a capability.
-  - openspec/changes/<id>/ = proposal + tasks + spec deltas; archive on
-    completion.
+  - openspec/changes/<id>/ = proposal + tasks + spec deltas (+ design.md on the
+    design track); archive on completion.
   - docs/adr/ = genuine decisions only (irreversible choices, cross-repo
     contracts). Mechanics live in the spec, not the ADR.
 
 # Per-artifact rules shown to AI when creating that artifact.
 rules:
   proposal:
-    - Always include a "## Non-goals" section (boundary discipline).
-    - Classify the work — game-repo (personas/rule packs/components/lifecycle)
-      vs SemStreams engine ask; engine asks are filed upstream, not built here.
+    - "Open with a '## Decisions you are making by approving' section: first the line 'Approving accepts the recommended option of each decision unless you name another.', then one bullet per decision saying in plain words what triggers it and what changes for the user, with no identifiers or constants."
+    - "Always include a '## Non-goals' section (boundary discipline) and classify work: game-repo vs SemEngine upstream ask."
+    - "Stay under 60 lines; task spec:check warns past the limit, and fails a change with a design.md whose proposal has no decision bullet."
+  design:
+    - "Write design.md only on the design track (.agents/protocol.md § 2 Clarify); a quick-track change has none."
+    - "Context is an inventory of file:line claims you opened in this session, not remembered; run git log -S before calling anything dead."
+    - "Each Decision names at least two options with cost, blast radius, and what each forecloses, marks the recommended one, plus the adopter seam: what a developer who never opened this file must know, and what happens if they do nothing."
+    - "Mark each Open Question that needs an owner ruling as such and name the recommended answer; a question that would change specs, approach, or tasks is resolved before tasks."
+    - "Each task in tasks.md carries its file:line premise and its acceptance check."
+    - "Stay under 120 lines; task spec:check warns past the limit."
   specs:
-    - Specs describe CURRENT behavior verified against code, not aspirations.
+    - "Specs describe CURRENT behavior verified against code, not aspirations."

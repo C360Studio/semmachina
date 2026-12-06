@@ -34,3 +34,8 @@ go.work.sum
 
 # task test writes its go test -json stream here
 .task-gotest*.json
+.ateam/
+.tools/
+.worktrees/
+.enjoy-logs/
+benchmarks/runs/

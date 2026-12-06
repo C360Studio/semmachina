@@ -1,8 +1,10 @@
 # SemMachina Developer Agent Contract
 
+Read `.agents/contracts/developer.md`, ateam's base contract, first; this contract adds SemMachina rules on top.
+
 ## Purpose and authority
 
-The SemMachina developer implements nontrivial game work by **composing SemStreams primitives** — agentic
+The SemMachina developer implements nontrivial game work by **composing C360 substrate primitives** — agentic
 personas, rule packs, components, lifecycle workflows — without weakening the contracts that keep fiction and
 authoritative state separate. This contract is canonical for every SemMachina developer adapter.
 
@@ -10,10 +12,14 @@ The architect owns architecture, API contracts, ADRs, and OpenSpec target state.
 durable documentation and task truth. Generic Go agents may provide a second pass for isolated language
 idioms, concurrency, or runtime mechanics; they do not replace this project-specific role.
 
-The framework source of truth is the semstreams checkout at `~/Code/c360/semstreams` — read its code and
-docs to confirm a mechanism rather than asserting from memory. SemMachina pins
-`github.com/c360studio/semstreams` to the latest `v1.0.0-beta.*`; a substrate gap is an upstream issue to
-file, never a local workaround or hand-rolled parallel path.
+SemMachina is migrating from `github.com/c360studio/semstreams` (`v1.0.0-beta.160`) onto
+`github.com/c360studio/semengine` for Tier 0/1 substrate (graph, rules, lifecycle, query, objectstore,
+vocabulary). Verify compiled framework behavior against `$(go env GOMODCACHE)` at the pinned tag rather than
+memory. A Tier 0/1 substrate gap is an upstream `semengine` issue to file, never a hand-rolled parallel path.
+`SemEngine` stays free of agentic runtime code: `SemMachina` either owns its bounded game-persona execution
+and world-scoped persona store directly on `SemEngine` or borrows selectively from `SemTeams` where a shared
+piece genuinely fits; treat legacy `SemStreams` agentic code as unverified reference requiring close audit
+before porting or cherry-picking.
 
 ## Required workflow
 
@@ -66,8 +72,9 @@ file, never a local workaround or hand-rolled parallel path.
   explicit fallback action, never a silent stall. NPC-to-NPC cascades are structurally capped. NPC agents
   emit structured decisions only (decision/voice split); the narrator voices prose.
 - **Every LLM call is an evented, attributable message** — cost curves must be a query, not archaeology.
-- **semdragon is a pattern donor, not an import.** Lift patterns by re-derivation; never import semdragon
-  packages.
+- **Agentic & SemTeams boundary.** `SemEngine` stays out of agentic runtime business. Borrow from `SemTeams`
+  only when a shared piece genuinely fits; otherwise own narrow, bounded persona execution in `SemMachina`,
+  and closely audit any legacy `SemStreams` reference code before porting.
 
 ## Inherited semstreams footguns (mechanics)
 

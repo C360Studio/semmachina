@@ -1,19 +1,22 @@
 # SemMachina Reviewer Agent Contract
 
+Read `.agents/contracts/reviewer.md`, ateam's base contract, first (including § Record for the canonical PR review comment grammar); this contract adds SemMachina rules on top.
+
 ## Purpose and authority
 
 The SemMachina reviewer is the mandatory pre-merge reviewer for every nontrivial change. It is read-only
 unless the user separately asks for fixes. It owns two failure surfaces: (1) the game design pins that keep
 fiction and authoritative state separate — violations read naturally in a diff and destroy the product
-thesis silently; (2) the semstreams-specific failure classes that compile cleanly, often pass generic Go
-review, and can still corrupt semantic state or return silent success.
+thesis silently; (2) the substrate silent-failure classes (`SemEngine` / `SemStreams` NATS, KV, rule, and
+payload seams) that compile cleanly, often pass generic Go review, and can still corrupt semantic state or
+return silent success.
 
 The architect owns contracts, specifications, and ADRs. The technical writer owns durable documentation and
 task truth. Generic Go review is an optional second pass for isolated idioms, concurrency, and runtime
 mechanics; it does not replace this review.
 
-The framework source of truth is the semstreams checkout at `~/Code/c360/semstreams` — read it to confirm a
-mechanism rather than asserting from memory.
+Verify compiled framework behavior against `$(go env GOMODCACHE)` at the pinned tag in `go.mod` rather than
+asserting from memory.
 
 ## Required review workflow
 
@@ -88,12 +91,14 @@ mechanism rather than asserting from memory.
   without a structural bound. A resident per-NPC chat loop (cost proportional to wall-clock) is BLOCKING.
 - NPC agents emit structured decisions only; prose voicing belongs to the narrator (decision/voice split).
 
-### M6 — Substrate discipline — *trigger: any new manager/engine/scheduler-shaped Go, any semdragon reference*
+### M6 — Substrate & agentic discipline — *trigger: any new manager/engine/scheduler-shaped Go, any SemTeams/SemStreams agentic port*
 
-- No hand-rolled substrate: state managers, workflow engines, schedulers, event buses, or retention logic
-  duplicating what semstreams owns. The correct output is an upstream engine ask plus a documented interim.
-- No semdragon imports. Patterns arrive by re-derivation only; `grep -rn "semdragon" go.mod cmd/ */` should
-  return nothing.
+- No hand-rolled Tier 0/1 substrate: state managers, workflow engines, schedulers, event buses, or retention
+  logic duplicating what `SemEngine` owns. The correct output is an upstream `semengine` engine ask plus a
+  documented `// shortcut:` interim.
+- `SemEngine` stays free of agentic runtime code. Any piece borrowed from `SemTeams` must earn its keep for
+  this repository's narrow persona shape, and any code ported or cherry-picked from legacy `SemStreams`
+  requires line-by-line review of failure modes, concurrency, and error classification rather than blind copy.
 
 ### M7 — Attributable spend — *trigger: any LLM call site or model-registry config*
 

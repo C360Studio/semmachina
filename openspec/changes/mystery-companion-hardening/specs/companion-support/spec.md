@@ -23,12 +23,11 @@ NOT reset it. Every hint SHALL cite only companion-known evidence.
   of that grant cannot reset an already advanced ladder again
 
 ### Requirement: Companion initiative is capped and idempotent
-Automatic companion work SHALL start only from a structured trigger, at most once for the
-triggering turn. Every triggering rule SHALL declare a nonzero iteration cap as the hard
-initiative ceiling and a silent exhaust path. Any bond-policy or component admission bound
-SHALL be less than or equal to that rule cap and SHALL NOT replace or bypass it. Duplicate
-decisions, triggers, or deliveries, including recovery after a process crash, SHALL cause at most
-one initial provider call and SHALL converge on one logical task and one committed resolution.
+Automatic companion work SHALL start only from a structured trigger, at most once per turn.
+Every triggering rule SHALL declare a nonzero iteration cap as the hard initiative ceiling and a
+silent exhaust path; bond or component bounds SHALL NOT exceed, replace, or bypass that rule cap.
+Duplicate triggers, deliveries, or crash recovery SHALL issue at most one initial provider call
+and converge on one logical task and one committed resolution.
 
 #### Scenario: Kit intervenes once
 - **WHEN** a structured warning trigger lands twice for one turn

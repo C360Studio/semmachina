@@ -4,6 +4,13 @@ version: '3'
 # wins, so CI and one-off shells do not need to write a file.
 dotenv: ['.env']
 
+vars:
+  ATEAM_VERSION:
+    sh: jq -r .ateam_version .agents/ateam.json
+  ATEAM_BIN_DIR:
+    sh: echo "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.tools/bin"
+  ATEAM: "{{.ATEAM_BIN_DIR}}/ateam"
+
 # The local half of the gate in .github/workflows/ci.yml.
 #
 # Every check that has any logic lives in scripts/, and both this file and the
@@ -17,11 +24,48 @@ tasks:
   default:
     desc: Everything CI runs, in CI's order. Slow — the test task dominates.
     cmds:
+      - task: ateam:doctor
       - task: lint
       - task: build
       - task: smoke:surface:isolation:run
-      - task: spec
+      - task: spec:check
       - task: test
+
+  verify:
+    desc: Fast Docker-free Definition of Done gate (ateam parity, lint, build, OpenSpec, Go unit, frontend tests)
+    cmds:
+      # shortcut: ateam v0.4.14 test-spec resolves typescript via ui/package.json while SemMachina uses web/, enable task test:spec once ateam supports web/ or web/ moves to ui/
+      - task: ateam:doctor
+      - task: lint
+      - task: build
+      - task: spec:check
+      - task: test:unit
+      - task: frontend:test
+
+  tools:ateam:
+    desc: Install the pinned ateam into the main checkout's .tools/bin (skips when already at the pin)
+    cmds:
+      - GOBIN="{{.ATEAM_BIN_DIR}}" GOTOOLCHAIN=auto go install github.com/c360studio/ateam/cmd/ateam@{{.ATEAM_VERSION}}
+    status:
+      - '"{{.ATEAM}}" version 2>/dev/null | grep -Eq "(^| ){{.ATEAM_VERSION}}( |$)"'
+
+  ateam:doctor:
+    deps: [tools:ateam]
+    desc: Check ateam multi-agent setup, hooks, MCP budget, pin, and AGENTS.md rule-row parity
+    cmds:
+      - env -u ATEAM_SESSION_ID -u CLAUDE_SESSION_ID -u CODEX_SESSION_ID -u GEMINI_SESSION_ID scripts/ateam doctor --check
+
+  mutate:check:
+    deps: [tools:ateam]
+    desc: Non-destructive Go -overlay mutation check (-- -pkg -test -file -mutant -expect or -expect-text)
+    cmds:
+      - 'scripts/ateam mutate {{.CLI_ARGS}}'
+
+  merge:check:
+    deps: [tools:ateam]
+    desc: Run ateam review gate on PR <n> (-- <n>); reads GitHub, so not in verify
+    cmds:
+      - 'scripts/ateam review gate {{.CLI_ARGS}}'
 
   lint:
     desc: Go and frontend static analysis, formatting, and gate self-checks
@@ -154,6 +198,19 @@ tasks:
     cmds:
       - bash scripts/check-openspec_fixture_test.sh
       - bash scripts/check-openspec.sh
+
+  spec:check:
+    deps: [tools:ateam]
+    desc: Strict OpenSpec validation plus ateam state spec-check hold and digest validation
+    cmds:
+      - task: spec
+      - scripts/ateam state spec-check
+
+  spec:queue:
+    deps: [tools:ateam]
+    desc: Show in-flight OpenSpec changes with task counts, holds, and approval digests
+    cmds:
+      - scripts/ateam state spec-queue
 
   tool-versions:
     desc: |

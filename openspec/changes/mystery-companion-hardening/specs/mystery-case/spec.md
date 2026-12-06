@@ -1,12 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Authored mystery case is complete and protected
-Each mystery package SHALL declare one case with a canonical culprit, method, motive,
-ordered timeline, suspects, and evidence. The Bellweather acceptance package SHALL contain
-exactly six suspects and twelve clues or red herrings. Package validation and import SHALL
-classify canonical solution and truth-status predicates as immutable, and package rules and
-effect intents SHALL NOT branch on or mutate them. Graph-ingest and operator write surfaces
-SHALL reject any later mutation of a resident canonical solution or truth-status value.
+Each mystery package SHALL declare one case with a canonical culprit, method, motive, ordered
+timeline, suspects, and evidence (six suspects and twelve clues or red herrings in Bellweather).
+Package validation and import SHALL classify canonical solution and truth-status predicates as
+immutable, package rules and effect intents SHALL NOT branch on or mutate them, and graph-ingest
+and operator write surfaces SHALL reject post-import mutation of resident values.
 
 #### Scenario: Bellweather package is structurally complete
 - **WHEN** the Bellweather package is validated

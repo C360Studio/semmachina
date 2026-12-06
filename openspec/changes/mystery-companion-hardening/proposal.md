@@ -1,25 +1,32 @@
 # Mystery Companion Hardening
 
+Approved-by:
+
+## Decisions you are making by approving
+
+Approving accepts the recommended option of each decision unless you name another.
+
+- Post-import edits to a mystery's canonical solution or truth status are rejected at the substrate write boundary rather than guarded only in local game code.
+- A companion's hint ladder resets only when a new piece of companion knowledge is durably committed at the expected graph revision, ignoring duplicate or stale deliveries.
+- A crash during companion evaluation reuses the claimed initial model request rather than sending a second initial provider call for the same turn.
+
 ## Why
 
 The archived mystery-companion acceptance proves the complete Bellweather path, secret-safe
 projection, reusable companion behavior, deterministic hint progression, and logical redelivery
-convergence. Three stronger guarantees depend on SemStreams primitives that remain unavailable.
-Keeping them in one focused follow-up preserves the accepted product slice without weakening or
-locally reimplementing substrate contracts.
+convergence. Three stronger guarantees depend on substrate primitives (`SemEngine` write-seam
+predicates, revision-fenced mutations, and durable persona-dispatch fencing) and stay tracked here
+without local substrate workarounds.
 
 ## What Changes
 
 - Reject graph-ingest and operator writes to canonical solution and truth-status predicates after
-  import once [SemStreams #818](https://github.com/C360Studio/semstreams/issues/818) is available.
-- Reset a companion hint ladder exactly once for each newly committed companion knowledge grant
-  using revision-aware conditional mutation from
-  [SemStreams #851](https://github.com/C360Studio/semstreams/issues/851).
+  import once substrate write-seam protection (formerly SemStreams #818) is wired on `SemEngine`.
+- Reset a companion hint ladder once per newly committed companion knowledge grant using
+  `SemEngine`'s revision-fenced conditional mutation (formerly SemStreams #851).
 - Guarantee at most one initial companion provider call across process crashes using durable
-  request identity and idempotent publication from
-  [SemStreams #807](https://github.com/C360Studio/semstreams/issues/807).
-
-All three upstream issues were verified open on 2026-08-02.
+  dispatch identity and idempotent publication (formerly SemStreams #807) in the `SemEngine`
+  persona layer.
 
 ## Capabilities
 
@@ -33,19 +40,10 @@ All three upstream issues were verified open on 2026-08-02.
 ## Non-goals
 
 - Reopen or rerun the completed Bellweather acceptance proof or its paid Gemini evidence.
-- Add a SemMachina-local graph CAS, request ledger, or other SemStreams substrate workaround.
+- Add a SemMachina-local graph CAS, request ledger, or competing substrate workaround.
 - Change hint selection, companion voice, initiative caps, or one-world-per-broker deployment.
-- Claim these guarantees before the linked upstream capabilities ship and integration tests pass.
+- Claim these guarantees before the `SemEngine` cutover and integration tests pass.
 
 ## Classification
 
-This is blocked game-repo integration work over three SemStreams engine asks. SemMachina will
-consume released upstream primitives and add domain tests and wiring; it will not implement
-competing substrate behavior locally.
-
-## Impact
-
-- Strengthens canonical mystery truth against post-import substrate writes.
-- Makes knowledge-driven hint reset safe under redelivery and concurrent graph mutation.
-- Closes the provider-dispatch crash window while preserving one logical task and resolution.
-- Does not change the already archived acceptance behavior until each upstream dependency lands.
+Blocked game-repo integration work over `SemEngine` write-seam and persona-dispatch contracts.
