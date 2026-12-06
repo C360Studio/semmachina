@@ -1,5 +1,43 @@
 {
   "autoCompactWindow": 500000,
+  "permissions": {
+    "allow": [
+      "Bash(scripts/ateam *)",
+      "Bash(ateam *)",
+      "Bash(task *)",
+      "Bash(go *)",
+      "Bash(gofmt *)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git show*)",
+      "Bash(git rev-parse*)",
+      "Bash(git branch*)",
+      "Bash(git worktree*)",
+      "Bash(git fetch*)",
+      "Bash(git merge*)",
+      "Bash(git checkout -b*)",
+      "Bash(git switch*)",
+      "Bash(git add*)",
+      "Bash(git commit*)",
+      "Bash(git push*)",
+      "Bash(gh *)",
+      "Bash(npm *)",
+      "Bash(npx *)",
+      "Bash(node *)",
+      "Bash(bash scripts/*)",
+      "Bash(cp *)",
+      "Bash(shasum *)",
+      "Bash(jq *)"
+    ],
+    "deny": [
+      "Bash(git reset --hard*)",
+      "Bash(git clean*)",
+      "Bash(git stash*)",
+      "Bash(git restore*)",
+      "Bash(git checkout --*)"
+    ]
+  },
   "hooks": {
     "SessionStart": [
       {

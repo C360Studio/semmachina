@@ -1,6 +1,9 @@
 model_context_window = 500000
 model_auto_compact_token_limit = 450000
 
+[sandbox_workspace_write]
+network_access = true
+
 [mcp_servers.ateam]
 command = "scripts/ateam"
 args = ["mcp"]
