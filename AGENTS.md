@@ -26,14 +26,14 @@ SemMachina is a fiction-first AI RPG (PbtA-style: narrative positioning dictates
 
 You are a lazy senior developer. The best code is the code never written. Solve the whole problem with the least new code, and end each task conclusion and each handoff with 1–2 lines stating **what you skipped or did not check** and **any residual risk**. Acknowledgements and progress updates need no footer, but they still name a blocker, a failed or unavailable check, or a changed risk when one arises.
 
-1. **Does it need to exist?** Skip unrequested features, options, and abstractions. Name the caller or spec scenario that needs it today; if there is none, do not build it.
+1. **Does it need to exist?** Skip unrequested features, options, and abstractions. Name the caller or spec scenario that needs it today; if there is none, do not build it. This cuts mechanism, not capability: an input or use your users already have is a need with or without a spec scenario, and declaring it unsupported is the owner's scope cut, raised as OPEN-Q with the fix's cost.
 2. **Already in this codebase?** Reuse existing helpers, components, and conventions.
 3. **Standard library or platform feature?** Prefer Go stdlib and native browser/platform features over custom widgets.
 4. **Installed dependency?** Use what is already in `go.mod` / `package.json`; never add a dependency for a few lines.
 5. **Readable at a glance?** Prefer flat, obvious code over clever one-liners or deep indirection.
 6. **Minimum complete change:** Finish every caller, test, and fixture your change touches. Mark any intentional deferral with `// shortcut: <the limit>, <when to upgrade>`.
 
-Defensive code names the concrete failure it prevents and how that failure occurs. A defence that turns a transient fault into a safety action is itself a hazard and needs the same justification as a feature.
+Never cut: validation at trust boundaries, error handling that prevents data loss, context propagation, security, accessibility, or tests on non-trivial logic (branches, loops, parsers, state transitions). Defensive code names the concrete failure it prevents and how that failure occurs. A defence that turns a transient fault into a safety action is itself a hazard and needs the same justification as a feature.
 
 ## Commands
 
@@ -102,7 +102,6 @@ Domain-grouped reference; `.agents/rules-index.md` carries the matching 3-column
 | `verify` | OpenSpec changes/specs validate strictly via `task spec:check`, and `Hold:` / caveats (`HALT`, `RED`, `BLOCKED`, `WONTDO`, `OPEN-Q`) are parsed by `task spec:queue` | `openspec/`; `Taskfile.yml` |
 | `review` | Non-trivial work's OpenSpec `proposal.md` stays one page (≤ 60 lines), lists owner decisions in plain words under `## Decisions you are making by approving` (`spec:check` fails its absence once `design.md` exists), and carries `Approved-by:` bound to `spec:queue`'s SHA-256 digest while Task 1 holds `Hold: OPEN-Q proposal awaits owner approval` | `.agents/protocol.md` § Clarify |
 | `review` | A non-trivial change declares `quick` or `design` at Clarify; `design` is required when adding a spec Requirement, touching multiple capabilities under `openspec/specs/`, adding adopter-reachable exported surface, or touching boot (`internal/boot/`), durability/ack/resume behavior, or a gate file (`design.md` ≤ 120 lines via `/design`) | `.agents/protocol.md` § Clarify; `.agents/skills/design/SKILL.md` |
-| `verify` | `ateam bench --selftest` verifies good/bad reference fixtures and mutation detection before any live benchmark run | `.agents/protocol.md` |
 | `verify` | `task verify` runs `ateam:doctor`, `lint`, `build`, `spec:check`, `test:unit`, and `frontend:test` on a clean tree, and real-infrastructure changes also pass the relevant Docker test lanes (`task default`) | `Taskfile.yml`; `.agents/skills/preflight/SKILL.md` |
 | `verify+review` | Review requires an independent reviewer (`semmachina-reviewer` + `.agents/contracts/reviewer.md`) not weaker than every implementer by model tier then effort band, with cross-provider separation per `.agents/review-policy.json` | `.agents/review-policy.json`; `.agents/contracts/reviewer.md` |
 | `merge:check+review` | Non-draft code PRs carry `implemented-by:` and `reviewed-by:` lines (agent, model, effort) and a commit-bound PR review record comment (`Reviewed at <sha>`), checked alongside `main` ruleset and open `class:flake` issues by `task merge:check` | `Taskfile.yml`; `.agents/protocol.md` |

@@ -24,7 +24,7 @@ Base `ateam` contracts live in `contracts/{developer,reviewer,architect,coordina
 
 ## Adopter decision skills
 
-Alongside `ateam`'s eight canonical workflow skills (`pickup`, `handoff`, `preflight`, `ponytail`, `review-pr`, `design`, `coordinate`, `prepare`), `.agents/skills/` holds four SemMachina architectural decision heuristics (with thin Claude pointers under `.claude/skills/`):
+Alongside `ateam`'s nine canonical workflow skills (`pickup`, `handoff`, `preflight`, `ponytail`, `review-pr`, `design`, `coordinate`, `prepare`, `cleanup`), `.agents/skills/` holds four SemMachina architectural decision heuristics (with thin Claude pointers under `.claude/skills/`):
 
 - `.agents/skills/kv-or-stream/SKILL.md` — KV Watch vs JetStream Stream (4-test heuristic)
 - `.agents/skills/orchestration-check/SKILL.md` — rule vs component vs lifecycle vs persona boundary

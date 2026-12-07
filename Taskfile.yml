@@ -34,7 +34,7 @@ tasks:
   verify:
     desc: Fast Docker-free Definition of Done gate (ateam parity, lint, build, OpenSpec, Go unit, frontend tests)
     cmds:
-      # shortcut: ateam v0.4.14 test-spec resolves typescript via ui/package.json while SemMachina uses web/, enable task test:spec once ateam supports web/ or web/ moves to ui/
+      # shortcut: ateam v0.4.16 test-spec resolves typescript via ui/package.json while SemMachina uses web/, enable task test:spec once ateam supports web/ or web/ moves to ui/
       - task: ateam:doctor
       - task: lint
       - task: build
