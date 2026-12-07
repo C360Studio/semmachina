@@ -19,7 +19,7 @@ func TestCaseStateImplementsParticipantAndWorkflowIsExact(t *testing.T) {
 	}
 
 	workflow := caseflow.Workflow()
-	if got, want := workflow.EntityIDPattern, "*.semmachina.*.*.case.*"; got != want {
+	if got, want := workflow.EntityIDPattern, "*.*.*.mystery.case.*"; got != want {
 		t.Fatalf("EntityIDPattern = %q, want %q", got, want)
 	}
 	if len(workflow.OperatorWritablePredicates) != 0 {

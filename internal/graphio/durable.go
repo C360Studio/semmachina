@@ -56,6 +56,10 @@ func (d *DurableConsumer) ConsumeDurable(
 	}
 	work := func(workCtx context.Context, data []byte) (natsclient.DeliveryDecision, error) {
 		if workErr := handler(workCtx, data); workErr != nil {
+			var permErr *natsclient.PermanentDeliveryError
+			if errors.As(workErr, &permErr) {
+				return natsclient.DeliveryDecisionTerminate, workErr
+			}
 			return natsclient.DeliveryDecisionRetry, workErr
 		}
 		return natsclient.DeliveryDecisionAck, nil

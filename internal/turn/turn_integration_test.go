@@ -256,7 +256,7 @@ func (i *liveIntake) start(t *testing.T) {
 	if err := i.intake.Start(t.Context()); err != nil {
 		t.Fatalf("Start intake: %v", err)
 	}
-	t.Cleanup(func() { i.harness.Client.StopConsumer(i.stream, i.consumer) })
+	t.Cleanup(func() { i.harness.Durable.StopConsumer(i.stream, i.consumer) })
 }
 
 // publish puts the action on the stream the way an ingress adapter will:
@@ -442,7 +442,7 @@ func TestIntegration_ARestartDoesNotReplayAnAcknowledgedAction(t *testing.T) {
 	// The restart: the consumer stops and the same durable name is bound again,
 	// which is exactly what a process restart does. The durable survives, so the
 	// ack floor it resumes from is the one the first run left.
-	live.harness.Client.StopConsumer(live.stream, live.consumer)
+	live.harness.Durable.StopConsumer(live.stream, live.consumer)
 	live.start(t)
 	live.awaitDrained(t)
 

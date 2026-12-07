@@ -94,10 +94,10 @@ func TestBellweatherScenarios_ShipTheNineTurnAcceptanceBudget(t *testing.T) {
 	if err := json.Unmarshal(casekeeper.Steps[3].ToolCalls[0].Arguments, &share); err != nil {
 		t.Fatalf("decode Bellweather share turn: %v", err)
 	}
-	prefix := "c360.semmachina.bellweather-e2e.bellweather-maze."
+	prefix := "c360.local.bellweather-e2e."
 	if share.Kind != payload.CaseDecisionShare ||
-		!slices.Equal(share.TargetRefs, []string{prefix + "character.kit-finch"}) ||
-		!slices.Equal(share.RevealRefs, []string{prefix + "evidence.evidence-sedative"}) {
+		!slices.Equal(share.TargetRefs, []string{prefix + "world.character.kit-finch"}) ||
+		!slices.Equal(share.RevealRefs, []string{prefix + "mystery.evidence.evidence-sedative"}) {
 		t.Fatalf("Bellweather share turn = %#v; want Rowan's newly learned sedative evidence shared with Kit", share)
 	}
 	for _, forbidden := range []string{"submit_companion_decision", "solution-canary"} {
@@ -133,7 +133,7 @@ func TestTurnLoopScenarios_ScriptVerdictsProductionCodeAccepts(t *testing.T) {
 	}
 
 	const (
-		sceneID = "c360.semmachina.world1.starter.scene.gatehouse"
+		sceneID = "c360.local.world1.world.scene.gatehouse"
 		turnID  = "turn-mock-1"
 	)
 	// The steps expected to FAIL validation, named individually: a scenario
@@ -257,7 +257,7 @@ func TestTurnLoopScenariosIn_RebindsTargetsAndOnlyTargets(t *testing.T) {
 				for _, call := range step.ToolCalls {
 					for _, id := range entityIDsIn(t, call.Arguments) {
 						targets++
-						if want := "c360.semmachina.e2eprobe.starter."; !strings.HasPrefix(id, want) {
+						if want := "c360.local.e2eprobe."; !strings.HasPrefix(id, want) {
 							t.Errorf("scenario %q still targets %q, which is not under %q", name, id, want)
 						}
 					}

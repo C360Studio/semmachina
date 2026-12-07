@@ -216,7 +216,7 @@ func TestBoot_CaseLifecycleAttachesAfterImportAndPreservesPhaseOnRestart(t *test
 	if err := first.StartThrough(t.Context(), boot.StepLifecycle); err != nil {
 		t.Fatalf("first boot through lifecycle: %v", err)
 	}
-	caseID := fmt.Sprintf("%s.semmachina.%s.bellweather-maze.case.bellweather-case", cfg.Org, cfg.WorldNS)
+	caseID := fmt.Sprintf("%s.%s.%s.%s.case.bellweather-case", cfg.Org, boot.DefaultPlatform, cfg.WorldNS, vocabulary.DomainMystery)
 
 	manager := lifecycle.NewManager(requireBroker(t).Client, nil)
 	if err := manager.Register(caseflow.Workflow()); err != nil {
@@ -263,7 +263,7 @@ func TestBoot_BellweatherCasekeeperProjectionReachesTheActualModelCallBody(t *te
 	cfg.World = worldFS
 	cfg.SceneLocalID = "fete-green"
 	cfg.Player.Character = "local:rowan-vale"
-	prefix := fmt.Sprintf("%s.semmachina.%s.bellweather-maze", cfg.Org, cfg.WorldNS)
+	prefix := fmt.Sprintf("%s.%s.%s", cfg.Org, boot.DefaultPlatform, cfg.WorldNS)
 	fixture := bellweatherPrivateWireFixture(t, prefix)
 	handler, err := mockmodel.New(fixture, "bellweather-private-wire")
 	if err != nil {
@@ -275,7 +275,7 @@ func TestBoot_BellweatherCasekeeperProjectionReachesTheActualModelCallBody(t *te
 	cfg.Models.Endpoints["stub"] = mockmodel.EndpointConfig(server.URL, "one-local-model")
 	engine := startEngine(t, cfg)
 
-	foreignID := prefix + ".evidence.foreign-wire-canary"
+	foreignID := prefix + "." + vocabulary.DomainMystery + ".evidence.foreign-wire-canary"
 	const foreignText = "FOREIGN-UNAUTHORIZED-WIRE-CANARY"
 	seedForeignPrivateCanary(t, foreignID, foreignText)
 
@@ -304,11 +304,11 @@ func TestBoot_BellweatherCasekeeperProjectionReachesTheActualModelCallBody(t *te
 		t.Fatalf("casekeeper Call.Body offered tools %v, want only %q", offered, persona.CaseDecisionToolName)
 	}
 	for _, authorized := range []string{
-		prefix + ".case.bellweather-case",
+		prefix + "." + vocabulary.DomainMystery + ".case.bellweather-case",
 		"Death in the Bellweather Maze",
-		prefix + ".character.judith-bell",
+		prefix + "." + vocabulary.DomainWorld + ".character.judith-bell",
 		"Judith Bell",
-		prefix + ".evidence.evidence-wire",
+		prefix + "." + vocabulary.DomainMystery + ".evidence.evidence-wire",
 		"Freshly cut wire end",
 		actionText,
 	} {
@@ -328,7 +328,7 @@ func TestBoot_BellweatherCasekeeperProjectionReachesTheActualModelCallBody(t *te
 	if got := testinfra.FirstObject(failed, vocabulary.TurnCaseProgressRef.String()); got != nil {
 		t.Fatalf("failed investigate-first turn carried case-progress ref %v", got)
 	}
-	caseState, err := graphStore(t).GetEntity(t.Context(), prefix+".case.bellweather-case")
+	caseState, err := graphStore(t).GetEntity(t.Context(), prefix+"."+vocabulary.DomainMystery+".case.bellweather-case")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func bellweatherPrivateWireFixture(t *testing.T, prefix string) *mockmodel.Fixtu
 	        "tool_calls":[{"name":"submit_verdict","arguments":{
 	          "scalars":{"plausibility":"certain","risk":"none","consequence":"none","requires_roll":false},
 	          "modifiers":[],
-	          "bands":{"auto":[{"type":"set_status","target":"%s.character.rowan-vale","status":"healthy"}]},
+	          "bands":{"auto":[{"type":"set_status","target":"%s.world.character.rowan-vale","status":"healthy"}]},
 	          "rationale":"The clue is visible and no uncertainty remains."
 	        }}]
 	      }]},
@@ -394,7 +394,7 @@ func bellweatherPrivateWireFixture(t *testing.T, prefix string) *mockmodel.Fixtu
 
 func awaitBellweatherTurnFailed(t *testing.T, cfg boot.Config, turnID string) *graph.EntityState {
 	t.Helper()
-	identity := turn.Identity{Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "bellweather-maze"}
+	identity := turn.Identity{Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "bellweather-maze"}
 	entityID, err := identity.EntityID(turnID)
 	if err != nil {
 		t.Fatalf("compose Bellweather turn entity ID: %v", err)
@@ -574,7 +574,7 @@ func restartProofRecorder(t *testing.T, cfg boot.Config) (*graphio.Store, *turn.
 	recorder, err := turn.NewRecorder(
 		store,
 		bootTestActionStore{instance: cfg.ContentBucket},
-		turn.Identity{Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "starter"},
+		turn.Identity{Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "starter"},
 	)
 	if err != nil {
 		t.Fatalf("turn.NewRecorder: %v", err)
@@ -802,7 +802,7 @@ func TestBoot_ASecondBootDoesNotImportOverALivingCampaign(t *testing.T) {
 	first := startEngine(t, cfg)
 	store := graphStore(t)
 
-	character := "c360.semmachina." + cfg.WorldNS + ".starter.character." + starterCharacter
+	character := fmt.Sprintf("c360.%s.%s.%s.character.%s", boot.DefaultPlatform, cfg.WorldNS, vocabulary.DomainWorld, starterCharacter)
 	before, err := store.GetEntity(t.Context(), character)
 	if err != nil {
 		t.Fatalf("read the character: %v", err)
@@ -854,7 +854,7 @@ func TestBoot_RefusesToServeAnInterruptedImport(t *testing.T) {
 	// claim the campaign through the production gate and stop.
 	store := graphStore(t)
 	gate, err := campaign.NewGate(store, campaign.Identity{
-		Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "starter",
+		Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "starter",
 	})
 	if err != nil {
 		t.Fatalf("NewGate: %v", err)
@@ -944,7 +944,7 @@ func TestBoot_ExperienceProvenanceFailuresPrecedePersonaSeedingAndRules(t *testi
 			}
 			store := graphStore(t)
 			gate, err := campaign.NewGate(store, campaign.Identity{
-				Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "starter",
+				Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "starter",
 			})
 			if err != nil {
 				t.Fatalf("NewGate: %v", err)
@@ -1195,7 +1195,7 @@ func TestBoot_AnActionThroughTheSocketBecomesATurn(t *testing.T) {
 	}
 
 	store := graphStore(t)
-	identity := turn.Identity{Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "starter"}
+	identity := turn.Identity{Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "starter"}
 	turnEntityID, err := identity.EntityID(response.TurnID)
 	if err != nil {
 		t.Fatalf("compose the turn entity id: %v", err)

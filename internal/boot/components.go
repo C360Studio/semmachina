@@ -21,6 +21,7 @@ import (
 	graphingest "github.com/c360studio/semstreams/processor/graph-ingest"
 	"github.com/c360studio/semstreams/processor/rule"
 	"github.com/c360studio/semstreams/service"
+	legacystorage "github.com/c360studio/semstreams/storage"
 	"github.com/c360studio/semstreams/storage/objectstore"
 	"github.com/c360studio/semstreams/types"
 
@@ -444,7 +445,19 @@ func (p legacyStoreProvider) ProvidedStores() map[string]sestorage.StreamableSto
 	src := p.provider.ProvidedStores()
 	out := make(map[string]sestorage.StreamableStore, len(src))
 	for k, v := range src {
-		out[k] = v
+		out[k] = legacyStreamableStore{StreamableStore: v}
 	}
 	return out
+}
+
+type legacyStreamableStore struct {
+	legacystorage.StreamableStore
+}
+
+func (s legacyStreamableStore) Get(ctx context.Context, key string) ([]byte, error) {
+	data, err := s.StreamableStore.Get(ctx, key)
+	if errors.Is(err, legacystorage.ErrObjectNotFound) {
+		return nil, fmt.Errorf("%w: %w", sestorage.ErrObjectNotFound, err)
+	}
+	return data, err
 }

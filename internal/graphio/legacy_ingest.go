@@ -21,7 +21,26 @@ const subjectMutationReconcile = "graph.mutation.entity.reconcile"
 // semstreams@v1.0.0-beta.160 graph-ingest (encodes "kvRevision").
 // shortcut: remove in #6 when graph-ingest moves from semstreams to semengine
 func isLegacyExactRevisionError(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "exact entity response has zero KV revision")
+	return err != nil && (strings.Contains(err.Error(), "exact entity response has zero KV revision") ||
+		strings.Contains(err.Error(), "missing_statement_metadata"))
+}
+
+// backfillLegacyLifecycleSource fills Source on semstreams/pkg/lifecycle
+// triples (which emit empty Source in beta.160) so SemEngine's ADR-110
+// statement-metadata validation passes without weakening checks on any other
+// predicate.
+// shortcut: remove in #6 when pkg/lifecycle moves from semstreams to semengine
+func backfillLegacyLifecycleSource(entities []graph.EntityState) {
+	for i := range entities {
+		for j := range entities[i].Triples {
+			t := &entities[i].Triples[j]
+			if t.Source == "" && (strings.HasPrefix(t.Predicate, "lifecycle.") ||
+				strings.Contains(t.Predicate, ".lifecycle.") ||
+				strings.Contains(t.Predicate, ".transition.")) {
+				t.Source = "semstreams-lifecycle"
+			}
+		}
+	}
 }
 
 // isLegacyMixedSourceError detects when a caller (such as effect.Applier
@@ -126,6 +145,14 @@ func (s *Store) reconcileLegacyIngest(
 	if err != nil {
 		if codeOf(err) == graph.ErrorCodeEntityNotFound {
 			return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, err)
+		}
+		if strings.Contains(err.Error(), "revision mismatch") || strings.Contains(err.Error(), "revision_mismatch") {
+			return nil, &projection.MutationError{
+				Operation: projection.MutationOperationReconcile,
+				Kind:      projection.MutationRevisionConflict,
+				Commit:    projection.CommitNotCommitted,
+				Err:       err,
+			}
 		}
 		return nil, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, err)
 	}

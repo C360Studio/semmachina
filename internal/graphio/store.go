@@ -367,6 +367,7 @@ func (s *Store) GetEntities(ctx context.Context, ids []string) (BatchResult, err
 	// poisons a reply is very often the one whose ID is missing, and "entity :
 	// ..." names nothing. The indexed wrapper names the POSITION in the reply,
 	// which is the only handle that always exists.
+	backfillLegacyLifecycleSource(response.Entities)
 	if err := graph.ValidateDecodedEntityStates(response.Entities); err != nil {
 		return BatchResult{}, err
 	}

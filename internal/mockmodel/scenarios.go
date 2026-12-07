@@ -21,10 +21,10 @@ const bellweatherScenariosPath = "scenarios/bellweather.json"
 // in an entity id. The prefix is stated here so the binding is a constant a test
 // can rebind rather than a string spread through a JSON file, and
 // TurnLoopScenariosIn is the rebinding.
-const TurnLoopInstancePrefix = "c360.semmachina.world1.starter."
+const TurnLoopInstancePrefix = "c360.local.world1."
 
-// BellweatherInstancePrefix is the authored Bellweather pack's six-part ID prefix.
-const BellweatherInstancePrefix = "c360.semmachina.world1.bellweather-maze."
+// BellweatherInstancePrefix is the authored Bellweather pack's three-part instance prefix.
+const BellweatherInstancePrefix = "c360.local.world1."
 
 // The pack is embedded rather than read from disk for the same reason the
 // starter world is: a broken or missing file has to be a test-time failure

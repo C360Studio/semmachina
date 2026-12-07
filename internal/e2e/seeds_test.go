@@ -79,28 +79,28 @@ var bandFixtures = []bandFixture{
 		Band:     vocabulary.BandMiss,
 		WorldNS:  "e2emiss",
 		Scenario: "miss",
-		Key:      "band-miss-002",
-		TurnID:   "turn-N4TO6UNPKH2TIAALWJPUEU5LLBFKKOB5QDKQDTWBVOYO5W7BOPCA",
-		Dice:     []int{2, 2},
-		Total:    4,
+		Key:      "band-miss-001",
+		TurnID:   "turn-6QRERKHRITJG2NVL2BPUNYGERTMV4ATFZL5SSQWZJ3HIAZL77AAQ",
+		Dice:     []int{4, 2},
+		Total:    6,
 	},
 	{
 		Band:     vocabulary.BandPartial,
 		WorldNS:  "e2epartial",
 		Scenario: "partial",
-		Key:      "band-partial-009",
-		TurnID:   "turn-TH22QSEEM4CTDSPCAFN52WBTBUCS6C72DNNCFI5MAB6J2QG7SBIA",
-		Dice:     []int{2, 5},
-		Total:    7,
+		Key:      "band-partial-004",
+		TurnID:   "turn-RRUUWSO7T2ZCNLSHNBMUBBQI6I37OOVSZCMKGPSSBHOA25AAIZZA",
+		Dice:     []int{4, 4},
+		Total:    8,
 	},
 	{
 		Band:     vocabulary.BandFull,
 		WorldNS:  "e2efull",
 		Scenario: "full",
-		Key:      "band-full-006",
-		TurnID:   "turn-BGOQ2I7KGZR2F47UGVXLMASFVH44M3IFDSJZ5LG7676OSDKLNJQA",
-		Dice:     []int{5, 6},
-		Total:    11,
+		Key:      "band-full-011",
+		TurnID:   "turn-WUB7JNI3BST5UPN2N5HXKI5OHRBZVQNKRVXLTTVGQ3AXVWQSFRCA",
+		Dice:     []int{5, 5},
+		Total:    10,
 	},
 }
 
@@ -145,7 +145,7 @@ func TestPinnedBandFixtures_StillProduceTheirBands(t *testing.T) {
 
 	for _, fixture := range bandFixtures {
 		t.Run(string(fixture.Band), func(t *testing.T) {
-			playerID := "c360.semmachina." + fixture.WorldNS + "." + templateID + ".player." + playerLocalID
+			playerID := "c360.local." + fixture.WorldNS + ".world.player." + playerLocalID
 			actionID, err := gateway.ActionIDFor(playerID, fixture.Key)
 			if err != nil {
 				t.Fatalf("derive the action id: %v", err)
@@ -157,7 +157,7 @@ func TestPinnedBandFixtures_StillProduceTheirBands(t *testing.T) {
 					"will actually run", playerID, fixture.Key, turnID, fixture.TurnID)
 			}
 
-			campaignID := "c360.semmachina." + fixture.WorldNS + "." + templateID + ".campaign.main"
+			campaignID := "c360.local." + fixture.WorldNS + ".engine.campaign.main"
 			roll, err := roller.Roll(seed, campaignID, turnID, bandModifiers())
 			if err != nil {
 				t.Fatalf("roll: %v", err)

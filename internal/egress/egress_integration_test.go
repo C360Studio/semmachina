@@ -612,7 +612,7 @@ func (w *egressWorld) startNotifier(t *testing.T) {
 	if err := w.notifier.Start(context.Background()); err != nil {
 		t.Fatalf("start the egress notifier: %v", err)
 	}
-	t.Cleanup(w.harness.Client.StopAllConsumers)
+	t.Cleanup(w.harness.Durable.StopAllConsumers)
 }
 
 // dropEgressConsumer deletes the durable so the next Start is a FIRST CREATION.
@@ -971,7 +971,7 @@ func TestIntegration_ATurnResolvedWhileTheProcessWasDownIsStillDelivered(t *test
 	world.awaitDelivery(t, "conn-one", warmTurn)
 
 	// The process goes away. The durable consumer stays on the server.
-	world.harness.Client.StopAllConsumers()
+	world.harness.Durable.StopAllConsumers()
 
 	downTurn, downEntity := world.resolvedTurn(
 		t, "act-during-downtime", world.playerOneID, world.rollingVerdict(world.playerOneID))

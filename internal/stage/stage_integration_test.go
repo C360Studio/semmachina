@@ -18,11 +18,11 @@ import (
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
 	semerrs "github.com/c360studio/semengine/pkg/errs"
-	ssvocab "github.com/c360studio/semengine/vocabulary"
 	"github.com/c360studio/semstreams/agentic"
 	"github.com/c360studio/semstreams/component"
 	legacymsg "github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/processor/rule"
+	legacyvocab "github.com/c360studio/semstreams/vocabulary"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/accusation"
@@ -1174,8 +1174,8 @@ func TestRulePack_LoadsIntoTheRealRuleProcessorAndRefusesAnUndeclaredPredicate(t
 
 	// Now the anti-vacuity control, against the same validator: clear the
 	// registry and the identical config is refused.
-	restore := ssvocab.SnapshotRegistry()
-	ssvocab.ClearRegistry()
+	restore := legacyvocab.SnapshotRegistry()
+	legacyvocab.ClearRegistry()
 	err = config.Validate()
 	restore()
 	if err == nil {

@@ -39,9 +39,9 @@
                       "auto": [
                         {
                           "type": "add_relationship",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "relation": "carries",
-                          "object": "c360.semmachina.world1.starter.item.rations"
+                          "object": "c360.local.world1.world.item.rations"
                         }
                       ]
                     },
@@ -96,7 +96,7 @@
                       "auto": [
                         {
                           "type": "set_status",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "status": "wounded"
                         }
                       ]
@@ -155,14 +155,14 @@
                       "miss": [
                         {
                           "type": "set_status",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "status": "restrained"
                         }
                       ],
                       "partial": [
                         {
                           "type": "set_attribute",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "attribute": "stamina",
                           "value": 4
                         }
@@ -170,9 +170,9 @@
                       "full": [
                         {
                           "type": "remove_relationship",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "relation": "hostile-to",
-                          "object": "c360.semmachina.world1.starter.character.hollis"
+                          "object": "c360.local.world1.world.character.hollis"
                         }
                       ]
                     },
@@ -230,14 +230,14 @@
                       "miss": [
                         {
                           "type": "set_status",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "status": "restrained"
                         }
                       ],
                       "partial": [
                         {
                           "type": "set_attribute",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "attribute": "stamina",
                           "value": 4
                         }
@@ -245,9 +245,9 @@
                       "full": [
                         {
                           "type": "remove_relationship",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "relation": "hostile-to",
-                          "object": "c360.semmachina.world1.starter.character.hollis"
+                          "object": "c360.local.world1.world.character.hollis"
                         }
                       ]
                     },
@@ -305,14 +305,14 @@
                       "miss": [
                         {
                           "type": "set_status",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "status": "restrained"
                         }
                       ],
                       "partial": [
                         {
                           "type": "set_attribute",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "attribute": "stamina",
                           "value": 4
                         }
@@ -320,9 +320,9 @@
                       "full": [
                         {
                           "type": "remove_relationship",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "relation": "hostile-to",
-                          "object": "c360.semmachina.world1.starter.character.hollis"
+                          "object": "c360.local.world1.world.character.hollis"
                         }
                       ]
                     },
@@ -377,8 +377,8 @@
                       "auto": [
                         {
                           "type": "move_entity",
-                          "target": "c360.semmachina.world1.starter.character.rook",
-                          "location": "c360.semmachina.world1.starter.item.crowbar"
+                          "target": "c360.local.world1.world.character.rook",
+                          "location": "c360.local.world1.world.item.crowbar"
                         }
                       ]
                     },
@@ -434,8 +434,8 @@
                       "auto": [
                         {
                           "type": "teleport_entity",
-                          "target": "c360.semmachina.world1.starter.character.rook",
-                          "location": "c360.semmachina.world1.starter.location.gatehouse-place"
+                          "target": "c360.local.world1.world.character.rook",
+                          "location": "c360.local.world1.world.location.gatehouse-place"
                         }
                       ]
                     },
@@ -473,9 +473,9 @@
                       "auto": [
                         {
                           "type": "add_relationship",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "relation": "carries",
-                          "object": "c360.semmachina.world1.starter.item.rations"
+                          "object": "c360.local.world1.world.item.rations"
                         }
                       ]
                     },
@@ -532,14 +532,14 @@
                       "miss": [
                         {
                           "type": "set_status",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "status": "restrained"
                         }
                       ],
                       "partial": [
                         {
                           "type": "set_attribute",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "attribute": "stamina",
                           "value": 4
                         }
@@ -547,9 +547,9 @@
                       "full": [
                         {
                           "type": "remove_relationship",
-                          "target": "c360.semmachina.world1.starter.character.hollis",
+                          "target": "c360.local.world1.world.character.hollis",
                           "relation": "hostile-to",
-                          "object": "c360.semmachina.world1.starter.character.rook"
+                          "object": "c360.local.world1.world.character.rook"
                         }
                       ]
                     },
@@ -604,7 +604,7 @@
                       "auto": [
                         {
                           "type": "set_status",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "status": "wounded"
                         }
                       ]
@@ -635,14 +635,14 @@
                       "miss": [
                         {
                           "type": "set_status",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "status": "wounded"
                         }
                       ],
                       "partial": [
                         {
                           "type": "set_attribute",
-                          "target": "c360.semmachina.world1.starter.character.rook",
+                          "target": "c360.local.world1.world.character.rook",
                           "attribute": "health",
                           "value": 6
                         }
@@ -689,7 +689,7 @@
               "tool_calls": [
                 {
                   "name": "read_scene",
-                  "arguments": {"scene_id": "c360.semmachina.world1.starter.scene.gatehouse"}
+                  "arguments": {"scene_id": "c360.local.world1.world.scene.gatehouse"}
                 }
               ]
             }
