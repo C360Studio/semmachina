@@ -138,6 +138,14 @@ func fixture() (*fakeScenes, *fakeProjectionGraph) {
 	}
 
 	states := map[string]graph.EntityState{
+		"acme.semmachina.keep.engine.campaign.main": {
+			ID:          "acme.semmachina.keep.engine.campaign.main",
+			MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion},
+			Triples: []message.Triple{{
+				Subject: "acme.semmachina.keep.engine.campaign.main", Predicate: vocabulary.CampaignTemplateID.String(), Object: "starter",
+				Source: "campaign-instantiation", Context: "acme.semmachina.keep.engine.campaign.main",
+			}},
+		},
 		"knowledge-own": state("knowledge-own",
 			fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindKnowledge)),
 			fact(vocabulary.KnowledgeActorHolder, actorID),

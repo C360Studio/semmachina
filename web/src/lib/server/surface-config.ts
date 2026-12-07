@@ -115,10 +115,12 @@ export function loadSurfaceConfig(
 	}
 	if (creatorCredential === playerBearer) throw new Error('server credentials must be distinct');
 	const playerId = required(environment, 'SEMMACHINA_PLAYER_ID');
+	const playerParts = playerId.split('.');
 	if (
 		!isCanonicalEntityId(playerId) ||
 		!isScopedEntityId(playerId, deployment.scope.basePrefix) ||
-		playerId.split('.')[4] !== 'player'
+		playerParts[3] !== 'world' ||
+		playerParts[4] !== 'player'
 	) {
 		throw new Error('SEMMACHINA_PLAYER_ID is outside the configured player scope');
 	}

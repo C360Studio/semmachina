@@ -200,7 +200,7 @@ test.describe.serial('OpenSpec 7.3 real Bellweather surface acceptance', () => {
 			accepted: 'second_action_accepted',
 			complete: 'second_turn_complete'
 		});
-		await expect(second.terminal).toContainText(`${worldPrefix}.character.kit-finch`);
+		await expect(second.terminal).toContainText(`${worldPrefix}.world.character.kit-finch`);
 		await expect(second.terminal).toContainText(/Kit/i);
 		expect(second.diagnostic.kit_hint_proof).toMatchObject({ proved: true });
 		await expect(page.getByRole('article', { name: /Resolution for turn/ })).toHaveCount(1);

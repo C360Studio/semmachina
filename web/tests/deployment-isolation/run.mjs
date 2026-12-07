@@ -145,7 +145,7 @@ async function run() {
 		'-e',
 		'SEMMACHINA_PLAYER_WS_URL=ws://127.0.0.1:43103/play',
 		'-e',
-		'SEMMACHINA_PLAYER_ID=c360.semmachina.isolation.isolation-world.player.isolation',
+		'SEMMACHINA_PLAYER_ID=c360.semmachina.isolation.world.player.isolation',
 		'-e',
 		`SEMMACHINA_ISOLATION_NONCE=${nonce}`,
 		NODE_IMAGE,

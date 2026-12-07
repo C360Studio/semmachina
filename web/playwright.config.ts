@@ -37,7 +37,7 @@ export default defineConfig({
 				SEMMACHINA_CREATOR_CREDENTIAL: 'creator-secret-that-is-long',
 				SEMMACHINA_PLAYER_BEARER: 'player-bearer-that-is-distinct',
 				SEMMACHINA_PLAYER_WS_URL: 'ws://127.0.0.1:4180/play',
-				SEMMACHINA_PLAYER_ID: 'c360.semmachina.bellweather.bellweather-maze.player.detective'
+				SEMMACHINA_PLAYER_ID: 'c360.semmachina.bellweather.world.player.detective'
 			}
 		}
 	],

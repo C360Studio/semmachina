@@ -10,6 +10,9 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	ssvocab "github.com/c360studio/semengine/vocabulary"
+	legacygraph "github.com/c360studio/semstreams/graph"
+	legacymsg "github.com/c360studio/semstreams/message"
+	legacypayloadregistry "github.com/c360studio/semstreams/payloadregistry"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -127,6 +130,7 @@ func TestWorldEntity_TriplesProjectTheKindAndEveryFact(t *testing.T) {
 	}
 }
 
+// spec: world-loading / Materialization through graph-ingest only
 func TestWorldEntity_CanonicalIDShapedStringsRemainLiterals(t *testing.T) {
 	canonicalText := "other.semmachina.foreign.starter.character.rook"
 	entity := validWorldEntity()
@@ -141,6 +145,38 @@ func TestWorldEntity_CanonicalIDShapedStringsRemainLiterals(t *testing.T) {
 		}
 		if triple.IsRelationship() {
 			t.Fatalf("%s canonical-ID-shaped authored text was inferred as an entity relationship", triple.Predicate)
+		}
+	}
+
+	// Prove the active legacy graph-ingest adapter preserves Datatype so
+	// beta.160's Triple.IsRelationship does not turn authored ID-shaped text
+	// into a graph edge.
+	legacyReg := legacypayloadregistry.New()
+	if err := payload.RegisterLegacyPayloads(legacyReg); err != nil {
+		t.Fatalf("RegisterLegacyPayloads: %v", err)
+	}
+	wire, err := json.Marshal(message.NewBaseMessage(entity.Schema(), entity, "test", message.WithTime(entity.RecordedAt)))
+	if err != nil {
+		t.Fatalf("marshal WorldEntity envelope: %v", err)
+	}
+	decoded, err := legacymsg.NewDecoder(legacyReg).Decode(wire)
+	if err != nil {
+		t.Fatalf("legacy decode WorldEntity: %v", err)
+	}
+	graphable, ok := decoded.Payload().(legacygraph.Graphable)
+	if !ok {
+		t.Fatalf("legacy payload %T does not implement semstreams/graph.Graphable", decoded.Payload())
+	}
+	legacyTriples := graphable.Triples()
+	if len(legacyTriples) != len(entity.Triples()) {
+		t.Fatalf("legacy triples count = %d, want %d", len(legacyTriples), len(entity.Triples()))
+	}
+	for _, triple := range legacyTriples[1:] {
+		if triple.Datatype != "xsd:string" {
+			t.Fatalf("legacy %s datatype = %q, want xsd:string", triple.Predicate, triple.Datatype)
+		}
+		if triple.IsRelationship() {
+			t.Fatalf("legacy %s canonical-ID-shaped authored text became a graph relationship", triple.Predicate)
 		}
 	}
 }

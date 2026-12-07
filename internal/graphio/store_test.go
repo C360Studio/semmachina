@@ -429,7 +429,6 @@ func TestNewStoreRequiresDependenciesAndPositiveTimeout(t *testing.T) {
 }
 
 // spec: graph-projection-writes / Reconciliation is complete and revision-aware
-// spec: graph-projection-writes / Reconciliation is complete and revision-aware
 func TestGetEntityExactAndReconcileAt_FencesRevisionAndPreservesMutationRevisionConflict(t *testing.T) {
 	mutations := &fakeMutations{
 		exact: &graph.ExactEntity{Entity: validEntity(), KVRevision: 42},
@@ -461,4 +460,250 @@ func TestGetEntityExactAndReconcileAt_FencesRevisionAndPreservesMutationRevision
 	if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationRevisionConflict {
 		t.Fatalf("err = %v, want wrapped MutationError with Kind=MutationRevisionConflict", err)
 	}
+}
+
+type routedRequester struct {
+	handlers map[string]func([]byte) ([]byte, error)
+	calls    map[string]int
+}
+
+func (r *routedRequester) RequestClassified(_ context.Context, subject string, data []byte, _ time.Duration) ([]byte, error) {
+	if r.calls == nil {
+		r.calls = map[string]int{}
+	}
+	r.calls[subject]++
+	if handler, ok := r.handlers[subject]; ok {
+		return handler(data)
+	}
+	return nil, errors.New("unexpected subject " + subject)
+}
+
+func legacyCampaignEntity(id string) *graph.EntityState {
+	return &graph.EntityState{
+		ID:          id,
+		MessageType: message.Type{Domain: "semmachina", Category: "campaign_entity", Version: "v1"},
+		UpdatedAt:   testTime,
+		Triples: []message.Triple{{
+			Subject: id, Predicate: "campaign.seed.value", Object: "abc123",
+			Source: "campaign-instantiation", Context: id, Timestamp: testTime, Confidence: 1,
+		}},
+	}
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestLegacyExactRead_RejectsWrongEntityIDAndNativeStatementMetadataErrors(t *testing.T) {
+	campaignID := "c360.semmachina.world1.engine.campaign.main"
+
+	t.Run("native missing_statement_metadata does not trigger legacy fallback", func(t *testing.T) {
+		requester := &routedRequester{}
+		mutations := &fakeMutations{
+			readErr: errors.New("decode entity: missing_statement_metadata"),
+		}
+		store := newStore(t, requester, mutations)
+		if _, _, err := store.GetEntityExact(t.Context(), campaignID); err == nil {
+			t.Fatal("GetEntityExact succeeded despite missing_statement_metadata")
+		}
+		if requester.calls[graphio.SubjectQueryEntity] != 0 {
+			t.Fatalf("legacy fallback ran %d times on native missing_statement_metadata, want 0",
+				requester.calls[graphio.SubjectQueryEntity])
+		}
+	})
+
+	t.Run("wrong entity id in legacy reply is rejected", func(t *testing.T) {
+		wrong := legacyCampaignEntity("c360.semmachina.world1.engine.campaign.other")
+		body, err := json.Marshal(map[string]any{"entity": wrong, "kvRevision": 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requester := &routedRequester{handlers: map[string]func([]byte) ([]byte, error){
+			graphio.SubjectQueryEntity: func([]byte) ([]byte, error) { return body, nil },
+		}}
+		mutations := &fakeMutations{
+			readErr: errors.New("exact entity response has zero KV revision"),
+		}
+		store := newStore(t, requester, mutations)
+		if _, _, err := store.GetEntityExact(t.Context(), campaignID); err == nil {
+			t.Fatal("GetEntityExact accepted wrong entity ID in legacy reply")
+		}
+	})
+
+	t.Run("non-lifecycle triple missing source is rejected in legacy reply", func(t *testing.T) {
+		bad := legacyCampaignEntity(campaignID)
+		bad.Triples[0].Source = ""
+		body, err := json.Marshal(map[string]any{"entity": bad, "kvRevision": 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requester := &routedRequester{handlers: map[string]func([]byte) ([]byte, error){
+			graphio.SubjectQueryEntity: func([]byte) ([]byte, error) { return body, nil },
+		}}
+		mutations := &fakeMutations{
+			readErr: errors.New("exact entity response has zero KV revision"),
+		}
+		store := newStore(t, requester, mutations)
+		if _, _, err := store.GetEntityExact(t.Context(), campaignID); err == nil {
+			t.Fatal("GetEntityExact accepted non-lifecycle triple missing Source")
+		}
+	})
+
+	t.Run("valid legacy reply with camelCase kvRevision succeeds", func(t *testing.T) {
+		good := legacyCampaignEntity(campaignID)
+		body, err := json.Marshal(map[string]any{"entity": good, "kvRevision": 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requester := &routedRequester{handlers: map[string]func([]byte) ([]byte, error){
+			graphio.SubjectQueryEntity: func([]byte) ([]byte, error) { return body, nil },
+		}}
+		mutations := &fakeMutations{
+			readErr: errors.New("exact entity response has zero KV revision"),
+		}
+		store := newStore(t, requester, mutations)
+		entity, rev, err := store.GetEntityExact(t.Context(), campaignID)
+		if err != nil {
+			t.Fatalf("GetEntityExact: %v", err)
+		}
+		if entity.ID != campaignID || rev != 7 {
+			t.Fatalf("got (%s, %d), want (%s, 7)", entity.ID, rev, campaignID)
+		}
+	})
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestLegacyReconcile_ValidatesResidentMessageTypeOnAutomaticAndExplicitRevision(t *testing.T) {
+	campaignID := "c360.semmachina.world1.engine.campaign.main"
+	wrongType := legacyCampaignEntity(campaignID)
+	wrongType.MessageType = message.Type{Domain: "semmachina", Category: "world_entity", Version: "v1"}
+	body, err := json.Marshal(map[string]any{"entity": wrongType, "kvRevision": 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired := []message.Triple{{
+		Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-08-12T09:15:30Z",
+		Source: "campaign-instantiation", Timestamp: testTime, Confidence: 1,
+	}}
+
+	for _, tc := range []struct {
+		name string
+		rev  uint64
+	}{
+		{name: "automatic revision", rev: 0},
+		{name: "explicit revision", rev: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requester := &routedRequester{handlers: map[string]func([]byte) ([]byte, error){
+				graphio.SubjectQueryEntity: func([]byte) ([]byte, error) { return body, nil },
+			}}
+			mutations := &fakeMutations{
+				reconcileErr: errors.New("exact entity response has zero KV revision"),
+			}
+			store := newStore(t, requester, mutations)
+			_, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, tc.rev, desired)
+			var mutationErr *projection.MutationError
+			if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationInvalid || mutationErr.Commit != projection.CommitNotCommitted {
+				t.Fatalf("err = %v, want MutationInvalid/CommitNotCommitted", err)
+			}
+			if requester.calls["graph.mutation.entity.reconcile"] != 0 {
+				t.Fatalf("sent %d reconcile mutations despite wrong resident MessageType, want 0",
+					requester.calls["graph.mutation.entity.reconcile"])
+			}
+		})
+	}
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestLegacyReconcile_IncompleteReplyReturnsCommitUnknownAndRetryExecutesOnce(t *testing.T) {
+	campaignID := "c360.semmachina.world1.engine.campaign.main"
+	resident := legacyCampaignEntity(campaignID)
+	exactBody, err := json.Marshal(map[string]any{"entity": resident, "kvRevision": 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired := []message.Triple{{
+		Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-08-12T09:15:30Z",
+		Source: "campaign-instantiation", Timestamp: testTime, Confidence: 1,
+	}}
+
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+	}{
+		{name: "empty entity", reply: []byte(`{"outcome":"applied","kv_revision":8}`)},
+		{name: "zero revision", reply: func() []byte {
+			b, _ := json.Marshal(graph.EntityMutationResponse{Outcome: graph.MutationApplied, Entity: resident, KVRevision: 0})
+			return b
+		}()},
+		{name: "missing outcome", reply: func() []byte {
+			b, _ := json.Marshal(graph.EntityMutationResponse{Entity: resident, KVRevision: 8})
+			return b
+		}()},
+		{name: "wrong entity id", reply: func() []byte {
+			other := legacyCampaignEntity("c360.semmachina.world1.engine.campaign.other")
+			b, _ := json.Marshal(graph.EntityMutationResponse{Outcome: graph.MutationApplied, Entity: other, KVRevision: 8})
+			return b
+		}()},
+		{name: "corrupt json", reply: []byte(`{not-json`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requester := &routedRequester{handlers: map[string]func([]byte) ([]byte, error){
+				graphio.SubjectQueryEntity: func([]byte) ([]byte, error) { return exactBody, nil },
+				"graph.mutation.entity.reconcile": func([]byte) ([]byte, error) {
+					return tc.reply, nil
+				},
+			}}
+			mutations := &fakeMutations{
+				reconcileErr: errors.New("exact entity response has zero KV revision"),
+			}
+			store := newStore(t, requester, mutations)
+			attempts := 0
+			err := graphio.RetryRevisionConflict(t.Context(), func() error {
+				attempts++
+				_, err := store.Reconcile(t.Context(), projectioncontract.CampaignImport, campaignID, desired)
+				return err
+			})
+			var mutationErr *projection.MutationError
+			if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationCommitUnknown || mutationErr.Commit != projection.CommitUnknown {
+				t.Fatalf("err = %v, want MutationCommitUnknown/CommitUnknown", err)
+			}
+			if attempts != 1 {
+				t.Fatalf("RetryRevisionConflict executed %d attempts on incomplete reply, want 1", attempts)
+			}
+		})
+	}
+
+	t.Run("classified revision_mismatch still retries", func(t *testing.T) {
+		reconcileCalls := 0
+		successBody, err := json.Marshal(graph.EntityMutationResponse{
+			Outcome: graph.MutationApplied, Entity: resident, KVRevision: 8,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requester := &routedRequester{handlers: map[string]func([]byte) ([]byte, error){
+			graphio.SubjectQueryEntity: func([]byte) ([]byte, error) { return exactBody, nil },
+			"graph.mutation.entity.reconcile": func([]byte) ([]byte, error) {
+				reconcileCalls++
+				if reconcileCalls == 1 {
+					return nil, errs.ClassifiedCode(errs.ErrorTransient, graph.ErrorCodeRevisionMismatch, errors.New("stale rev"))
+				}
+				return successBody, nil
+			},
+		}}
+		mutations := &fakeMutations{
+			reconcileErr: errors.New("exact entity response has zero KV revision"),
+		}
+		store := newStore(t, requester, mutations)
+		attempts := 0
+		err = graphio.RetryRevisionConflict(t.Context(), func() error {
+			attempts++
+			_, err := store.Reconcile(t.Context(), projectioncontract.CampaignImport, campaignID, desired)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("RetryRevisionConflict: %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts)
+		}
+	})
 }

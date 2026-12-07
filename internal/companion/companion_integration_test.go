@@ -11,6 +11,7 @@ import (
 	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/fixtures"
+	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -68,6 +69,15 @@ func prepareLiveCompanion(t *testing.T) *liveCompanion {
 	graphStore, err := graphio.NewStore(harness.SEClient)
 	if err != nil {
 		t.Fatal(err)
+	}
+	gate, err := campaign.NewGate(graphStore, campaign.Identity{
+		Org: "c360", Platform: "dep1", WorldNS: namespace, Template: pkg.Manifest.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gate.Claim(t.Context(), campaign.Experience{PersonaPack: "voices", MechanicsPack: "core-rules"}); err != nil {
+		t.Fatalf("Claim campaign: %v", err)
 	}
 	artifacts := liveArtifacts(t, harness, namespace)
 	accepted := acceptCompanionAction(t, graphStore, artifacts, namespace, pkg.Manifest.ID, ids)

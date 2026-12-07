@@ -156,7 +156,7 @@ func (a *legacyGraphablePayloadAdapter) Triples() []legacymsg.Triple {
 	src := a.graphable.Triples()
 	out := make([]legacymsg.Triple, len(src))
 	for i, tr := range src {
-		out[i] = legacymsg.Triple{
+		legacy := legacymsg.Triple{
 			Subject:    tr.Subject,
 			Predicate:  tr.Predicate,
 			Object:     tr.Object,
@@ -164,7 +164,13 @@ func (a *legacyGraphablePayloadAdapter) Triples() []legacymsg.Triple {
 			Timestamp:  tr.Timestamp,
 			Confidence: tr.Confidence,
 			Context:    tr.Context,
+			Datatype:   tr.Datatype,
 		}
+		if tr.ExpiresAt != nil {
+			exp := *tr.ExpiresAt
+			legacy.ExpiresAt = &exp
+		}
+		out[i] = legacy
 	}
 	return out
 }

@@ -31,7 +31,7 @@ function queryCanary() {
 		const body = JSON.stringify({
 			query: QUERY,
 			variables: {
-				prefix: 'c360.semmachina.isolation.isolation-world.location',
+				prefix: 'c360.semmachina.isolation.world.location',
 				limit: 200,
 				cursor: null
 			}

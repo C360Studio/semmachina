@@ -12,10 +12,10 @@ import {
 } from './world-projection';
 import { assembleWorldProjectionRoute, createWorldProjectionRoute } from './world-projection-route';
 
-const LOCATION_A = 'c360.semmachina.bellweather.bellweather-maze.location.green';
-const LOCATION_B = 'c360.semmachina.bellweather.bellweather-maze.location.maze';
-const FOREIGN_LOCATION = 'other.semmachina.bellweather.bellweather-maze.location.road';
-const CLOCK_ID = 'c360.semmachina.bellweather.bellweather-maze.campaign.main';
+const LOCATION_A = 'c360.semmachina.bellweather.world.location.green';
+const LOCATION_B = 'c360.semmachina.bellweather.world.location.maze';
+const FOREIGN_LOCATION = 'other.semmachina.bellweather.world.location.road';
+const CLOCK_ID = 'c360.semmachina.bellweather.engine.campaign.main';
 
 interface RawTriple {
 	subject: string;
@@ -349,7 +349,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			jsonResponse({
 				data: {
 					entitiesByPrefix: entityPage(
-						[entity(`c360.semmachina.bellweather.bellweather-maze.location.page-${index}`)],
+						[entity(`c360.semmachina.bellweather.world.location.page-${index}`)],
 						`cursor-${index + 1}`
 					)
 				}
@@ -369,9 +369,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 				data: {
 					entitiesByPrefix: entityPage(
 						Array.from({ length: 200 }, (_, entityIndex) =>
-							entity(
-								`c360.semmachina.bellweather.bellweather-maze.location.cap-${pageIndex}-${entityIndex}`
-							)
+							entity(`c360.semmachina.bellweather.world.location.cap-${pageIndex}-${entityIndex}`)
 						),
 						pageIndex === 4 ? null : `aggregate-${pageIndex + 1}`
 					)
@@ -396,7 +394,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			{
 				subject: LOCATION_A,
 				predicate: 'core.identity.referenced-by',
-				object: 'c360.semmachina.bellweather.bellweather-maze.scene.green'
+				object: 'c360.semmachina.bellweather.world.scene.green'
 			}
 		);
 		const adapter = createWorldProjectionAdapter(
@@ -428,7 +426,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			{
 				query: LOCATIONS_QUERY,
 				variables: {
-					prefix: 'c360.semmachina.bellweather.bellweather-maze.location',
+					prefix: 'c360.semmachina.bellweather.world.location',
 					limit: 200,
 					cursor: null
 				}
@@ -550,7 +548,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			{
 				data: {
 					entitiesByPrefix: entityPage([
-						entity('c360.semmachina.bellweather10.bellweather-maze.location.green')
+						entity('c360.semmachina.bellweather10.world.location.green')
 					])
 				}
 			}
@@ -575,7 +573,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 					data: {
 						entitiesByPrefix: entityPage(
 							Array.from({ length: 1000 }, (_, index) =>
-								entity(`c360.semmachina.bellweather.bellweather-maze.location.place-${index}`)
+								entity(`c360.semmachina.bellweather.world.location.place-${index}`)
 							)
 						)
 					}
@@ -983,7 +981,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		});
 		const locations = Array.from({ length: 999 }, (_, index) =>
 			entity(
-				`c360.semmachina.bellweather.bellweather-maze.location.place-${String(index).padStart(3, '0')}`,
+				`c360.semmachina.bellweather.world.location.place-${String(index).padStart(3, '0')}`,
 				`Place ${index}`
 			)
 		);

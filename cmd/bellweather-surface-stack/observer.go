@@ -366,7 +366,7 @@ func diagnosticHandlerWithTimeout(obs observer, worldPrefix, caseID string, time
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
-		entityID := strings.TrimSuffix(worldPrefix, ".") + ".turn." + turnID
+		entityID := strings.TrimSuffix(worldPrefix, ".") + "." + vocabulary.DomainEngine + ".turn." + turnID
 		observation, err := obs.observeTurn(ctx, entityID)
 		if err != nil {
 			writeObservationError(w, err)

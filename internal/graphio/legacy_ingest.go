@@ -10,6 +10,7 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/pkg/projection"
+	semtypes "github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/projectioncontract"
 )
@@ -19,10 +20,11 @@ const subjectMutationReconcile = "graph.mutation.entity.reconcile"
 // isLegacyExactRevisionError detects the wire-JSON mismatch between
 // semengine/pkg/projection.MutationClient (decodes "kv_revision") and
 // semstreams@v1.0.0-beta.160 graph-ingest (encodes "kvRevision").
+// It intentionally does NOT match native statement-metadata failures so
+// invalid native entities are never rescued by the legacy fallback.
 // shortcut: remove in #6 when graph-ingest moves from semstreams to semengine
 func isLegacyExactRevisionError(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "exact entity response has zero KV revision") ||
-		strings.Contains(err.Error(), "missing_statement_metadata"))
+	return err != nil && strings.Contains(err.Error(), "exact entity response has zero KV revision")
 }
 
 // backfillLegacyLifecycleSource fills Source on semstreams/pkg/lifecycle
@@ -86,14 +88,92 @@ func (s *Store) readLegacyExactEntity(ctx context.Context, id string) (*graph.En
 	if err := json.Unmarshal(reply, &exact); err != nil {
 		return nil, 0, fmt.Errorf("decode exact entity response %s: %w", id, err)
 	}
-	rev := exact.KVRevision
-	if rev == 0 {
-		rev = exact.LegacyKVRevision
-	}
-	if exact.Entity == nil || rev == 0 {
+	if exact.KVRevision != 0 || exact.LegacyKVRevision == 0 || exact.Entity == nil {
 		return nil, 0, fmt.Errorf("get entity %s: invalid exact authority response", id)
 	}
-	return exact.Entity.Clone(), rev, nil
+	if exact.Entity.ID != id {
+		return nil, 0, fmt.Errorf("get entity %s: response entity id %q does not match requested id", id, exact.Entity.ID)
+	}
+	entities := []graph.EntityState{*exact.Entity.Clone()}
+	backfillLegacyLifecycleSource(entities)
+	if err := graph.ValidateDecodedEntityStates(entities); err != nil {
+		return nil, 0, fmt.Errorf("get entity %s: %w", id, err)
+	}
+	return &entities[0], exact.LegacyKVRevision, nil
+}
+
+func lookupLegacyContract(target projectioncontract.Target) (projection.Contract, projection.PredicateGroup, error) {
+	for _, contract := range projectioncontract.Contracts() {
+		if contract.Name != target.Contract {
+			continue
+		}
+		for _, group := range contract.Groups {
+			if group.Name == target.Group {
+				if group.Mode != projection.ModeReconcile {
+					return projection.Contract{}, projection.PredicateGroup{},
+						fmt.Errorf("contract %q group %q is not reconcile mode", target.Contract, target.Group)
+				}
+				return contract, group, nil
+			}
+		}
+	}
+	return projection.Contract{}, projection.PredicateGroup{},
+		fmt.Errorf("unknown projection target %s/%s", target.Contract, target.Group)
+}
+
+func validateLegacyReconcileInputs(
+	contract projection.Contract,
+	group projection.PredicateGroup,
+	entityID string,
+	desired []message.Triple,
+) error {
+	matches, err := semtypes.MatchEntityIDPattern(contract.EntityPattern, entityID)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("entity %q is outside contract %q pattern", entityID, contract.Name)
+	}
+	allowed := make(map[string]struct{}, len(group.Predicates))
+	for _, predicate := range group.Predicates {
+		allowed[predicate] = struct{}{}
+	}
+	for index, triple := range desired {
+		if triple.Subject != entityID {
+			return fmt.Errorf("triple[%d] subject %q does not match entity %q", index, triple.Subject, entityID)
+		}
+		if _, ok := allowed[triple.Predicate]; !ok {
+			return fmt.Errorf("predicate %q is outside group %q", triple.Predicate, group.Name)
+		}
+	}
+	return nil
+}
+
+func validateLegacyResidentEntity(contract projection.Contract, entityID string, resident *graph.EntityState) error {
+	if resident == nil {
+		return errors.New("resident entity is required")
+	}
+	if err := semtypes.ValidateEntityID(resident.ID); err != nil {
+		return err
+	}
+	if resident.ID != entityID {
+		return fmt.Errorf("resident entity %q does not match requested %q", resident.ID, entityID)
+	}
+	matches, err := semtypes.MatchEntityIDPattern(contract.EntityPattern, resident.ID)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("entity %q is outside contract %q pattern", resident.ID, contract.Name)
+	}
+	if !resident.MessageType.IsValid() {
+		return errors.New("entity message type is required")
+	}
+	if contract.MessageType.IsValid() && !resident.MessageType.Equal(contract.MessageType) {
+		return fmt.Errorf("entity message type %q does not match contract %q message type %q",
+			resident.MessageType.Key(), contract.Name, contract.MessageType.Key())
+	}
+	return nil
 }
 
 // reconcileLegacyIngest completes a reconcile against semstreams graph-ingest
@@ -108,18 +188,42 @@ func (s *Store) reconcileLegacyIngest(
 	expectedRevision uint64,
 	desired []message.Triple,
 ) (*graph.EntityState, error) {
-	predicates := projectioncontract.Predicates(target)
-	if len(predicates) == 0 {
-		return nil, fmt.Errorf("reconcile %s/%s into %s: unknown projection target", target.Contract, target.Group, entityID)
+	contract, group, err := lookupLegacyContract(target)
+	if err != nil {
+		return nil, &projection.MutationError{
+			Operation: projection.MutationOperationReconcile,
+			Kind:      projection.MutationInvalid,
+			Commit:    projection.CommitNotCommitted,
+			Err:       err,
+		}
+	}
+	if err := validateLegacyReconcileInputs(contract, group, entityID, desired); err != nil {
+		return nil, &projection.MutationError{
+			Operation: projection.MutationOperationReconcile,
+			Kind:      projection.MutationInvalid,
+			Commit:    projection.CommitNotCommitted,
+			Err:       err,
+		}
+	}
+	// Always read and validate the resident entity even when expectedRevision > 0:
+	// graph-ingest's reconcile checks no contract, so this check holds the stored
+	// entity to the contract's message type and pattern.
+	resident, rev, err := s.readLegacyExactEntity(ctx, entityID)
+	if err != nil {
+		if codeOf(err) == graph.ErrorCodeEntityNotFound {
+			return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, err)
+		}
+		return nil, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, err)
+	}
+	if err := validateLegacyResidentEntity(contract, entityID, resident); err != nil {
+		return nil, &projection.MutationError{
+			Operation: projection.MutationOperationReconcile,
+			Kind:      projection.MutationInvalid,
+			Commit:    projection.CommitNotCommitted,
+			Err:       err,
+		}
 	}
 	if expectedRevision == 0 {
-		_, rev, err := s.readLegacyExactEntity(ctx, entityID)
-		if err != nil {
-			if codeOf(err) == graph.ErrorCodeEntityNotFound {
-				return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, err)
-			}
-			return nil, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, err)
-		}
 		expectedRevision = rev
 	}
 	meta := reconcileMetadata(entityID, desired)
@@ -133,7 +237,7 @@ func (s *Store) reconcileLegacyIngest(
 	}{
 		EntityID:         entityID,
 		ExpectedRevision: expectedRevision,
-		Predicates:       predicates,
+		Predicates:       group.Predicates,
 		Desired:          desired,
 		RequestID:        meta.RequestID,
 		TraceID:          meta.TraceID,
@@ -146,7 +250,7 @@ func (s *Store) reconcileLegacyIngest(
 		if codeOf(err) == graph.ErrorCodeEntityNotFound {
 			return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, err)
 		}
-		if strings.Contains(err.Error(), "revision mismatch") || strings.Contains(err.Error(), "revision_mismatch") {
+		if codeOf(err) == graph.ErrorCodeRevisionMismatch {
 			return nil, &projection.MutationError{
 				Operation: projection.MutationOperationReconcile,
 				Kind:      projection.MutationRevisionConflict,
@@ -158,15 +262,29 @@ func (s *Store) reconcileLegacyIngest(
 	}
 	var resp graph.EntityMutationResponse
 	if err := json.Unmarshal(reply, &resp); err != nil {
-		return nil, fmt.Errorf("reconcile %s/%s into %s: decode response: %w", target.Contract, target.Group, entityID, err)
-	}
-	if resp.Entity == nil || resp.KVRevision == 0 {
 		return nil, &projection.MutationError{
 			Operation: projection.MutationOperationReconcile,
-			Kind:      projection.MutationRevisionConflict,
-			Commit:    projection.CommitNotCommitted,
-			Err:       errors.New("legacy reconcile returned empty entity or zero revision"),
+			Kind:      projection.MutationCommitUnknown,
+			Commit:    projection.CommitUnknown,
+			Err:       fmt.Errorf("decode reconcile response: %w", err),
+		}
+	}
+	if (resp.Outcome != graph.MutationApplied && resp.Outcome != graph.MutationUnchanged) ||
+		resp.Entity == nil || resp.Entity.ID != entityID || resp.KVRevision == 0 {
+		return nil, &projection.MutationError{
+			Operation: projection.MutationOperationReconcile,
+			Kind:      projection.MutationCommitUnknown,
+			Commit:    projection.CommitUnknown,
+			Err: fmt.Errorf("legacy reconcile returned incomplete reply (outcome=%q entity_id=%q rev=%d)",
+				resp.Outcome, entityIDOf(resp.Entity), resp.KVRevision),
 		}
 	}
 	return resp.Entity.Clone(), nil
+}
+
+func entityIDOf(entity *graph.EntityState) string {
+	if entity == nil {
+		return ""
+	}
+	return entity.ID
 }

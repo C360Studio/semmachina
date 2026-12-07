@@ -6,10 +6,10 @@ import { cert, key } from './tls-fixture.mjs';
 
 const ACTION_ID = 'act-fixture-7';
 const TURN_ID = `turn-${ACTION_ID}`;
-const PLAYER_ID = 'c360.semmachina.bellweather.bellweather-maze.player.detective';
-const COMPANION_ID = 'c360.semmachina.bellweather.bellweather-maze.character.wren';
-const GREENHOUSE_ID = 'c360.semmachina.bellweather.bellweather-maze.location.green';
-const MAZE_ID = 'c360.semmachina.bellweather.bellweather-maze.location.maze';
+const PLAYER_ID = 'c360.semmachina.bellweather.world.player.detective';
+const COMPANION_ID = 'c360.semmachina.bellweather.world.character.wren';
+const GREENHOUSE_ID = 'c360.semmachina.bellweather.world.location.green';
+const MAZE_ID = 'c360.semmachina.bellweather.world.location.maze';
 const DISCONNECT_ACTION = 'Disconnect before acceptance';
 const RESOLVED_AT = '2026-08-03T14:15:30.123456Z';
 const RETRIEVAL_DELAY_MS = 260;

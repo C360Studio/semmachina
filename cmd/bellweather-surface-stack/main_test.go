@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -66,7 +68,7 @@ func TestRequirePaidOptInDoesNotEchoSecrets(t *testing.T) {
 }
 
 func TestProbeGraphQLRequiresKnownLocationAndRelationshipsShape(t *testing.T) {
-	locationID := "c360.semmachina.run.bellweather-maze.location.fete-green-place"
+	locationID := "c360.local.run.world.location.fete-green-place"
 	original := graphqlHTTPClient
 	graphqlHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var request struct {
@@ -82,7 +84,7 @@ func TestProbeGraphQLRequiresKnownLocationAndRelationshipsShape(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})}
 	defer func() { graphqlHTTPClient = original }()
-	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.semmachina.run.bellweather-maze.location", locationID); err != nil {
+	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err != nil {
 		t.Fatalf("probeGraphQL() = %v", err)
 	}
 }
@@ -92,7 +94,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestProbeGraphQLRefusesAbsentNullAndErrors(t *testing.T) {
-	locationID := "c360.semmachina.run.bellweather-maze.location.fete-green-place"
+	locationID := "c360.local.run.world.location.fete-green-place"
 	for _, test := range []struct{ name, relationshipBody string }{
 		{"absent", `{"data":{}}`},
 		{"null", `{"data":{"relationships":null}}`},
@@ -109,7 +111,7 @@ func TestProbeGraphQLRefusesAbsentNullAndErrors(t *testing.T) {
 				}
 				return test.relationshipBody
 			})
-			if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.semmachina.run.bellweather-maze.location", locationID); err == nil {
+			if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
 				t.Fatal("probeGraphQL() error = nil")
 			}
 		})
@@ -117,7 +119,7 @@ func TestProbeGraphQLRefusesAbsentNullAndErrors(t *testing.T) {
 }
 
 func TestProbeGraphQLRefusesMalformedRelationshipMembers(t *testing.T) {
-	locationID := "c360.semmachina.run.bellweather-maze.location.fete-green-place"
+	locationID := "c360.local.run.world.location.fete-green-place"
 	for _, body := range []string{
 		`{"data":{"relationships":[{}]}}`,
 		`{"data":{"relationships":[{"from":"a","to":"b"}]}}`,
@@ -134,14 +136,14 @@ func TestProbeGraphQLRefusesMalformedRelationshipMembers(t *testing.T) {
 			}
 			return body
 		})
-		if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.semmachina.run.bellweather-maze.location", locationID); err == nil {
+		if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
 			t.Fatalf("probeGraphQL() accepted %s", body)
 		}
 	}
 }
 
 func TestProbeGraphQLRejectsBeta159Relationships(t *testing.T) {
-	locationID := "c360.semmachina.run.bellweather-maze.location.fete-green-place"
+	locationID := "c360.local.run.world.location.fete-green-place"
 	withGraphQLTransport(t, func(r *http.Request) string {
 		var request struct {
 			Query string `json:"query"`
@@ -152,13 +154,13 @@ func TestProbeGraphQLRejectsBeta159Relationships(t *testing.T) {
 		}
 		return `{"data":{"relationships":[{"from_entity_id":"a","to_entity_id":"b","edge_type":"world.relation.knows"}]}}`
 	})
-	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.semmachina.run.bellweather-maze.location", locationID); err == nil {
+	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
 		t.Fatal("probeGraphQL() accepted retired beta.159 relationship fields")
 	}
 }
 
 func TestProbeGraphQLRejectsConflictingDualRelationships(t *testing.T) {
-	locationID := "c360.semmachina.run.bellweather-maze.location.fete-green-place"
+	locationID := "c360.local.run.world.location.fete-green-place"
 	withGraphQLTransport(t, func(r *http.Request) string {
 		var request struct {
 			Query string `json:"query"`
@@ -169,7 +171,7 @@ func TestProbeGraphQLRejectsConflictingDualRelationships(t *testing.T) {
 		}
 		return `{"data":{"relationships":[{"from":"a","to":"b","predicate":"p","from_entity_id":"x","to_entity_id":"b","edge_type":"p"}]}}`
 	})
-	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.semmachina.run.bellweather-maze.location", locationID); err == nil {
+	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
 		t.Fatal("probeGraphQL() accepted conflicting dual relationship")
 	}
 }
@@ -277,12 +279,14 @@ func TestStopEngineSupervisorTimesOutWithoutAStopCallback(t *testing.T) {
 
 type fakeObserver struct {
 	turnCalls, caseCalls int
+	lastTurnEntityID     string
 	turnErr, caseErr     error
 	blockTurn            bool
 }
 
-func (o *fakeObserver) observeTurn(ctx context.Context, _ string) (turnObservation, error) {
+func (o *fakeObserver) observeTurn(ctx context.Context, entityID string) (turnObservation, error) {
 	o.turnCalls++
+	o.lastTurnEntityID = entityID
 	if o.blockTurn {
 		<-ctx.Done()
 		return turnObservation{}, ctx.Err()
@@ -303,14 +307,18 @@ func (o *fakeObserver) casePhase(context.Context, string) (vocabulary.CasePhase,
 	return vocabulary.CasePhaseDiscovery, o.caseErr
 }
 
+// spec: world-loading / Deterministic canonical entity ID derivation
 func TestDiagnosticTurnIsSafeAuthoritativeJSON(t *testing.T) {
 	obs := &fakeObserver{}
-	h := diagnosticHandler(obs, "c360.semmachina.run.bellweather-maze", "case-id")
+	h := diagnosticHandler(obs, "c360.local.run", "case-id")
 	req := httptest.NewRequest(http.MethodGet, "/turns/turn-42", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
+	}
+	if obs.lastTurnEntityID != "c360.local.run.engine.turn.turn-42" {
+		t.Fatalf("observed turn entity = %q, want ADR-102 c360.local.run.engine.turn.turn-42", obs.lastTurnEntityID)
 	}
 	var got map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
@@ -442,7 +450,7 @@ func (r *recordingEntityReader) GetEntity(ctx context.Context, id string) (*grap
 }
 
 func TestProductionObserverReturnsPhaseTripleProgressWithZeroEntityUpdatedAt(t *testing.T) {
-	turnID, caseID := "prefix.turn.turn-42", "prefix.case.main"
+	turnID, caseID := "prefix.engine.turn.turn-42", "prefix.case.main"
 	at := time.Date(2026, time.August, 3, 13, 0, 0, 0, time.FixedZone("test-offset", -5*60*60))
 	reader := &recordingEntityReader{
 		reads: map[string]int{}, errs: map[string]error{}, states: map[string]*graph.EntityState{
@@ -481,32 +489,32 @@ func TestProductionObserverClassifiesReturnedEntityAnomaliesAsAcceptedTurnInvari
 		errs   map[string]error
 	}{
 		{name: "nil entity", states: map[string]*graph.EntityState{
-			"prefix.turn.turn-42": nil,
+			"prefix.engine.turn.turn-42": nil,
 		}, errs: map[string]error{}},
 		{name: "phase missing", states: map[string]*graph.EntityState{
-			"prefix.turn.turn-42": {ID: "prefix.turn.turn-42"},
+			"prefix.engine.turn.turn-42": {ID: "prefix.engine.turn.turn-42"},
 		}, errs: map[string]error{}},
 		{name: "phase invalid", states: map[string]*graph.EntityState{
-			"prefix.turn.turn-42": {
-				ID: "prefix.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: "not-a-phase", Timestamp: time.Now()}},
+			"prefix.engine.turn.turn-42": {
+				ID: "prefix.engine.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: "not-a-phase", Timestamp: time.Now()}},
 			},
 		}, errs: map[string]error{}},
 		{name: "phase duplicated", states: map[string]*graph.EntityState{
-			"prefix.turn.turn-42": {
-				ID: "prefix.turn.turn-42", Triples: []message.Triple{
+			"prefix.engine.turn.turn-42": {
+				ID: "prefix.engine.turn.turn-42", Triples: []message.Triple{
 					{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseAdjudicating), Timestamp: time.Now()},
 					{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseResolving), Timestamp: time.Now()},
 				},
 			},
 		}, errs: map[string]error{}},
 		{name: "phase is not a string", states: map[string]*graph.EntityState{
-			"prefix.turn.turn-42": {
-				ID: "prefix.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: 42, Timestamp: time.Now()}},
+			"prefix.engine.turn.turn-42": {
+				ID: "prefix.engine.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: 42, Timestamp: time.Now()}},
 			},
 		}, errs: map[string]error{}},
 		{name: "phase timestamp is zero", states: map[string]*graph.EntityState{
-			"prefix.turn.turn-42": {
-				ID: "prefix.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseAdjudicating)}},
+			"prefix.engine.turn.turn-42": {
+				ID: "prefix.engine.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseAdjudicating)}},
 			},
 		}, errs: map[string]error{}},
 	} {
@@ -521,16 +529,16 @@ func TestProductionObserverClassifiesReturnedEntityAnomaliesAsAcceptedTurnInvari
 				strings.TrimSpace(rec.Body.String()) != `{"error":"accepted_turn_invariant"}` {
 				t.Fatalf("response = %d %q", rec.Code, rec.Body.String())
 			}
-			if reader.reads["prefix.turn.turn-42"] != 1 || reader.reads["prefix.case.main"] != 0 {
+			if reader.reads["prefix.engine.turn.turn-42"] != 1 || reader.reads["prefix.case.main"] != 0 {
 				t.Fatalf("entity reads = turn:%d case:%d, want 1/0",
-					reader.reads["prefix.turn.turn-42"], reader.reads["prefix.case.main"])
+					reader.reads["prefix.engine.turn.turn-42"], reader.reads["prefix.case.main"])
 			}
 		})
 	}
 }
 
 func TestProductionObserverClassifiesOnlyTypedMissingEntityAsTransitional(t *testing.T) {
-	turnID, caseID := "prefix.turn.turn-42", "prefix.case.main"
+	turnID, caseID := "prefix.engine.turn.turn-42", "prefix.case.main"
 	reader := &recordingEntityReader{
 		states: map[string]*graph.EntityState{},
 		errs:   map[string]error{turnID: fmt.Errorf("read graph: %w", graphio.ErrEntityNotFound)},
@@ -633,5 +641,52 @@ func TestDiagnosticTurnMapsCasePhaseInvariantAfterOneTurnAndCaseRead(t *testing.
 	}
 	if obs.turnCalls != 1 || obs.caseCalls != 1 {
 		t.Fatalf("observer reads = turn:%d case:%d, want 1/1", obs.turnCalls, obs.caseCalls)
+	}
+}
+
+// spec: world-loading / Deterministic canonical entity ID derivation
+func TestReadyManifest_AcceptedByWebSurfaceContractRunner(t *testing.T) {
+	opts := options{
+		playerAddr:     "127.0.0.1:43101",
+		graphAddr:      "127.0.0.1:43102",
+		diagnosticAddr: "127.0.0.1:43103",
+	}
+	ready := buildReadyManifest(
+		opts,
+		"/play",
+		"http://127.0.0.1:43102/graphql",
+		"c360.local.bellweather-run-1",
+		"c360.local.bellweather-run-1.engine.campaign.main",
+	)
+	line, err := json.Marshal(ready)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	contractPath, err := filepath.Abs(filepath.Join("..", "..", "web", "tests", "bellweather-surface-contract.mjs"))
+	if err != nil {
+		t.Fatalf("resolve contract path: %v", err)
+	}
+	script := `
+import { pathToFileURL } from 'node:url';
+const { parseStackManifest, buildWebServerEnvironment } = await import(pathToFileURL(process.argv[1]).href);
+const manifest = parseStackManifest(process.argv[2]);
+const env = buildWebServerEnvironment(manifest);
+process.stdout.write(JSON.stringify({ manifest, env }));
+`
+	cmd := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", script, contractPath, string(line))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web runner rejected Go-emitted manifest %s: %v\noutput: %s", line, err, out)
+	}
+	var parsed struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("decode node output %s: %v", out, err)
+	}
+	if parsed.Env["SEMMACHINA_WORLD_PLATFORM"] != "local" ||
+		parsed.Env["SEMMACHINA_WORLD_NAMESPACE"] != "bellweather-run-1" ||
+		parsed.Env["SEMMACHINA_PLAYER_ID"] != "c360.local.bellweather-run-1.world.player.rowan" {
+		t.Fatalf("unexpected web server env from Go manifest: %+v", parsed.Env)
 	}
 }

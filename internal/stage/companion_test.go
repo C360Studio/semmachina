@@ -246,6 +246,15 @@ func importedState(id string, kind vocabulary.EntityKind, triples ...message.Tri
 func companionFixture(t *testing.T, withBond bool, policy vocabulary.CompanionPolicy) (*CompanionStage, *companionGraph, *companionArtifacts, *companionProjector, *companionPrompt, *companionTasks, string) {
 	t.Helper()
 	g := &companionGraph{states: map[string]*graph.EntityState{}}
+	campaignID := "c360.semmachina.world1.engine.campaign.main"
+	g.states[campaignID] = &graph.EntityState{
+		ID:          campaignID,
+		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion},
+		Triples: []message.Triple{{
+			Subject: campaignID, Predicate: vocabulary.CampaignTemplateID.String(), Object: "starter",
+			Source: "campaign-instantiation", Context: campaignID,
+		}},
+	}
 	g.states[companionTurnEntity] = &graph.EntityState{ID: companionTurnEntity, Triples: []message.Triple{
 		{Subject: companionTurnEntity, Predicate: vocabulary.TurnActionPlayer.String(), Object: companionPlayer},
 		{Subject: companionTurnEntity, Predicate: vocabulary.TurnActionScene.String(), Object: companionScene},

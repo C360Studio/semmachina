@@ -99,6 +99,17 @@ func validAuthority(t *testing.T) (*Authority, *authorityGraph, string) {
 		t.Fatal(err)
 	}
 	g := &authorityGraph{states: map[string]*graph.EntityState{}}
+	campaignID := "c360.semmachina.world1.engine.campaign.main"
+	g.states[campaignID] = &graph.EntityState{
+		ID:          campaignID,
+		MessageType: message.Type{Domain: "semmachina", Category: "campaign_entity", Version: "v1"},
+		UpdatedAt:   time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC),
+		Triples: []message.Triple{{
+			Subject: campaignID, Predicate: vocabulary.CampaignTemplateID.String(), Object: "starter",
+			Source: "campaign-instantiation", Context: campaignID,
+			Timestamp: time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC),
+		}},
+	}
 	g.states[playerID] = state(playerID, vocabulary.EntityKindPlayer, fact(playerID, vocabulary.PlayerCharacterCurrent, actorID))
 	g.states[actorID] = state(actorID, vocabulary.EntityKindCharacter, fact(actorID, vocabulary.WorldLocationCurrent, locationID))
 	g.states[companionID] = state(companionID, vocabulary.EntityKindCharacter,
@@ -266,5 +277,20 @@ func TestAuthority_ResetSharesTheBondTransactionBoundary(t *testing.T) {
 	}
 	if bond.HintLevel != vocabulary.HintLevelNudge {
 		t.Fatal(fmt.Sprintf("reset interleaving left hint level %s, want nudge", bond.HintLevel))
+	}
+}
+
+// spec: world-loading / Deterministic canonical entity ID derivation
+func TestAuthority_RejectsForeignTemplateProvenanceOnImportedFact(t *testing.T) {
+	authority, g, bondID := validAuthority(t)
+	bondState := g.states[bondID]
+	for i := range bondState.Triples {
+		if bondState.Triples[i].Predicate == vocabulary.CompanionBondPolicy.String() {
+			bondState.Triples[i].Context = "foreign-world@1.0.0"
+		}
+	}
+	_, err := authority.ValidateBond(t.Context(), bondID, playerID, companionID)
+	if !errors.Is(err, ErrBondIntegrity) {
+		t.Fatalf("ValidateBond with foreign template provenance = %v, want ErrBondIntegrity", err)
 	}
 }

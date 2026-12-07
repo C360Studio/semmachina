@@ -4,7 +4,7 @@ import type { SessionController } from '$lib/player-session/session-controller';
 import type { SessionEvent, SessionState } from '$lib/player-session/session-machine';
 import type { WorldProjection } from '$lib/server/world-projection';
 
-const WORLD_PREFIX = 'c360.semmachina.demo.bellweather-maze.location';
+const WORLD_PREFIX = 'c360.semmachina.demo.world.location';
 
 const place = (slug: string, label: string, connections: readonly string[]) => ({
 	id: `${WORLD_PREFIX}.${slug}`,

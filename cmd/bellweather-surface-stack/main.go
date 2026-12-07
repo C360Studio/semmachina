@@ -186,11 +186,7 @@ func run(ctx context.Context, opts options) (runErr error) {
 		}
 	}()
 
-	ready := manifest{
-		Status: "ready", PlayerWebSocketURL: "ws://" + opts.playerAddr + cfg.Socket.Path,
-		GraphQLURL: graphqlURL, DiagnosticsURL: "http://" + opts.diagnosticAddr,
-		WorldPrefix: worldPrefix, CampaignID: engine.CampaignID(),
-	}
+	ready := buildReadyManifest(opts, cfg.Socket.Path, graphqlURL, worldPrefix, engine.CampaignID())
 	if err := json.NewEncoder(os.Stdout).Encode(ready); err != nil {
 		return fmt.Errorf("write ready manifest: %w", err)
 	}
@@ -204,6 +200,17 @@ func run(ctx context.Context, opts options) (runErr error) {
 			return nil
 		}
 		return context.Cause(runtimeCtx)
+	}
+}
+
+func buildReadyManifest(opts options, socketPath, graphqlURL, worldPrefix, campaignID string) manifest {
+	return manifest{
+		Status:             "ready",
+		PlayerWebSocketURL: "ws://" + opts.playerAddr + socketPath,
+		GraphQLURL:         graphqlURL,
+		DiagnosticsURL:     "http://" + opts.diagnosticAddr,
+		WorldPrefix:        worldPrefix,
+		CampaignID:         campaignID,
 	}
 }
 

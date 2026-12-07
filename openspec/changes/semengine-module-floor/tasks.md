@@ -18,4 +18,10 @@
 ## 4. Verify & Close
 
 - [x] 4.1 Run `task verify` (`ateam:doctor`, `lint`, `build`, `spec:check`, `test:unit`, `frontend:test`), mutation check (`task mutate:check`) on new/modified non-trivial logic, and Docker integration tests for touched NATS/graph/protected-write seams.
-- [ ] 4.2 Archive `openspec/changes/semengine-module-floor` to `openspec/changes/archive/<date>-semengine-module-floor/` in one docs-only commit after approving review record.
+- [x] 4.2 Address round-1 review (`#issuecomment-7495528831`):
+  - [x] 4.2.1 Finding 1: Align Bellweather web surface (`cmd/bellweather-surface-stack`, `web/tests/bellweather-surface-contract.mjs`, `web/src/lib/server/deployment-config.ts`, and sibling scope/prefix helpers) to ADR-102 (`org.platform.world_ns.domain.type.instance`, configured platform, `world.player`/`world.location`/`engine.campaign`) and exercise a Go-emitted manifest through the web runner.
+  - [x] 4.2.2 Finding 2: Preserve `Datatype` and `ExpiresAt` across `internal/payload/registry.go`'s legacy triple adapter and extend `worldentity_test.go` through `RegisterLegacyPayloads`.
+  - [x] 4.2.3 Finding 3: Bind campaign resume (`internal/campaign/gate.go`), birth readback, and imported-fact provenance (`internal/companion/authority.go` and siblings) to recorded `campaign.template.id`, with tests for template A -> template B rejection and foreign-template provenance rejection.
+  - [x] 4.2.4 Finding 4: Restrict `internal/graphio/legacy_ingest.go` compatibility to legacy wire format, preserve requested entity ID + stored-state metadata validation, and enforce resident projection contract / message type on both automatic and explicit revision-fenced reconciles, with tests.
+  - [x] 4.2.5 Finding 5: Preserve commit-unknown on malformed/incomplete mutation replies in `internal/graphio/legacy_ingest.go`, validate outcome and returned entity ID, and reserve `MutationRevisionConflict` for classified revision-mismatch responses so `RetryRevisionConflict` runs once on incomplete replies, with tests.
+- [ ] 4.3 Archive `openspec/changes/semengine-module-floor` to `openspec/changes/archive/<date>-semengine-module-floor/` in one docs-only commit after approving review record.

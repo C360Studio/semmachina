@@ -45,7 +45,7 @@ func failedTurnState(reason any, refs ...any) *graph.EntityState {
 	for _, ref := range refs {
 		triples = append(triples, message.Triple{Predicate: vocabulary.TurnFailureRef.String(), Object: ref})
 	}
-	return &graph.EntityState{ID: "prefix.turn.turn-42", Triples: triples}
+	return &graph.EntityState{ID: "prefix.engine.turn.turn-42", Triples: triples}
 }
 
 func failureCaseState() *graph.EntityState {
@@ -75,7 +75,7 @@ func TestHintProofFromExposesFieldsOnlyForExactProofTuple(t *testing.T) {
 }
 
 func TestDiagnosticHandlerOmitsFieldsFromUnprovedHintTuple(t *testing.T) {
-	turnID, caseID := "prefix.turn.turn-42", "prefix.case.main"
+	turnID, caseID := "prefix.engine.turn.turn-42", "prefix.case.main"
 	turnState := &graph.EntityState{ID: turnID, Triples: []message.Triple{
 		{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseComplete), Timestamp: time.Now()},
 		{Predicate: vocabulary.TurnCaseDecisionKind.String(), Object: string(payload.CaseDecisionObserve)},
@@ -102,7 +102,7 @@ func TestDiagnosticHandlerOmitsFieldsFromUnprovedHintTuple(t *testing.T) {
 }
 
 func TestProductionObserverProjectsOnlyClosedFailureReasonAndClass(t *testing.T) {
-	turnEntityID, caseID := "prefix.turn.turn-42", "prefix.case.main"
+	turnEntityID, caseID := "prefix.engine.turn.turn-42", "prefix.case.main"
 	ref := content.Ref{Instance: "CONTENT", Key: "turn/turn-42/failure"}
 	reader := &recordingEntityReader{states: map[string]*graph.EntityState{
 		turnEntityID: failedTurnState(string(vocabulary.FailurePersonaLoopFailed), ref.String()),
@@ -144,8 +144,8 @@ func TestProductionObserverProjectsClosedKnowledgeAuthorizationReason(t *testing
 	}, errs: map[string]error{}}
 	obs := &productionObserver{graph: &recordingEntityReader{
 		states: map[string]*graph.EntityState{
-			"prefix.turn.turn-42": failedTurnState(string(vocabulary.FailureKnowledgeUnauthorized), ref.String()),
-			"prefix.case.main":    failureCaseState(),
+			"prefix.engine.turn.turn-42": failedTurnState(string(vocabulary.FailureKnowledgeUnauthorized), ref.String()),
+			"prefix.case.main":           failureCaseState(),
 		}, errs: map[string]error{}, reads: map[string]int{},
 	}, details: details}
 	rec := httptest.NewRecorder()
@@ -190,10 +190,10 @@ func TestProductionObserverMapsLegacyAndReflessFailuresWithoutOpenText(t *testin
 				details.details[test.ref.String()] = test.detail
 			}
 			obs := &productionObserver{graph: &recordingEntityReader{
-				states: map[string]*graph.EntityState{"prefix.turn.turn-42": state},
+				states: map[string]*graph.EntityState{"prefix.engine.turn.turn-42": state},
 				errs:   map[string]error{}, reads: map[string]int{},
 			}, details: details}
-			got, err := obs.observeTurn(t.Context(), "prefix.turn.turn-42")
+			got, err := obs.observeTurn(t.Context(), "prefix.engine.turn.turn-42")
 			if err != nil {
 				t.Fatalf("observeTurn: %v", err)
 			}
@@ -212,14 +212,14 @@ func TestProductionObserverRejectsFailureEvidenceOnNonfailedTurns(t *testing.T) 
 		{Predicate: vocabulary.TurnFailureReason.String(), Object: string(vocabulary.FailureEffectInvalid)},
 		{Predicate: vocabulary.TurnFailureRef.String(), Object: "not-even-a-reference"},
 	} {
-		state := &graph.EntityState{ID: "prefix.turn.turn-42", Triples: []message.Triple{
+		state := &graph.EntityState{ID: "prefix.engine.turn.turn-42", Triples: []message.Triple{
 			{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseComplete), Timestamp: time.Now()},
 			evidence,
 		}}
 		obs := &productionObserver{graph: &recordingEntityReader{
-			states: map[string]*graph.EntityState{"prefix.turn.turn-42": state}, errs: map[string]error{}, reads: map[string]int{},
+			states: map[string]*graph.EntityState{"prefix.engine.turn.turn-42": state}, errs: map[string]error{}, reads: map[string]int{},
 		}}
-		_, err := obs.observeTurn(t.Context(), "prefix.turn.turn-42")
+		_, err := obs.observeTurn(t.Context(), "prefix.engine.turn.turn-42")
 		if !errors.Is(err, errFailureStateInvariant) {
 			t.Fatalf("predicate %q: error = %v, want failure state invariant", evidence.Predicate, err)
 		}
@@ -244,7 +244,7 @@ func TestDiagnosticFailureDetailReadErrorsHaveStableHTTPClasses(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			obs := &productionObserver{
 				graph: &recordingEntityReader{states: map[string]*graph.EntityState{
-					"prefix.turn.turn-42": failedTurnState(string(vocabulary.FailureEffectInvalid), ref.String()),
+					"prefix.engine.turn.turn-42": failedTurnState(string(vocabulary.FailureEffectInvalid), ref.String()),
 				}, errs: map[string]error{}, reads: map[string]int{}},
 				details: &recordingFailureDetailReader{errs: map[string]error{ref.String(): test.err}},
 			}
@@ -265,7 +265,7 @@ func TestProductionObserverRejectsForeignFailureKeyBeforeObjectRead(t *testing.T
 	}
 	obs := &productionObserver{
 		graph: &recordingEntityReader{states: map[string]*graph.EntityState{
-			"prefix.turn.turn-42": failedTurnState(string(vocabulary.FailureEffectInvalid), foreignRef.String()),
+			"prefix.engine.turn.turn-42": failedTurnState(string(vocabulary.FailureEffectInvalid), foreignRef.String()),
 		}, errs: map[string]error{}, reads: map[string]int{}},
 		details: details,
 	}
@@ -355,11 +355,11 @@ func TestProductionObserverFailsClosedOnMalformedFailureEvidence(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			obs := &productionObserver{
 				graph: &recordingEntityReader{states: map[string]*graph.EntityState{
-					"prefix.turn.turn-42": test.state,
+					"prefix.engine.turn.turn-42": test.state,
 				}, errs: map[string]error{}, reads: map[string]int{}},
 				details: &recordingFailureDetailReader{details: test.details, errs: test.errs},
 			}
-			_, err := obs.observeTurn(t.Context(), "prefix.turn.turn-42")
+			_, err := obs.observeTurn(t.Context(), "prefix.engine.turn.turn-42")
 			wantErr := test.wantErr
 			if wantErr == nil {
 				wantErr = errFailureStateInvariant

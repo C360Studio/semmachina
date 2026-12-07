@@ -14,7 +14,7 @@ const safeEnvironment: DeploymentEnvironment = {
 	SEMMACHINA_CREATOR_CREDENTIAL: 'creator-secret-that-is-long',
 	SEMMACHINA_PLAYER_BEARER: 'player-bearer-that-is-distinct',
 	SEMMACHINA_PLAYER_WS_URL: 'ws://127.0.0.1:8081/play',
-	SEMMACHINA_PLAYER_ID: 'c360.semmachina.bellweather.bellweather-maze.player.detective'
+	SEMMACHINA_PLAYER_ID: 'c360.semmachina.bellweather.world.player.detective'
 };
 
 function load(overrides: DeploymentEnvironment = {}) {
@@ -44,8 +44,9 @@ describe('surface deployment configuration', () => {
 		['SEMMACHINA_PLAYER_WS_URL', 'wss://player.example.test/play'],
 		['SEMMACHINA_PLAYER_WS_URL', 'ws://10.0.0.2/play'],
 		['SEMMACHINA_PLAYER_WS_URL', 'ws://127.0.0.1/play?player=other'],
-		['SEMMACHINA_PLAYER_ID', 'c360.semmachina.bellweather.bellweather-maze.npc.detective'],
-		['SEMMACHINA_PLAYER_ID', 'other.semmachina.bellweather.bellweather-maze.player.detective'],
+		['SEMMACHINA_PLAYER_ID', 'c360.semmachina.bellweather.world.npc.detective'],
+		['SEMMACHINA_PLAYER_ID', 'c360.semmachina.bellweather.engine.player.detective'],
+		['SEMMACHINA_PLAYER_ID', 'other.semmachina.bellweather.world.player.detective'],
 		['SEMMACHINA_SESSION_TTL_SECONDS', '59'],
 		['SEMMACHINA_SESSION_TTL_SECONDS', '3601'],
 		['HOST', '0.0.0.0'],
