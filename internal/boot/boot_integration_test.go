@@ -1512,7 +1512,7 @@ func TestBoot_TheIngressGateReadsTheMarkerRatherThanRememberingIt(t *testing.T) 
 func noMembershipPackage(t *testing.T) fstest.MapFS {
 	t.Helper()
 	manifest := "id: nowhere\nname: Nowhere\nversion: 0.1.0\n" +
-		"engine_compat: \">=v1.0.0-beta.150 <v2.0.0\"\ndescription: nobody is anywhere\n"
+		"engine_compat: \">=v0.1.0-alpha.11 <v1.0.0\"\ndescription: nobody is anywhere\n"
 	entities := strings.Join([]string{
 		`{"local_id":"cellar","type":"scene","triples":[` +
 			`{"predicate":"world.entity.name","object":"The Cellar"},` +
