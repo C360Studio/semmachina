@@ -17,7 +17,7 @@
   `AGENTS.md` for consistency: `docs/proposals/fiction-first-rpg.md`, `openspec/project.md`,
   `docs/adr/001-semengine-and-persona-boundary.md`, and
   `.agents/skills/{kv-or-stream,orchestration-check,new-payload,query-pattern}/SKILL.md`
-- [ ] 2.2 Archive this change after the approving review record
+- [x] 2.2 Archive this change after the approving review record
 
 ## 3. Review Round 1 (REQUEST CHANGES at 1515b01)
 
