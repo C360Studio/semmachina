@@ -6,15 +6,13 @@ Approved-by:
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- **Persona runner ownership (ADR-001).** Recommended: SemMachina owns a narrow, audited
-  bounded-persona runner and a world-scoped persona store directly on `SemEngine`, and borrows a
-  `SemTeams` piece only when a per-piece audit shows it fits; legacy `SemStreams` agentic code is
-  reference only, re-derived line by line. Alternative: adopt `SemTeams` as the persona runtime.
-  This sets what issue #6 builds.
-- **Entity IDs follow SemEngine ADR-102** (`org.platform.system.domain.type.instance`): positions
-  1–2 are deployment authority from config, position 3 is the world namespace, 4–5 the entity's
-  `domain.type`; template provenance moves onto the `campaign` entity. Existing worlds' IDs change
-  at cutover (#5–#7), not in this docs change.
+- **Persona ownership (ADR-001).** SemMachina owns bounded persona execution and the world-scoped
+  store on SemEngine. Reuse an individual SemTeams piece when it fits. Audit legacy SemStreams code
+  line by line and re-derive any behavior selected for reuse. This sets what issue #6 builds.
+- **Entity IDs follow SemEngine ADR-102** (`org.platform.system.domain.type.instance`). Document
+  the transitional pin's ID convention and the ADR-102 target in both project.md and ADR-001.
+  Specify deployment authority, world namespace, domain/type and campaign template provenance.
+  Leave the persisted-ID migration strategy to the cutover work.
 - **Timer guardrail.** `SemEngine` `on_deadline`/`cron` drive only operational timers (turn stalls,
   #3) and scheduled-mode world ticks; in-fiction durations fire off `campaign.clock` thresholds so
   reactive campaigns stay zero-idle-cost and replay deterministically.
@@ -33,13 +31,13 @@ mockmodel,persona,stage,world}`). Issues #5–#9 need a written boundary before 
 
 - `docs/proposals/fiction-first-rpg.md`: append a dated `SemEngine` post-import section; earlier
   review text stays verbatim.
-- `openspec/project.md`: `SemEngine` substrate list, ADR-102 ID layout, `org.platform` authority,
+- `openspec/project.md`: `SemEngine` substrate list, transitional ID convention vs ADR-102 target, `org.platform` authority,
   `on_deadline` vs `campaign.clock` guardrail, Stage 10 LOD pointer to
   `docs/proposals/event-driven-behavior-trees.md`.
 - `.agents/skills/{kv-or-stream,orchestration-check,new-payload,query-pattern}/SKILL.md`:
   retarget to `SemEngine` primitives.
 - New `docs/adr/001-semengine-and-persona-boundary.md`: import inventory, ownership ruling,
-  injected `VerdictContract` with canonical ordering, one `RegisterPack` vocabulary stack per
+  transitional ID convention vs ADR-102 target, injected `VerdictContract` with canonical ordering, one `RegisterPack` vocabulary stack per
   world process.
 
 ## Track
