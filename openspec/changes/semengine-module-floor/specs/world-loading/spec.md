@@ -1,11 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Deterministic template-to-instance ID mapping
-The importer SHALL map each `local_id` to the ADR-102 six-part ID
-`{org}.{platform}.{world_ns}.{domain}.{type}.{local_id}` (`org` and `platform` from config,
-`{domain}.{type}` from `EntityTypeSpec.DomainType`), record template provenance on the `campaign`
-entity (`campaign.template.id`), rewrite `local:` references, and validate all IDs before
-materialization.
+The importer SHALL map each `local_id` to the ADR-102 six-part entity ID
+`{org}.{platform}.{world_ns}.{domain}.{type}.{local_id}` (`org` and `platform` from instance
+config, `{domain}.{type}` from `EntityTypeSpec.DomainType`), record template provenance on the
+`campaign` entity (`campaign.template.id`), rewrite `local:` references, and validate every
+produced ID against six-part and length limits before materialization.
 
 #### Scenario: Mapping is deterministic
 - **WHEN** the same package is imported twice into the same org, deployment platform, and world
