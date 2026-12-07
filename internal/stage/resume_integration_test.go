@@ -12,9 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
+	legacymsg "github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/processor/rule"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -67,11 +68,11 @@ func startParkedWorld(t *testing.T) *parkedWorld {
 	harness := testinfra.Require(t)
 	namespace := nextTestNamespace("p")
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket("PARKED_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket("PARKED_"+namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
 	}
@@ -81,7 +82,7 @@ func startParkedWorld(t *testing.T) *parkedWorld {
 		t.Fatalf("content.NewStore: %v", err)
 	}
 	recorder, err := turn.NewRecorder(store, artifacts,
-		turn.Identity{Org: testOrg, WorldNS: namespace, Template: testTemplate})
+		turn.Identity{Org: testOrg, Platform: "dep1", WorldNS: namespace, Template: testTemplate})
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
 	}
@@ -198,7 +199,7 @@ func (w *parkedWorld) drainStageTriggers(t *testing.T) {
 	for _, phase := range rulepack.StagePhases() {
 		stages = append(stages, drainStage{phase: phase})
 	}
-	runner, err := stage.NewRunner(w.harness.Client, w.harness.Client, stages,
+	runner, err := stage.NewRunner(w.harness.Durable, w.harness.SEClient, stages,
 		stage.WithAckTimings(20*time.Second, 5*time.Second))
 	if err != nil {
 		t.Fatalf("build the draining runner: %v", err)
@@ -206,21 +207,21 @@ func (w *parkedWorld) drainStageTriggers(t *testing.T) {
 	if err := runner.Start(context.Background()); err != nil {
 		t.Fatalf("start the draining runner: %v", err)
 	}
-	if err := w.harness.Client.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
+	if err := w.harness.Durable.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
 		StreamName: rulepack.StageStream, ConsumerName: rulepack.KnowledgeConsumerName,
 		FilterSubject: rulepack.SubjectKnowledge, DeliverPolicy: "all", AckPolicy: "explicit",
 		MaxDeliver: 0, AckWait: 20 * time.Second,
 	}, 5*time.Second, func(context.Context, []byte) error { return nil }); err != nil {
 		t.Fatalf("start the draining knowledge consumer: %v", err)
 	}
-	if err := w.harness.Client.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
+	if err := w.harness.Durable.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
 		StreamName: rulepack.StageStream, ConsumerName: rulepack.AccusationConsumerName,
 		FilterSubject: rulepack.SubjectAccusation, DeliverPolicy: "all", AckPolicy: "explicit",
 		MaxDeliver: 0, AckWait: 20 * time.Second,
 	}, 5*time.Second, func(context.Context, []byte) error { return nil }); err != nil {
 		t.Fatalf("start the draining accusation consumer: %v", err)
 	}
-	defer w.harness.Client.StopAllConsumers()
+	defer w.harness.Durable.StopAllConsumers()
 
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
@@ -480,7 +481,7 @@ func (w *parkedWorld) publishTask(t *testing.T, turnID string) string {
 // prefix is this world's turn-entity prefix.
 func (w *parkedWorld) prefix(t *testing.T) string {
 	t.Helper()
-	id, err := vocabulary.SiblingTypePrefix(w.campaignID, "turn")
+	id, err := vocabulary.SiblingTypePrefix(w.campaignID, vocabulary.DomainEngine, "turn")
 	if err != nil {
 		t.Fatalf("SiblingTypePrefix: %v", err)
 	}
@@ -491,7 +492,7 @@ func (w *parkedWorld) prefix(t *testing.T) string {
 func (w *parkedWorld) consumeTasks(t *testing.T, want int) {
 	t.Helper()
 	got := make(chan struct{}, want+4)
-	if err := w.harness.Client.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
+	if err := w.harness.Durable.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
 		StreamName:    persona.TaskStream,
 		ConsumerName:  "test-idle-loop-" + w.namespace,
 		FilterSubject: persona.TaskSubjectFilter,
@@ -508,7 +509,7 @@ func (w *parkedWorld) consumeTasks(t *testing.T, want int) {
 	}); err != nil {
 		t.Fatalf("bind the stand-in loop consumer: %v", err)
 	}
-	defer w.harness.Client.StopAllConsumers()
+	defer w.harness.Durable.StopAllConsumers()
 
 	for i := 0; i < want; i++ {
 		select {
@@ -1103,7 +1104,7 @@ func TestTurnLoop_AStrandedTurnResumesAndCompletesAfterTheBootPass(t *testing.T)
 	// revision conflict is correctly NAKed and retried; measure strandedness only
 	// after that durable consumer has actually retired its delivery, rather than
 	// mistaking its AckWait window for abandoned work.
-	awaitSettledConsumer(t, world.harness.Client, rulepack.StageStream, rulepack.AccusationConsumerName)
+	awaitSettledConsumer(t, world.harness.SEClient, rulepack.StageStream, rulepack.AccusationConsumerName)
 	if phase, err := world.recorder.Current(t.Context(), entityID); err != nil {
 		t.Fatalf("read turn: %v", err)
 	} else if phase != vocabulary.PhaseAdjudicating {
@@ -1196,8 +1197,8 @@ func TestResume_ReadsTheTaskConsumersFloorAndNotTheFailureWatchers(t *testing.T)
 	// one broker do not share a cursor; the FILTER is production's, and the
 	// filter is the whole point.
 	watcher, err := stage.NewLoopFailureWatcher(
-		world.harness.Client, world.harness.Client,
-		message.NewDecoder(world.harness.Registry), world.recorder, world.content,
+		world.harness.Durable, world.harness.SEClient,
+		legacymsg.NewDecoder(world.harness.Registry), world.recorder, world.content,
 		stage.WithLoopFailureConsumerName("test-loop-failures-"+world.namespace),
 	)
 	if err != nil {
@@ -1207,7 +1208,7 @@ func TestResume_ReadsTheTaskConsumersFloorAndNotTheFailureWatchers(t *testing.T)
 		t.Fatalf("start the loop-failure watcher: %v", err)
 	}
 	t.Cleanup(func() {
-		world.harness.Client.StopAllConsumers()
+		world.harness.Durable.StopAllConsumers()
 		_ = world.agent.DeleteConsumer(context.Background(), "test-loop-failures-"+world.namespace)
 	})
 

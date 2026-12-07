@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -45,11 +45,11 @@ func failedTurnState(reason any, refs ...any) *graph.EntityState {
 	for _, ref := range refs {
 		triples = append(triples, message.Triple{Predicate: vocabulary.TurnFailureRef.String(), Object: ref})
 	}
-	return &graph.EntityState{ID: "prefix.turn.turn-42", Version: 1, Triples: triples}
+	return &graph.EntityState{ID: "prefix.turn.turn-42", Triples: triples}
 }
 
 func failureCaseState() *graph.EntityState {
-	return &graph.EntityState{ID: "prefix.case.main", Version: 1, Triples: []message.Triple{{
+	return &graph.EntityState{ID: "prefix.case.main", Triples: []message.Triple{{
 		Predicate: vocabulary.CaseLifecyclePhase.String(), Object: string(vocabulary.CasePhaseDiscovery),
 	}}}
 }
@@ -76,7 +76,7 @@ func TestHintProofFromExposesFieldsOnlyForExactProofTuple(t *testing.T) {
 
 func TestDiagnosticHandlerOmitsFieldsFromUnprovedHintTuple(t *testing.T) {
 	turnID, caseID := "prefix.turn.turn-42", "prefix.case.main"
-	turnState := &graph.EntityState{ID: turnID, Version: 1, Triples: []message.Triple{
+	turnState := &graph.EntityState{ID: turnID, Triples: []message.Triple{
 		{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseComplete), Timestamp: time.Now()},
 		{Predicate: vocabulary.TurnCaseDecisionKind.String(), Object: string(payload.CaseDecisionObserve)},
 		{Predicate: vocabulary.TurnCompanionTriggerKind.String(), Object: string(vocabulary.CompanionTriggerPlayerHint)},
@@ -212,7 +212,7 @@ func TestProductionObserverRejectsFailureEvidenceOnNonfailedTurns(t *testing.T) 
 		{Predicate: vocabulary.TurnFailureReason.String(), Object: string(vocabulary.FailureEffectInvalid)},
 		{Predicate: vocabulary.TurnFailureRef.String(), Object: "not-even-a-reference"},
 	} {
-		state := &graph.EntityState{ID: "prefix.turn.turn-42", Version: 1, Triples: []message.Triple{
+		state := &graph.EntityState{ID: "prefix.turn.turn-42", Triples: []message.Triple{
 			{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseComplete), Timestamp: time.Now()},
 			evidence,
 		}}

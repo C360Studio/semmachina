@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -446,7 +446,7 @@ func TestProductionObserverReturnsPhaseTripleProgressWithZeroEntityUpdatedAt(t *
 	at := time.Date(2026, time.August, 3, 13, 0, 0, 0, time.FixedZone("test-offset", -5*60*60))
 	reader := &recordingEntityReader{
 		reads: map[string]int{}, errs: map[string]error{}, states: map[string]*graph.EntityState{
-			turnID: {ID: turnID, Version: 1, Triples: []message.Triple{
+			turnID: {ID: turnID, Triples: []message.Triple{
 				{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseFailed), Timestamp: at},
 				{Predicate: vocabulary.TurnFailureReason.String(), Object: string(vocabulary.FailureEffectInvalid)},
 			}},
@@ -488,14 +488,12 @@ func TestProductionObserverClassifiesReturnedEntityAnomaliesAsAcceptedTurnInvari
 		}, errs: map[string]error{}},
 		{name: "phase invalid", states: map[string]*graph.EntityState{
 			"prefix.turn.turn-42": {
-				ID: "prefix.turn.turn-42", Version: 1,
-				Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: "not-a-phase", Timestamp: time.Now()}},
+				ID: "prefix.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: "not-a-phase", Timestamp: time.Now()}},
 			},
 		}, errs: map[string]error{}},
 		{name: "phase duplicated", states: map[string]*graph.EntityState{
 			"prefix.turn.turn-42": {
-				ID: "prefix.turn.turn-42", Version: 1,
-				Triples: []message.Triple{
+				ID: "prefix.turn.turn-42", Triples: []message.Triple{
 					{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseAdjudicating), Timestamp: time.Now()},
 					{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseResolving), Timestamp: time.Now()},
 				},
@@ -503,14 +501,12 @@ func TestProductionObserverClassifiesReturnedEntityAnomaliesAsAcceptedTurnInvari
 		}, errs: map[string]error{}},
 		{name: "phase is not a string", states: map[string]*graph.EntityState{
 			"prefix.turn.turn-42": {
-				ID: "prefix.turn.turn-42", Version: 1,
-				Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: 42, Timestamp: time.Now()}},
+				ID: "prefix.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: 42, Timestamp: time.Now()}},
 			},
 		}, errs: map[string]error{}},
 		{name: "phase timestamp is zero", states: map[string]*graph.EntityState{
 			"prefix.turn.turn-42": {
-				ID: "prefix.turn.turn-42", Version: 1,
-				Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseAdjudicating)}},
+				ID: "prefix.turn.turn-42", Triples: []message.Triple{{Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseAdjudicating)}},
 			},
 		}, errs: map[string]error{}},
 	} {

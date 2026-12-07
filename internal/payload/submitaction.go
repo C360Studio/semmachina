@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/message"
 )
 
 // MaxIdempotencyKeyBytes bounds the client's replay token.

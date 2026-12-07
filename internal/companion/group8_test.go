@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/epistemic"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -68,12 +68,11 @@ func TestSelectHintEvidence_IsStableClosedAndProjectionBound(t *testing.T) {
 		Neighbours: []epistemic.Entity{{ID: e3}, {ID: e1}, {ID: e2}},
 	}
 	record := func(id, holder, evidence string) graph.EntityState {
-		return graph.EntityState{ID: id, MessageType: message.Type{Domain: payload.Domain, Category: "knowledge_grant_entity", Version: payload.SchemaVersion}, Version: 1,
-			Triples: []message.Triple{
-				{Subject: id, Predicate: vocabulary.WorldEntityKind.String(), Object: string(vocabulary.EntityKindKnowledge)},
-				{Subject: id, Predicate: vocabulary.KnowledgeActorHolder.String(), Object: holder},
-				{Subject: id, Predicate: vocabulary.KnowledgeEvidenceRef.String(), Object: evidence},
-			}}
+		return graph.EntityState{ID: id, MessageType: message.Type{Domain: payload.Domain, Category: "knowledge_grant_entity", Version: payload.SchemaVersion}, Triples: []message.Triple{
+			{Subject: id, Predicate: vocabulary.WorldEntityKind.String(), Object: string(vocabulary.EntityKindKnowledge)},
+			{Subject: id, Predicate: vocabulary.KnowledgeActorHolder.String(), Object: holder},
+			{Subject: id, Predicate: vocabulary.KnowledgeEvidenceRef.String(), Object: evidence},
+		}}
 	}
 	records := []graph.EntityState{
 		record("c360.semmachina.world1.starter.knowledge.c", companion, e3),

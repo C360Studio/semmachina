@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/c360studio/semstreams/pkg/projection"
+	"github.com/c360studio/semengine/pkg/projection"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 )

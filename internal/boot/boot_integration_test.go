@@ -19,10 +19,13 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	senats "github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/graph"
+	legacygraph "github.com/c360studio/semstreams/graph"
 	"github.com/c360studio/semstreams/graph/readiness"
-	"github.com/c360studio/semstreams/message"
+	legacymsg "github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/natsclient"
 	sspersona "github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/pkg/lifecycle"
@@ -391,7 +394,7 @@ func bellweatherPrivateWireFixture(t *testing.T, prefix string) *mockmodel.Fixtu
 
 func awaitBellweatherTurnFailed(t *testing.T, cfg boot.Config, turnID string) *graph.EntityState {
 	t.Helper()
-	identity := turn.Identity{Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "bellweather-maze"}
+	identity := turn.Identity{Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "bellweather-maze"}
 	entityID, err := identity.EntityID(turnID)
 	if err != nil {
 		t.Fatalf("compose Bellweather turn entity ID: %v", err)
@@ -571,7 +574,7 @@ func restartProofRecorder(t *testing.T, cfg boot.Config) (*graphio.Store, *turn.
 	recorder, err := turn.NewRecorder(
 		store,
 		bootTestActionStore{instance: cfg.ContentBucket},
-		turn.Identity{Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "starter"},
+		turn.Identity{Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "starter"},
 	)
 	if err != nil {
 		t.Fatalf("turn.NewRecorder: %v", err)
@@ -641,7 +644,7 @@ func queueRestartProofFailure(
 			persona.MetadataKeySceneID:      engine.SceneID(),
 		},
 	}
-	failureData, err := json.Marshal(message.NewBaseMessage(failure.Schema(), failure, "agentic-loop"))
+	failureData, err := json.Marshal(legacymsg.NewBaseMessage(failure.Schema(), failure, "agentic-loop"))
 	if err != nil {
 		t.Fatalf("encode queued loop failure: %v", err)
 	}
@@ -851,7 +854,7 @@ func TestBoot_RefusesToServeAnInterruptedImport(t *testing.T) {
 	// claim the campaign through the production gate and stop.
 	store := graphStore(t)
 	gate, err := campaign.NewGate(store, campaign.Identity{
-		Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "starter",
+		Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "starter",
 	})
 	if err != nil {
 		t.Fatalf("NewGate: %v", err)
@@ -913,8 +916,7 @@ func TestBoot_ExperienceProvenanceFailuresPrecedePersonaSeedingAndRules(t *testi
 				}
 				at := time.Now().UTC()
 				_, err = store.CreateEntity(t.Context(), projectioncontract.CampaignBirthContract, &graph.EntityState{
-					ID: gate.CampaignID(), MessageType: campaign.EntityMessageType,
-					Version: 1, UpdatedAt: at,
+					ID: gate.CampaignID(), MessageType: campaign.EntityMessageType, UpdatedAt: at,
 					Triples: []message.Triple{{
 						Subject: gate.CampaignID(), Predicate: vocabulary.CampaignSeedValue.String(), Object: seed.String(),
 						Source: campaign.InstantiationSource, Context: gate.CampaignID(), Timestamp: at, Confidence: 1,
@@ -942,7 +944,7 @@ func TestBoot_ExperienceProvenanceFailuresPrecedePersonaSeedingAndRules(t *testi
 			}
 			store := graphStore(t)
 			gate, err := campaign.NewGate(store, campaign.Identity{
-				Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "starter",
+				Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "starter",
 			})
 			if err != nil {
 				t.Fatalf("NewGate: %v", err)
@@ -1141,11 +1143,11 @@ func TestRuleProcessorReadiness_IsRewrittenHealthyByEachBoot(t *testing.T) {
 			"nor rewrote it, so its precondition is reading somebody else's report", entry.Revision())
 	}
 
-	var status graph.IndexStatusResponse
+	var status legacygraph.IndexStatusResponse
 	if err := json.Unmarshal(entry.Value(), &status); err != nil {
 		t.Fatalf("decode the reported status: %v", err)
 	}
-	if !status.Ready || !status.BootstrapComplete || status.State != graph.IndexStateReady {
+	if !status.Ready || !status.BootstrapComplete || status.State != legacygraph.IndexStateReady {
 		t.Errorf("rule readiness = %+v, want ready with bootstrap complete", status)
 	}
 }
@@ -1193,7 +1195,7 @@ func TestBoot_AnActionThroughTheSocketBecomesATurn(t *testing.T) {
 	}
 
 	store := graphStore(t)
-	identity := turn.Identity{Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "starter"}
+	identity := turn.Identity{Org: cfg.Org, Platform: "dep1", WorldNS: cfg.WorldNS, Template: "starter"}
 	turnEntityID, err := identity.EntityID(response.TurnID)
 	if err != nil {
 		t.Fatalf("compose the turn entity id: %v", err)
@@ -1227,7 +1229,19 @@ func jetStream(t *testing.T) jetstream.JetStream {
 
 func graphStore(t *testing.T) *graphio.Store {
 	t.Helper()
-	store, err := graphio.NewStore(requireBroker(t).Client)
+	seClient, err := senats.NewClient(requireBroker(t).URL)
+	if err != nil {
+		t.Fatalf("senats.NewClient: %v", err)
+	}
+	if err := seClient.Connect(t.Context()); err != nil {
+		t.Fatalf("senats.Connect: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = seClient.Close(ctx)
+	})
+	store, err := graphio.NewStore(seClient)
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
@@ -1560,7 +1574,7 @@ func TestBoot_TheToolDispatchLaneAnswers(t *testing.T) {
 		Name:      persona.VerdictToolName,
 		Arguments: map[string]any{},
 	}
-	body, err := json.Marshal(message.NewBaseMessage(call.Schema(), &call, "boot-test"))
+	body, err := json.Marshal(legacymsg.NewBaseMessage(call.Schema(), &call, "boot-test"))
 	if err != nil {
 		t.Fatalf("encode the tool call: %v", err)
 	}

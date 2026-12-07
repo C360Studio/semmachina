@@ -13,9 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/pkg/projection"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/projection"
+	"github.com/c360studio/semengine/pkg/types"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/content"
@@ -89,7 +90,7 @@ func startTurns(t *testing.T) *liveTurns {
 	harness := testinfra.Require(t)
 
 	namespace := fmt.Sprintf("turnw%d", integrationCounter.Add(1))
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -97,7 +98,7 @@ func startTurns(t *testing.T) *liveTurns {
 	// A bucket per namespace, because artifact keys are derived from turn_id
 	// and instance-per-world is what makes that unique in production. Tests
 	// share one broker, so they take the isolation the deployment gives them.
-	backend, err := content.NewObjectStore(t.Context(), harness.Client,
+	backend, err := content.NewObjectStore(t.Context(), harness.SEClient,
 		content.WithBucket("TURN_CONTENT_"+namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
@@ -108,7 +109,7 @@ func startTurns(t *testing.T) *liveTurns {
 		t.Fatalf("content.NewStore: %v", err)
 	}
 
-	identity := turn.Identity{Org: testOrg, WorldNS: namespace, Template: testTemplate}
+	identity := turn.Identity{Org: testOrg, Platform: "dep1", WorldNS: namespace, Template: testTemplate}
 	counted := &countingStore{Store: store}
 	recorder, err := turn.NewRecorder(counted, contentStore, identity)
 	if err != nil {
@@ -130,7 +131,11 @@ func startTurns(t *testing.T) *liveTurns {
 // namespace, so the turn it produces cannot collide with another test's.
 func (w *liveTurns) action(actionID string) *payload.PlayerAction {
 	compose := func(kind, instance string) string {
-		id, err := vocabulary.ComposeEntityID(testOrg, w.namespace, testTemplate, kind, instance)
+		domain, ok := vocabulary.DomainForType(kind)
+		if !ok {
+			panic("unknown type " + kind)
+		}
+		id, err := vocabulary.ComposeEntityID(testOrg, "dep1", w.namespace, domain, kind, instance)
 		if err != nil {
 			panic(err)
 		}
@@ -239,7 +244,7 @@ func startIntake(t *testing.T, opts ...turn.IntakeOption) *liveIntake {
 		turn.WithConsumerName(consumer),
 	}, opts...)
 	intake, err := turn.NewIntake(
-		turns.harness.Client, turns.recorder, message.NewDecoder(turns.harness.Registry), options...)
+		turns.harness.Durable, turns.recorder, message.NewDecoder(turns.harness.SERegistry), options...)
 	if err != nil {
 		t.Fatalf("NewIntake: %v", err)
 	}
@@ -739,7 +744,7 @@ func TestIntegration_APointerAtAnUnimportedPlayerFailsAsNotFound(t *testing.T) {
 	live := startTurns(t)
 	action := live.action("act-1")
 	missingPlayerID, composeErr := vocabulary.ComposeEntityID(
-		testOrg, live.namespace, testTemplate, string(vocabulary.EntityKindPlayer), "missing")
+		testOrg, "dep1", live.namespace, vocabulary.DomainWorld, string(vocabulary.EntityKindPlayer), "missing")
 	if composeErr != nil {
 		t.Fatalf("compose missing player: %v", composeErr)
 	}
@@ -767,7 +772,7 @@ func TestIntegration_AReconcileConvergesAPredicateThatAlreadyHoldsTwoValues(t *t
 	action := live.action("act-1")
 
 	entity := func(instance string) string {
-		id, err := vocabulary.ComposeEntityID(testOrg, live.namespace, testTemplate, turn.TypeSegment, instance)
+		id, err := vocabulary.ComposeEntityID(testOrg, "dep1", live.namespace, vocabulary.DomainEngine, turn.TypeSegment, instance)
 		if err != nil {
 			t.Fatalf("ComposeEntityID: %v", err)
 		}
@@ -820,14 +825,14 @@ func (w *liveTurns) appendControl(
 		// rejects any explicit value that differs from Metadata.RequestID.
 		triples[index].Context = requestID
 	}
-	messageType := payload.Domain + "." + payload.CategoryTurnState + "." + payload.SchemaVersion
-	pattern := "*.semmachina.*.*.turn.*"
+	messageType := types.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion}
+	pattern := "*.*.*.engine.turn.*"
 	if target == projectioncontract.PlayerCurrentTurn {
-		messageType = payload.Domain + "." + payload.CategoryWorldEntity + "." + payload.SchemaVersion
-		pattern = "*.semmachina.*.*.player.*"
+		messageType = types.Type{Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion}
+		pattern = "*.*.*.world.player.*"
 	}
 	client, err := projection.NewMutationClient(projection.MutationClientConfig{
-		NATS: w.harness.Client,
+		NATS: w.harness.SEClient,
 		Contracts: []projection.Contract{{
 			Name: "test-append-control", MessageType: messageType, EntityPattern: pattern,
 			Groups: []projection.PredicateGroup{{
@@ -848,8 +853,8 @@ func (w *liveTurns) appendControl(
 	if err != nil {
 		t.Fatalf("append control %s: %v", requestID, err)
 	}
-	if receipt.Commit != projection.CommitVerified {
-		t.Fatalf("append control receipt = %+v, want verified", receipt)
+	if receipt.KVRevision == 0 {
+		t.Fatalf("append control receipt = %+v, want non-zero revision", receipt)
 	}
 }
 
@@ -918,7 +923,7 @@ func TestIntegration_AnAcceptedTurnCarriesAResolvableReferenceToThePlayersWords(
 
 	// Read through a store this test builds fresh, the way a restarted process
 	// would: only the reference on the graph survives a crash.
-	backend, err := content.NewObjectStore(t.Context(), live.harness.Client,
+	backend, err := content.NewObjectStore(t.Context(), live.harness.SEClient,
 		content.WithBucket("TURN_CONTENT_"+live.namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
@@ -961,7 +966,7 @@ func TestIntegration_AnApplierRejectionFailsTheTurnWithTheCodeTheApplierClassifi
 	if err != nil {
 		t.Fatalf("NewApplier: %v", err)
 	}
-	missing, err := vocabulary.ComposeEntityID(testOrg, live.namespace, testTemplate, "character", "nobody")
+	missing, err := vocabulary.ComposeEntityID(testOrg, "dep1", live.namespace, vocabulary.DomainWorld, "character", "nobody")
 	if err != nil {
 		t.Fatalf("compose target: %v", err)
 	}
@@ -1009,7 +1014,7 @@ func TestIntegration_AnUnclassifiedApplierFailureDoesNotFailTheTurn(t *testing.T
 	}
 	// A turn entity that does not exist: reading the turn record fails, which is
 	// a turn-record anomaly rather than a game outcome.
-	absent, err := vocabulary.ComposeEntityID(testOrg, live.namespace, testTemplate, "turn", "turn-act-ghost")
+	absent, err := vocabulary.ComposeEntityID(testOrg, "dep1", live.namespace, vocabulary.DomainEngine, "turn", "turn-act-ghost")
 	if err != nil {
 		t.Fatalf("compose turn id: %v", err)
 	}
@@ -1039,7 +1044,7 @@ func TestIntegration_AMissingTurnIsRefusedRatherThanReadAsAPhaselessTurn(t *test
 	live := startTurns(t)
 
 	// Nothing created this turn ID, so beta.160 must report it as missing.
-	missingTurn, err := vocabulary.ComposeEntityID(testOrg, live.namespace, testTemplate, "turn", "turn-act-missing")
+	missingTurn, err := vocabulary.ComposeEntityID(testOrg, "dep1", live.namespace, vocabulary.DomainEngine, "turn", "turn-act-missing")
 	if err != nil {
 		t.Fatalf("compose turn id: %v", err)
 	}

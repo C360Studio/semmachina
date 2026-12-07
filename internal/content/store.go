@@ -9,9 +9,9 @@ import (
 	"io"
 	"strings"
 
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/storage"
-	"github.com/c360studio/semstreams/storage/objectstore"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/storage"
+	"github.com/c360studio/semengine/storage/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/payload"
@@ -119,8 +119,9 @@ func (b *ObjectBackend) List(ctx context.Context, prefix string) ([]string, erro
 	return b.store.List(ctx, prefix)
 }
 
-// Close releases the underlying ObjectStore resources.
-func (b *ObjectBackend) Close() error { return b.store.Close() }
+// Close releases the underlying ObjectStore resources (no-op on SemEngine's
+// stateless JetStream ObjectStore handle).
+func (b *ObjectBackend) Close() error { return nil }
 
 // ClaimExact uses KV Create as the linearization point. An existing claim is
 // authoritative: its full bytes repair a missing object copy, and an object
@@ -197,7 +198,6 @@ func NewObjectStore(
 	}
 	claims, err := openExactClaims(ctx, client, cfg.BucketName)
 	if err != nil {
-		_ = store.Close()
 		return nil, err
 	}
 	return &ObjectBackend{store: store, claims: claims, instance: cfg.InstanceName}, nil

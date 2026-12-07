@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -225,10 +225,6 @@ func exactEntitySemantics(got, want *graph.EntityState) error {
 		return fmt.Errorf("integrity mismatch for existing entity %s: message type %s, want %s",
 			want.ID, got.MessageType, want.MessageType)
 	}
-	if got.Version != want.Version {
-		return fmt.Errorf("integrity mismatch for existing entity %s: version %d, want %d",
-			want.ID, got.Version, want.Version)
-	}
 	normalize := func(triples []message.Triple, resident bool) ([]string, error) {
 		out := make([]string, 0, len(triples))
 		for _, triple := range triples {
@@ -280,7 +276,7 @@ func (g *Granter) writeTurnRef(ctx context.Context, turnEntityID string, ref con
 }
 
 func entity(id string, typ message.Type, at time.Time, triples ...message.Triple) *graph.EntityState {
-	return &graph.EntityState{ID: id, MessageType: typ, Version: 1, UpdatedAt: at, Triples: triples}
+	return &graph.EntityState{ID: id, MessageType: typ, UpdatedAt: at, Triples: triples}
 }
 
 func fact(subject string, predicate vocabulary.Predicate, object any, at time.Time) message.Triple {
@@ -293,7 +289,11 @@ func entityIDFor(anchor string, kind vocabulary.EntityKind, instance string) (st
 	if len(parts) != 6 {
 		return "", fmt.Errorf("anchor %q is not a six-part entity id", anchor)
 	}
-	return vocabulary.ComposeEntityID(parts[0], parts[2], parts[3], string(kind), instance)
+	domain, ok := vocabulary.DomainForKind(kind)
+	if !ok {
+		return "", fmt.Errorf("entity kind %q has no ADR-102 domain", kind)
+	}
+	return vocabulary.ComposeEntityID(parts[0], parts[1], parts[2], domain, string(kind), instance)
 }
 
 func framedID(parts ...string) string {

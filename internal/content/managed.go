@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/storage"
+	"github.com/c360studio/semengine/component"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/storage"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -17,13 +17,18 @@ import (
 // ObjectStore. It is intentionally independent from the physical bucket name.
 const ManagedStorageInstance = "objectstore"
 
+// ComponentLookup resolves a live admitted component by name.
+type ComponentLookup interface {
+	Component(name string) component.Discoverable
+}
+
 // ManagedBackend borrows the live store owned by ComponentManager on every
 // operation. It never caches or closes that handle, so component replacement
 // and shutdown cannot leave product clients holding a retired generation.
 // Only the exact-claim KV sidecar is local to this adapter.
 type ManagedBackend struct {
 	client         *natsclient.Client
-	components     component.Lookup
+	components     ComponentLookup
 	physicalBucket string
 
 	claimsMu sync.Mutex
@@ -34,7 +39,7 @@ var _ Backend = (*ManagedBackend)(nil)
 var _ ExactResidentBackend = (*ManagedBackend)(nil)
 
 // NewManagedBackend builds a lazy adapter over the manager-owned provider.
-func NewManagedBackend(client *natsclient.Client, components component.Lookup, physicalBucket string) (*ManagedBackend, error) {
+func NewManagedBackend(client *natsclient.Client, components ComponentLookup, physicalBucket string) (*ManagedBackend, error) {
 	if client == nil {
 		return nil, errors.New("managed content backend requires a NATS client")
 	}

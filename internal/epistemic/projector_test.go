@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -1113,7 +1113,7 @@ func companionAudience() epistemic.AuthenticatedAudience {
 }
 
 func companionBondID() string {
-	id, err := world.CompanionBondID("acme", "keep", "starter", playerID, otherID)
+	id, err := world.CompanionBondID("acme", "semmachina", "keep", playerID, otherID)
 	if err != nil {
 		panic(err)
 	}

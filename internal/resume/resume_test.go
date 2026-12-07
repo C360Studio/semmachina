@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -24,7 +24,7 @@ import (
 
 const (
 	testCampaignID = "c360.semmachina.riverbend.starter.campaign.instance"
-	testTurnPrefix = "c360.semmachina.riverbend.starter.turn"
+	testTurnPrefix = "c360.semmachina.riverbend.engine.turn"
 )
 
 func turnEntityID(turnID string) string { return testTurnPrefix + "." + turnID }
@@ -44,8 +44,7 @@ func turnEntity(turnID string, facts map[vocabulary.Predicate]any) graph.EntityS
 		ID: id,
 		MessageType: message.Type{
 			Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion,
-		},
-		Version: 1, Triples: triples,
+		}, Triples: triples,
 	}
 }
 

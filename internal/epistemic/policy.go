@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/c360studio/semstreams/graph"
+	"github.com/c360studio/semengine/graph"
 
 	"github.com/c360studio/semmachina/internal/scene"
 	"github.com/c360studio/semmachina/internal/vocabulary"

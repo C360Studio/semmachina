@@ -5,9 +5,10 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/storage/objectstore"
 	"github.com/c360studio/semstreams/model"
-	"github.com/c360studio/semstreams/payloadbuiltins"
-	"github.com/c360studio/semstreams/payloadregistry"
 
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/boot"
@@ -34,11 +35,8 @@ const (
 func testRegistry(t *testing.T) *payloadregistry.Registry {
 	t.Helper()
 	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
-		t.Fatalf("register framework payloads: %v", err)
-	}
-	if err := payload.RegisterPayloads(registry); err != nil {
-		t.Fatalf("register semmachina payloads: %v", err)
+	if err := payload.RegisterAllPayloads(registry); err != nil {
+		t.Fatalf("register payloads: %v", err)
 	}
 	return registry
 }
@@ -144,16 +142,17 @@ func TestNew_ResolvesNamedExperienceAndRejectsUnknownBeforeStart(t *testing.T) {
 
 // New resolves the world without touching a broker, so the ids it exposes are
 // assertable before anything starts.
+// spec: world-loading / Deterministic template-to-instance ID mapping
 func TestNew_ResolvesTheInstanceIdentityFromThePackage(t *testing.T) {
 	engine := newTestEngine(t, testConfig(t))
 
-	if want := "c360.semmachina.boottest.starter.scene." + starterScene; engine.SceneID() != want {
+	if want := "c360.local.boottest.world.scene." + starterScene; engine.SceneID() != want {
 		t.Errorf("scene id = %q, want %q", engine.SceneID(), want)
 	}
-	if want := "c360.semmachina.boottest.starter.player.one"; engine.PlayerID() != want {
+	if want := "c360.local.boottest.world.player.one"; engine.PlayerID() != want {
 		t.Errorf("player id = %q, want %q", engine.PlayerID(), want)
 	}
-	if want := "c360.semmachina.boottest.starter.campaign.main"; engine.CampaignID() != want {
+	if want := "c360.local.boottest.engine.campaign.main"; engine.CampaignID() != want {
 		t.Errorf("campaign id = %q, want %q", engine.CampaignID(), want)
 	}
 }
@@ -161,11 +160,15 @@ func TestNew_ResolvesTheInstanceIdentityFromThePackage(t *testing.T) {
 // The registry probe is a CHECK, not a formality: a binary that forgot
 // RegisterPayloads produces an engine that consumes every action and accepts no
 // turns, with no error anywhere.
+// spec: runtime-composition / Activation barriers use registered upstream component managers
 func TestNew_RefusesARegistryThatCannotDecodeAPlayerAction(t *testing.T) {
 	cfg := testConfig(t)
 	bare := payloadregistry.New()
-	if err := payloadbuiltins.Register(bare); err != nil {
-		t.Fatalf("register framework payloads: %v", err)
+	if err := message.RegisterPayloads(bare); err != nil {
+		t.Fatalf("register message payloads: %v", err)
+	}
+	if err := objectstore.RegisterPayloads(bare); err != nil {
+		t.Fatalf("register objectstore payloads: %v", err)
 	}
 	cfg.Registry = bare
 
@@ -279,6 +282,7 @@ func TestNew_RefusesAnInstanceItCannotIdentify(t *testing.T) {
 
 // A package with several scenes must be told which one is played, because the
 // alternative picks it by iteration order and the wrong answer is invisible.
+// spec: world-loading / Deterministic template-to-instance ID mapping
 func TestNew_RefusesAnAmbiguousSceneAndAcceptsANamedOne(t *testing.T) {
 	pkg := twoScenePackage(t)
 
@@ -296,7 +300,7 @@ func TestNew_RefusesAnAmbiguousSceneAndAcceptsANamedOne(t *testing.T) {
 	cfg.World = pkg
 	cfg.SceneLocalID = "cellar"
 	engine := newTestEngine(t, cfg)
-	if want := "c360.semmachina.boottest.two.scene.cellar"; engine.SceneID() != want {
+	if want := "c360.local.boottest.world.scene.cellar"; engine.SceneID() != want {
 		t.Errorf("scene id = %q, want the named scene %q", engine.SceneID(), want)
 	}
 
@@ -332,7 +336,7 @@ func TestNew_ProducesAWorldWhoseMembershipCanBeGatedOn(t *testing.T) {
 func twoScenePackage(t *testing.T) fstest.MapFS {
 	t.Helper()
 	manifest := "id: two\nname: Two Rooms\nversion: 0.1.0\n" +
-		"engine_compat: \">=v1.0.0-beta.150 <v2.0.0\"\ndescription: two scenes\n"
+		"engine_compat: \">=v0.1.0-alpha.11 <v1.0.0\"\ndescription: two scenes\n"
 	entities := strings.Join([]string{
 		`{"local_id":"cellar","type":"scene","triples":[` +
 			`{"predicate":"world.entity.name","object":"The Cellar"},` +

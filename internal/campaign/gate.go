@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -393,10 +393,10 @@ func (g *Gate) entity(seed Seed, experience Experience) *graph.EntityState {
 	return &graph.EntityState{
 		ID:          g.campaignID,
 		MessageType: EntityMessageType,
-		Version:     1,
 		UpdatedAt:   at,
 		Triples: []message.Triple{
 			triple(vocabulary.CampaignSeedValue, seed.String()),
+			triple(vocabulary.CampaignTemplateID, g.identity.Template),
 			triple(vocabulary.CampaignExperiencePersonaPack, experience.PersonaPack),
 			triple(vocabulary.CampaignExperienceMechanicsPack, experience.MechanicsPack),
 		},

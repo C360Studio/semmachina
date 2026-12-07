@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -197,11 +197,6 @@ func TestExactEntitySemantics_RejectsWrongEnvelopeTypeAndVersion(t *testing.T) {
 	wrongType.MessageType = revelationEntityType
 	if err := exactEntitySemantics(wrongType, want); err == nil {
 		t.Fatal("wrong message type passed exact semantic verification")
-	}
-	wrongVersion := want.Clone()
-	wrongVersion.Version++
-	if err := exactEntitySemantics(wrongVersion, want); err == nil {
-		t.Fatal("wrong entity version passed exact semantic verification")
 	}
 }
 

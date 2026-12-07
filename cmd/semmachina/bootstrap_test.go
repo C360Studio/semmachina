@@ -30,9 +30,10 @@ import (
 //
 // It is an AST scan rather than a text grep so a call inside a comment or a
 // string does not satisfy it.
+// spec: runtime-composition / Activation barriers use registered upstream component managers
 func TestEveryCommandRegistersItsBootstrap(t *testing.T) {
 	required := map[string]string{
-		"payload.RegisterPayloads": "a binary without it consumes every player action, decodes none, and " +
+		"payload.RegisterAllPayloads": "a binary without it consumes every player action, decodes none, and " +
 			"accepts no turns",
 		"vocabulary.RegisterPredicates": "a binary without it cannot load the turn-sequencing rule pack, so it " +
 			"takes actions and never adjudicates them",

@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/pkg/projection"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/pkg/projection"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/projectioncontract"
@@ -109,6 +109,7 @@ func TestKnowledgeBirthContractsDeclareEveryFactWrittenAtCreation(t *testing.T) 
 	}
 }
 
+// spec: graph-projection-writes / Every production graph writer declares projection ownership
 func TestCanonicalMutationClientAcceptsKnowledgeBirthFacts(t *testing.T) {
 	if err := vocabulary.RegisterPredicates(); err != nil {
 		t.Fatal(err)
@@ -134,13 +135,13 @@ func TestCanonicalMutationClientAcceptsKnowledgeBirthFacts(t *testing.T) {
 	}{
 		{
 			name: "knowledge", contract: projectioncontract.KnowledgeBirthContract,
-			id: "c360.semmachina.test.bellweather.knowledge.grant-1", category: "knowledge_grant_entity",
+			id: "c360.dep1.test.epistemic.knowledge.grant-1", category: "knowledge_grant_entity",
 			kind:       vocabulary.EntityKindKnowledge,
 			predicates: []vocabulary.Predicate{vocabulary.KnowledgeActorHolder, vocabulary.KnowledgeEvidenceRef},
 		},
 		{
 			name: "revelation", contract: projectioncontract.RevelationBirthContract,
-			id: "c360.semmachina.test.bellweather.revelation.receipt-1", category: "revelation_receipt_entity",
+			id: "c360.dep1.test.epistemic.revelation.receipt-1", category: "revelation_receipt_entity",
 			kind: vocabulary.EntityKindRevelation,
 			predicates: []vocabulary.Predicate{
 				vocabulary.RevelationEvidenceRef, vocabulary.RevelationActorHolder, vocabulary.RevelationTurnID,
@@ -158,7 +159,7 @@ func TestCanonicalMutationClientAcceptsKnowledgeBirthFacts(t *testing.T) {
 				Contract: tc.contract,
 				Entity: &graph.EntityState{
 					ID: tc.id, MessageType: message.Type{Domain: payload.Domain, Category: tc.category, Version: payload.SchemaVersion},
-					Version: 1, UpdatedAt: at,
+					UpdatedAt: at,
 				},
 				Triples: triples,
 				Metadata: projection.MutationMetadata{

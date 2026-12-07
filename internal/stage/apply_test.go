@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	semerrs "github.com/c360studio/semstreams/pkg/errs"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	semerrs "github.com/c360studio/semengine/pkg/errs"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/effect"

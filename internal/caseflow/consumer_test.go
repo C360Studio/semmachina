@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/natsclient"
+	"github.com/c360studio/semengine/natsclient"
 
 	"github.com/c360studio/semmachina/internal/caseflow"
 	"github.com/c360studio/semmachina/internal/content"
@@ -55,7 +55,7 @@ func (f *progressFailer) Fail(_ context.Context, _, _ string, reason vocabulary.
 }
 
 func progressOwner() turn.Identity {
-	return turn.Identity{Org: "acme", WorldNS: "bellweather", Template: "campaign"}
+	return turn.Identity{Org: "acme", Platform: "dep1", WorldNS: "bellweather", Template: "campaign"}
 }
 
 func TestProgressConsumerBindsSeparateDurableAndDispatchesOnlyItsSubject(t *testing.T) {

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"

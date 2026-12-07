@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -84,7 +84,7 @@ func state(id string, kind vocabulary.EntityKind, facts ...message.Triple) *grap
 	triples := []message.Triple{{Subject: id, Predicate: vocabulary.WorldEntityKind.String(), Object: string(kind),
 		Source: payload.WorldImportSource, Context: "starter@1.0.0", Timestamp: at}}
 	triples = append(triples, facts...)
-	return &graph.EntityState{ID: id, MessageType: message.Type{Domain: "semmachina", Category: "world_entity", Version: "v1"}, Version: 1, UpdatedAt: at, Triples: triples}
+	return &graph.EntityState{ID: id, MessageType: message.Type{Domain: "semmachina", Category: "world_entity", Version: "v1"}, UpdatedAt: at, Triples: triples}
 }
 func fact(subject string, predicate vocabulary.Predicate, object any) message.Triple {
 	return message.Triple{Subject: subject, Predicate: predicate.String(), Object: object,
@@ -94,7 +94,7 @@ func fact(subject string, predicate vocabulary.Predicate, object any) message.Tr
 
 func validAuthority(t *testing.T) (*Authority, *authorityGraph, string) {
 	t.Helper()
-	bondID, err := world.CompanionBondID("c360", "world1", "starter", playerID, companionID)
+	bondID, err := world.CompanionBondID("c360", "semmachina", "world1", playerID, companionID)
 	if err != nil {
 		t.Fatal(err)
 	}

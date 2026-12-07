@@ -28,12 +28,12 @@ import (
 	"slices"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/pkg/errs"
-	"github.com/c360studio/semstreams/pkg/projection"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/pkg/errs"
+	"github.com/c360studio/semengine/pkg/projection"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/projectioncontract"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -259,9 +259,47 @@ func createMetadata(entityID string, triples []message.Triple) projection.Mutati
 	if len(triples) == 0 {
 		return metadata
 	}
-	metadata.Source = triples[0].Source
+	if triples[0].Source != "" {
+		metadata.Source = triples[0].Source
+	}
 	metadata.Timestamp = triples[0].Timestamp
 	return metadata
+}
+
+func reconcileMetadata(_ string, triples []message.Triple) projection.MutationMetadata {
+	metadata := projection.MutationMetadata{Source: "semmachina-reconcile"}
+	if len(triples) == 0 {
+		return metadata
+	}
+	if triples[0].Source != "" {
+		metadata.Source = triples[0].Source
+	}
+	return metadata
+}
+
+// GetEntityExact reads one entity through graph-ingest's authoritative query
+// surface and returns both its cloned state and its authoritative KV revision
+// for conditional revision-fenced reconciliation via ReconcileAt.
+func (s *Store) GetEntityExact(ctx context.Context, id string) (*graph.EntityState, uint64, error) {
+	if id == "" {
+		return nil, 0, errors.New("get requires an entity id")
+	}
+	exact, err := s.mutations.ReadAuthoritative(ctx, id)
+	if err != nil {
+		if isLegacyExactRevisionError(err) {
+			return s.readLegacyExactEntity(ctx, id)
+		}
+		var mutationErr *projection.MutationError
+		if (errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationNotFound) ||
+			codeOf(err) == graph.ErrorCodeEntityNotFound {
+			return nil, 0, fmt.Errorf("get entity %s: %w: %w", id, ErrEntityNotFound, err)
+		}
+		return nil, 0, fmt.Errorf("get entity %s: %w", id, err)
+	}
+	if exact == nil || exact.Entity == nil || exact.KVRevision == 0 {
+		return nil, 0, fmt.Errorf("get entity %s: invalid exact authority response", id)
+	}
+	return exact.Entity.Clone(), exact.KVRevision, nil
 }
 
 // GetEntity reads one entity through graph-ingest's query surface.
@@ -270,25 +308,11 @@ func createMetadata(entityID string, triples []message.Triple) projection.Mutati
 // "there is nothing there" and "here is nothing" must not be the same value at
 // a call site that decides whether a world exists.
 //
-// Missing relationship targets are absent authority entries in beta.160; they
-// are returned as ErrEntityNotFound rather than synthesized entities.
+// Missing relationship targets are absent authority entries; they are returned
+// as ErrEntityNotFound rather than synthesized entities.
 func (s *Store) GetEntity(ctx context.Context, id string) (*graph.EntityState, error) {
-	if id == "" {
-		return nil, errors.New("get requires an entity id")
-	}
-	exact, err := s.mutations.ReadAuthoritative(ctx, id)
-	if err != nil {
-		var mutationErr *projection.MutationError
-		if (errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationNotFound) ||
-			codeOf(err) == graph.ErrorCodeEntityNotFound {
-			return nil, fmt.Errorf("get entity %s: %w: %w", id, ErrEntityNotFound, err)
-		}
-		return nil, fmt.Errorf("get entity %s: %w", id, err)
-	}
-	if exact == nil || exact.Entity == nil || exact.KVRevision == 0 {
-		return nil, fmt.Errorf("get entity %s: invalid exact authority response", id)
-	}
-	return exact.Entity.Clone(), nil
+	entity, _, err := s.GetEntityExact(ctx, id)
+	return entity, err
 }
 
 // BatchResult is a many-entity read.
@@ -361,7 +385,7 @@ func (s *Store) GetEntities(ctx context.Context, ids []string) (BatchResult, err
 	result := BatchResult{Entities: response.Entities, Missing: response.Missing}
 	for _, id := range ids {
 		if !accounted[id] {
-			result.Missing = append(result.Missing, graph.MissingEntity{ID: id, Reason: graph.MissingUnknown})
+			result.Missing = append(result.Missing, graph.MissingEntity{ID: id, Reason: graph.MissingError})
 			accounted[id] = true
 		}
 	}
@@ -451,7 +475,9 @@ func (s *Store) IncomingRelationships(ctx context.Context, entityID string) ([]g
 		}
 		return nil, fmt.Errorf("incoming edges of %s: %w", entityID, err)
 	}
-	var response graph.IncomingQueryResponse
+	var response struct {
+		Data graph.IncomingRelationshipsData `json:"data"`
+	}
 	if err := json.Unmarshal(reply, &response); err != nil {
 		return nil, fmt.Errorf("decode incoming edges of %s: %w", entityID, err)
 	}
@@ -492,7 +518,9 @@ func (s *Store) EntitiesByPredicateValue(
 	if err != nil {
 		return nil, fmt.Errorf("predicate-value query for %s: %w", predicate, err)
 	}
-	var response graph.PredicateQueryResponse
+	var response struct {
+		Data graph.PredicateData `json:"data"`
+	}
 	if err := json.Unmarshal(reply, &response); err != nil {
 		return nil, fmt.Errorf("decode predicate-value query for %s: %w", predicate, err)
 	}
@@ -508,6 +536,15 @@ func (s *Store) EntitiesByPredicateValue(
 // commit-unknown errors are returned unchanged for caller-level reread and
 // recomputation; Store never retries a mutation blindly.
 func (s *Store) Reconcile(ctx context.Context, target projectioncontract.Target, entityID string, desired []message.Triple) (*graph.EntityState, error) {
+	return s.ReconcileAt(ctx, target, entityID, 0, desired)
+}
+
+// ReconcileAt makes one declared predicate group equal the complete desired set
+// fenced at expectedRevision (obtained from GetEntityExact). When
+// expectedRevision is 0, SemEngine's mutation client fences at the revision it
+// reads. Preserves the wrapped SemEngine *projection.MutationError so callers
+// inspect MutationRevisionConflict directly.
+func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Target, entityID string, expectedRevision uint64, desired []message.Triple) (*graph.EntityState, error) {
 	if entityID == "" {
 		return nil, errors.New("reconcile requires an entity id")
 	}
@@ -515,9 +552,14 @@ func (s *Store) Reconcile(ctx context.Context, target projectioncontract.Target,
 		return nil, errors.New("reconcile requires a projection contract and group")
 	}
 	receipt, err := s.mutations.Reconcile(ctx, projection.ReconcileMutation{
-		Contract: target.Contract, Group: target.Group, EntityID: entityID, Desired: desired,
+		Contract: target.Contract, Group: target.Group, EntityID: entityID,
+		ExpectedRevision: expectedRevision, Desired: desired,
+		Metadata: reconcileMetadata(entityID, desired),
 	})
 	if err != nil {
+		if isLegacyExactRevisionError(err) || isLegacyMixedSourceError(err, desired) {
+			return s.reconcileLegacyIngest(ctx, target, entityID, expectedRevision, desired)
+		}
 		var mutationErr *projection.MutationError
 		if errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationNotFound {
 			return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, err)
@@ -575,15 +617,8 @@ func createEnvelopeMatches(got, want *graph.EntityState) bool {
 		!reflect.DeepEqual(got.StorageRef, want.StorageRef) {
 		return false
 	}
-	// The canonical create handler supplies these defaults only when the
-	// caller leaves them zero; nonzero caller values are preserved verbatim.
-	if want.Version == 0 {
-		if got.Version != 1 {
-			return false
-		}
-	} else if got.Version != want.Version {
-		return false
-	}
+	// The canonical create handler supplies UpdatedAt only when the caller
+	// leaves it zero; nonzero caller values are preserved verbatim.
 	if want.UpdatedAt.IsZero() {
 		if got.UpdatedAt.IsZero() {
 			return false

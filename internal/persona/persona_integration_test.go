@@ -11,10 +11,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -61,11 +61,11 @@ func startLive(t *testing.T) *live {
 	harness := testinfra.Require(t)
 	namespace := fmt.Sprintf("w%d", namespaceCounter.Add(1))
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.Client,
+	backend, err := content.NewObjectStore(t.Context(), harness.SEClient,
 		content.WithBucket("PERSONA_"+namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
@@ -110,7 +110,11 @@ func (w *live) identity() persona.Identity {
 
 func composeID(t *testing.T, namespace, kind, instance string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID("c360", namespace, "starter", kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		t.Fatalf("DomainForType(%q): unknown type", kind)
+	}
+	id, err := vocabulary.ComposeEntityID("c360", "dep1", namespace, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("compose %s id: %v", kind, err)
 	}
@@ -155,7 +159,6 @@ func createTurn(t *testing.T, store *graphio.Store, id string) {
 	if _, err := store.CreateEntity(t.Context(), projectioncontract.TurnBirthContract, &graph.EntityState{
 		ID:          id,
 		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion},
-		Version:     1,
 		UpdatedAt:   testTime,
 		Triples:     triples,
 	}); err != nil {
@@ -310,7 +313,7 @@ func TestIntegration_NarrationLandsOnePointerAndTheProseSurvives(t *testing.T) {
 
 	// A genuinely fresh handle with a cold cache: a cached read would prove only
 	// that this process remembers what it just wrote.
-	reader := freshContentStore(t, world.harness.Client, ref.Instance)
+	reader := freshContentStore(t, world.harness.SEClient, ref.Instance)
 	stored, err := reader.GetNarration(t.Context(), ref)
 	if err != nil {
 		t.Fatalf("the prose is not readable through the reference the turn carries: %v", err)

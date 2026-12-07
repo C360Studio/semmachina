@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/turn"
@@ -338,7 +338,6 @@ func putTurnPhase(t *testing.T, store *fakeStore, turnEntityID string, phase voc
 	store.entities[turnEntityID] = &graph.EntityState{
 		ID:          turnEntityID,
 		MessageType: turn.EntityMessageType,
-		Version:     1,
 		Triples: []message.Triple{{
 			Subject:   turnEntityID,
 			Predicate: vocabulary.TurnPhaseCurrent.String(),

@@ -195,7 +195,7 @@ func selectedMechanicsProjection(plan *world.Plan, definitions []rule.Definition
 	contract := projection.Contract{
 		Name: selectedMechanicsContractName(plan.Experience.MechanicsPack),
 		EntityPattern: strings.Join(
-			[]string{plan.Org, "semmachina", plan.WorldNS, plan.TemplateID, "*", "*"}, ".",
+			[]string{plan.Org, plan.Platform, plan.WorldNS, "*", "*", "*"}, ".",
 		),
 		Groups: groups,
 	}

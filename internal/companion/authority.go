@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -230,7 +230,7 @@ func (a *Authority) ValidateBond(
 	}
 	parsedPlayer, _ := types.ParseEntityID(playerID)
 	expectedID, err := world.CompanionBondID(
-		parsedPlayer.Org, parsedPlayer.Domain, parsedPlayer.System, playerID, companionID)
+		parsedPlayer.Org, parsedPlayer.Platform, parsedPlayer.System, playerID, companionID)
 	if err != nil {
 		return nil, integrity("derive bond identity: %v", err)
 	}
@@ -428,12 +428,11 @@ func exactImportedString(state *graph.EntityState, predicate vocabulary.Predicat
 		return "", integrity("entity %s predicate %s lacks world-import template provenance",
 			state.ID, predicate)
 	}
-	parsed, err := types.ParseEntityID(state.ID)
-	if err != nil {
+	if _, err := types.ParseEntityID(state.ID); err != nil {
 		return "", integrity("entity %s provenance cannot be matched to its identity: %v", state.ID, err)
 	}
 	provenance := strings.SplitN(matches[0].Context, "@", 2)
-	if len(provenance) != 2 || provenance[0] != parsed.System || strings.TrimSpace(provenance[1]) == "" {
+	if len(provenance) != 2 || vocabulary.ValidateIDSegment(provenance[0]) != nil || strings.TrimSpace(provenance[1]) == "" {
 		return "", integrity("entity %s predicate %s has inconsistent template provenance %q",
 			state.ID, predicate, matches[0].Context)
 	}

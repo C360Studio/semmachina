@@ -10,9 +10,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semstreams/model"
-	"github.com/c360studio/semstreams/payloadbuiltins"
-	"github.com/c360studio/semstreams/payloadregistry"
 	sspersona "github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/pkg/projection"
 	"github.com/c360studio/semstreams/processor/rule"
@@ -56,7 +55,7 @@ func TestRuleProcessorConfig_ComposesOnlySelectedMechanicsAfterFixedEngineRules(
 	}
 	wantPatterns := append(
 		append([]string(nil), baseline.EntityWatchBuckets[rulepack.EntityStatesBucket]...),
-		"c360.semmachina.mechanics.starter.item.*",
+		"c360.local.mechanics.world.item.*",
 	)
 	if gotPatterns := got.EntityWatchBuckets[rulepack.EntityStatesBucket]; !reflect.DeepEqual(gotPatterns, wantPatterns) {
 		t.Fatalf("entity watch patterns = %v, want fixed patterns then selected world pattern %v",
@@ -74,7 +73,7 @@ func TestRuleProcessorConfig_ComposesOnlySelectedMechanicsAfterFixedEngineRules(
 	}
 	contract := got.ProjectionContracts[0]
 	if contract.Name != "mechanics-selected" ||
-		contract.EntityPattern != "c360.semmachina.mechanics.starter.*.*" {
+		contract.EntityPattern != "c360.local.mechanics.*.*.*" {
 		t.Fatalf("selected mechanics contract = %#v", contract)
 	}
 	if len(contract.Groups) != 1 || contract.Groups[0].Mode != projection.ModeReconcile ||
@@ -133,7 +132,7 @@ func TestRuleProcessorConfig_RejectsASelectorOutsideTheSelectedPackProjection(t 
 	action := `{"type":"reconcile_predicates","predicate":"world.location.current",` +
 		`"projection_contract":"another-pack","projection_group":"location","max_iterations":1}`
 	definition := fmt.Sprintf(`{"id":"selected-foreign-selector","type":"expression","name":"selected",`+
-		`"enabled":true,"entity":{"pattern":"*.semmachina.*.*.item.*"},`+
+		`"enabled":true,"entity":{"pattern":"*.*.*.world.item.*"},`+
 		`"conditions":[{"field":"item.attribute.quantity","operator":"lte","value":0}],`+
 		`"logic":"and","on_enter":[%s]}`, action)
 	engine := ruleSelectionEngine(t, []string{"rules/selected.json"}, map[string]string{
@@ -171,7 +170,7 @@ func TestRuleProcessorConfig_EnablesGraphIntegrationOnlyForGraphMutatingSelected
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			definition := fmt.Sprintf(`{"id":"selected-action","type":"expression","name":"selected action",`+
-				`"enabled":true,"entity":{"pattern":"*.semmachina.*.*.item.*"},`+
+				`"enabled":true,"entity":{"pattern":"*.*.*.world.item.*"},`+
 				`"conditions":[{"field":"item.attribute.quantity","operator":"lte","value":0}],`+
 				`"logic":"and","on_enter":[%s]}`, tc.action)
 			engine := ruleSelectionEngine(t, []string{"rules/selected.json"}, map[string]string{
@@ -334,43 +333,47 @@ func TestRuleProcessorConfig_AcceptsEmptySelectedMechanicsPack(t *testing.T) {
 	}
 }
 
+// spec: world-loading / World rules may not author the turn loop, dispatch personas, or write engine state
 func TestNarrowWorldDefinition_ProducesDisjointInstancePatterns(t *testing.T) {
 	authored := rule.Definition{
 		ID:   "world-scoped",
 		Type: "expression",
 		Entity: rule.EntityConfig{
-			Pattern: "*.*.*.*.item.*",
+			Pattern: "*.*.*.world.item.*",
 		},
 		RelatedPatterns: []string{
-			"*.semmachina.*.*.location.*",
-			"c360.*.*.starter.character.rook",
+			"*.*.*.world.location.*",
+			"c360.*.*.world.character.rook",
 		},
 	}
 
 	for _, tc := range []struct {
-		worldNS string
-		primary string
-		related []string
+		platform string
+		worldNS  string
+		primary  string
+		related  []string
 	}{
 		{
-			worldNS: "one",
-			primary: "c360.semmachina.one.starter.item.*",
+			platform: "dep1",
+			worldNS:  "one",
+			primary:  "c360.dep1.one.world.item.*",
 			related: []string{
-				"c360.semmachina.one.starter.location.*",
-				"c360.semmachina.one.starter.character.rook",
+				"c360.dep1.one.world.location.*",
+				"c360.dep1.one.world.character.rook",
 			},
 		},
 		{
-			worldNS: "two",
-			primary: "c360.semmachina.two.starter.item.*",
+			platform: "staging",
+			worldNS:  "two",
+			primary:  "c360.staging.two.world.item.*",
 			related: []string{
-				"c360.semmachina.two.starter.location.*",
-				"c360.semmachina.two.starter.character.rook",
+				"c360.staging.two.world.location.*",
+				"c360.staging.two.world.character.rook",
 			},
 		},
 	} {
 		t.Run(tc.worldNS, func(t *testing.T) {
-			plan := &world.Plan{Org: "c360", WorldNS: tc.worldNS, TemplateID: "starter"}
+			plan := &world.Plan{Org: "c360", Platform: tc.platform, WorldNS: tc.worldNS, TemplateID: "starter"}
 			got, err := narrowWorldDefinition(plan, authored)
 			if err != nil {
 				t.Fatalf("narrowWorldDefinition: %v", err)
@@ -383,12 +386,62 @@ func TestNarrowWorldDefinition_ProducesDisjointInstancePatterns(t *testing.T) {
 	}
 }
 
+// Exercises a real package-authored starter rule against a configured
+// deployment platform other than "semmachina" (ADR-102).
+// spec: world-loading / Deterministic template-to-instance ID mapping
+// spec: experience-packs / Selected world reactions cannot own engine orchestration
+// spec: world-loading / Deterministic template-to-instance ID mapping
+func TestSelectedStarterRule_NarrowsAndMatchesNonSemmachinaPlatform(t *testing.T) {
+	starterFS, err := fixtures.StarterWorld()
+	if err != nil {
+		t.Fatalf("fixtures.StarterWorld: %v", err)
+	}
+	pkg, err := world.LoadPackage(starterFS, world.LoadOptions{})
+	if err != nil {
+		t.Fatalf("LoadPackage(starter): %v", err)
+	}
+	plan, err := pkg.Resolve(world.InstanceConfig{
+		Org:      "c360",
+		Platform: "tabletop-west",
+		WorldNS:  "campaign-7",
+		Player:   world.PlayerBinding{LocalID: "p1", Name: "Rook", Character: "local:rook"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(starter): %v", err)
+	}
+	raw, err := fs.ReadFile(starterFS, "rules/10-wounded-earns-mercy.json")
+	if err != nil {
+		t.Fatalf("read starter rule: %v", err)
+	}
+	var mercy rule.Definition
+	if err := json.Unmarshal(raw, &mercy); err != nil {
+		t.Fatalf("decode starter rule: %v", err)
+	}
+	narrowed, err := narrowWorldDefinition(plan, mercy)
+	if err != nil {
+		t.Fatalf("narrowWorldDefinition(starter_wounded_earns_mercy): %v", err)
+	}
+	wantPattern := "c360.tabletop-west.campaign-7.world.character.rook"
+	if narrowed.Entity.Pattern != wantPattern {
+		t.Fatalf("narrowed pattern = %q, want %q", narrowed.Entity.Pattern, wantPattern)
+	}
+	rookID := ""
+	for _, entity := range plan.Entities {
+		if entity.Template.LocalID == "rook" {
+			rookID = entity.ID
+		}
+	}
+	if rookID != wantPattern {
+		t.Fatalf("resolved rook ID = %q, want exact match with narrowed starter rule pattern %q", rookID, wantPattern)
+	}
+}
+
 func TestRuleProcessorConfig_WatchesOnlyNarrowedPrimaryWorldPatterns(t *testing.T) {
 	registerRuleSelectionPredicates(t)
 	definition := strings.Replace(
 		worldRuleJSON("world-related", "item.attribute.quantity"),
 		`"conditions":`,
-		`"related_patterns":["*.*.*.*.location.*"],"conditions":`,
+		`"related_patterns":["*.*.*.world.location.*"],"conditions":`,
 		1,
 	)
 	engine := ruleSelectionEngine(t, []string{"rules/selected.json"}, map[string]string{
@@ -404,14 +457,14 @@ func TestRuleProcessorConfig_WatchesOnlyNarrowedPrimaryWorldPatterns(t *testing.
 	}
 	worldDefinition := config.InlineRules[len(config.InlineRules)-1]
 	if got, want := worldDefinition.RelatedPatterns,
-		[]string{"c360.semmachina.mechanics.starter.location.*"}; !reflect.DeepEqual(got, want) {
+		[]string{"c360.local.mechanics.world.location.*"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("narrowed related patterns = %v, want %v", got, want)
 	}
 	patterns := config.EntityWatchBuckets[rulepack.EntityStatesBucket]
-	if slices.Contains(patterns, "c360.semmachina.mechanics.starter.location.*") {
+	if slices.Contains(patterns, "c360.local.mechanics.world.location.*") {
 		t.Fatalf("related pattern entered primary entity watchers: %v", patterns)
 	}
-	if !slices.Contains(patterns, "c360.semmachina.mechanics.starter.item.*") {
+	if !slices.Contains(patterns, "c360.local.mechanics.world.item.*") {
 		t.Fatalf("narrowed primary pattern missing from entity watchers: %v", patterns)
 	}
 }
@@ -542,11 +595,8 @@ func ruleSelectionEngine(t *testing.T, selected []string, files map[string]strin
 	worldFS[world.PacksFile] = &fstest.MapFile{Data: []byte(ruleSelectionCatalog(selected, files))}
 
 	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
-		t.Fatalf("register framework payloads: %v", err)
-	}
-	if err := payload.RegisterPayloads(registry); err != nil {
-		t.Fatalf("register SemMachina payloads: %v", err)
+	if err := payload.RegisterAllPayloads(registry); err != nil {
+		t.Fatalf("register payloads: %v", err)
 	}
 	models := &model.Registry{
 		Endpoints: map[string]*model.EndpointConfig{
@@ -612,7 +662,7 @@ func ruleSelectionCatalog(selected []string, files map[string]string) string {
 
 func worldRuleJSON(id, condition string) string {
 	return fmt.Sprintf(`{"id":%q,"type":"expression","name":%q,"enabled":true,`+
-		`"entity":{"pattern":"*.semmachina.*.*.item.*"},"conditions":[`+
+		`"entity":{"pattern":"*.*.*.world.item.*"},"conditions":[`+
 		`{"field":%q,"operator":"lte","value":0}],"logic":"and","on_enter":[`+
 		`{"type":"remove_triple","predicate":"world.location.current","max_iterations":1}]}`,
 		id, id, condition)

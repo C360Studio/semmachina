@@ -8,9 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/pkg/projection"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/projection"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/dice"
@@ -30,12 +31,12 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testinfra.RunTests(m)) }
 
-const integrationTurnEntity = "c360.semmachina.diceworld1.starter.turn.turn-act-1"
+const integrationTurnEntity = "c360.dep1.diceworld1.engine.turn.turn-act-1"
 
 func realStore(t *testing.T) (*graphio.Store, *testinfra.Harness) {
 	t.Helper()
 	harness := testinfra.Require(t)
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -61,7 +62,6 @@ func createTurnEntity(t *testing.T, store *graphio.Store, id string) {
 	if _, err := store.CreateEntity(t.Context(), projectioncontract.TurnBirthContract, &graph.EntityState{
 		ID:          id,
 		MessageType: birth.Schema(),
-		Version:     1,
 		UpdatedAt:   resolveTime,
 		Triples:     birthTriples,
 	}); err != nil {
@@ -137,7 +137,7 @@ func TestIntegration_ARollTriggerDeliveredTwiceLeavesExactlyOneRoll(t *testing.T
 // operators compare numerically, and a total stored as "8" would write cleanly
 // and make every threshold rule over it quietly never fire.
 func TestIntegration_TheRecordedTotalStaysNumericThroughTheGraph(t *testing.T) {
-	const turnID = "c360.semmachina.diceworld2.starter.turn.turn-act-1"
+	const turnID = "c360.dep1.diceworld2.engine.turn.turn-act-1"
 	store, harness := realStore(t)
 	createTurnEntity(t, store, turnID)
 
@@ -165,7 +165,7 @@ func TestIntegration_TheRecordedTotalStaysNumericThroughTheGraph(t *testing.T) {
 // The bulky half of a roll must not be in the graph at all: only the two
 // rule-matched scalars and the reference land.
 func TestIntegration_OnlyTheRuleMatchedScalarsAndTheReferenceReachTheGraph(t *testing.T) {
-	const turnID = "c360.semmachina.diceworld3.starter.turn.turn-act-1"
+	const turnID = "c360.dep1.diceworld3.engine.turn.turn-act-1"
 	store, harness := realStore(t)
 	createTurnEntity(t, store, turnID)
 
@@ -205,7 +205,7 @@ func TestIntegration_OnlyTheRuleMatchedScalarsAndTheReferenceReachTheGraph(t *te
 // version changes this, the reason the reconcile group exists changes with it and this
 // test says so.
 func TestIntegration_TheAppendLaneLeavesTwoBandsWhichIsWhyReconcileIsUsed(t *testing.T) {
-	const turnID = "c360.semmachina.diceworld4.starter.turn.turn-act-1"
+	const turnID = "c360.dep1.diceworld4.engine.turn.turn-act-1"
 	store, harness := realStore(t)
 	createTurnEntity(t, store, turnID)
 
@@ -245,7 +245,7 @@ func TestIntegration_TheAppendLaneLeavesTwoBandsWhichIsWhyReconcileIsUsed(t *tes
 // response signal is load-bearing: without it a caller cannot distinguish an
 // already-present occurrence from an empty or silently ignored request.
 func TestIntegration_TheAddLaneReportsAnIdenticalOccurrenceAsDeduplicated(t *testing.T) {
-	const turnID = "c360.semmachina.diceworld5.starter.turn.turn-act-1"
+	const turnID = "c360.dep1.diceworld5.engine.turn.turn-act-1"
 	store, harness := realStore(t)
 	createTurnEntity(t, store, turnID)
 
@@ -259,11 +259,11 @@ func TestIntegration_TheAddLaneReportsAnIdenticalOccurrenceAsDeduplicated(t *tes
 	}
 
 	first := add()
-	if first.Commit != projection.CommitVerified || first.KVRevision == 0 {
+	if first.KVRevision == 0 {
 		t.Fatalf("first append receipt = %+v, want a verified revision", first)
 	}
 	second := add()
-	if second.Commit != projection.CommitVerified || second.KVRevision != first.KVRevision {
+	if second.KVRevision != first.KVRevision {
 		t.Fatalf("identical append advanced revision from %d to %d; want an unchanged verified occurrence",
 			first.KVRevision, second.KVRevision)
 	}
@@ -280,11 +280,11 @@ func appendRollTriples(
 ) projection.MutationReceipt {
 	t.Helper()
 	client, err := projection.NewMutationClient(projection.MutationClientConfig{
-		NATS: harness.Client,
+		NATS: harness.SEClient,
 		Contracts: []projection.Contract{{
 			Name:          "test-turn-roll-append",
-			MessageType:   payload.Domain + "." + payload.CategoryTurnState + "." + payload.SchemaVersion,
-			EntityPattern: "*.semmachina.*.*.turn.*",
+			MessageType:   types.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion},
+			EntityPattern: "*.*.*.engine.turn.*",
 			Groups: []projection.PredicateGroup{{
 				Name: "roll", Mode: projection.ModeAppend,
 				Predicates: projectioncontract.Predicates(projectioncontract.TurnRoll),

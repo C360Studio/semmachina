@@ -4,7 +4,7 @@
   "name": "A wounded Rook earns mercy",
   "description": "A bounded structural world reaction: once Rook is wounded, existing hostility toward him is removed.",
   "enabled": true,
-  "entity": {"pattern": "*.semmachina.*.*.character.rook"},
+  "entity": {"pattern": "*.*.*.world.character.rook"},
   "conditions": [
     {
       "field": "character.status.current",

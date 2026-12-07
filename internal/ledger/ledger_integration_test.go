@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/message"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/campaign"
@@ -99,11 +99,11 @@ func startArchive(t *testing.T) *archiveWorld {
 		ledger.DuplicateWindow.String())
 	namespace := fmt.Sprintf("w%d", worldCounter.Add(1))
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient)
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket("LEDGER_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket("LEDGER_"+namespace))
 	if err != nil {
 		t.Fatalf("content.NewObjectStore: %v", err)
 	}
@@ -113,7 +113,7 @@ func startArchive(t *testing.T) *archiveWorld {
 		t.Fatalf("content.NewStore: %v", err)
 	}
 
-	identity := campaign.Identity{Org: testOrg, WorldNS: namespace, Template: testTemplate}
+	identity := campaign.Identity{Org: testOrg, Platform: "dep1", WorldNS: namespace, Template: testTemplate}
 	gate, err := campaign.NewGate(store, identity)
 	if err != nil {
 		t.Fatalf("campaign.NewGate: %v", err)
@@ -129,7 +129,7 @@ func startArchive(t *testing.T) *archiveWorld {
 	}
 
 	recorder, err := turn.NewRecorder(
-		store, artifacts, turn.Identity{Org: testOrg, WorldNS: namespace, Template: testTemplate})
+		store, artifacts, turn.Identity{Org: testOrg, Platform: "dep1", WorldNS: namespace, Template: testTemplate})
 	if err != nil {
 		t.Fatalf("turn.NewRecorder: %v", err)
 	}
@@ -150,7 +150,11 @@ func startArchive(t *testing.T) *archiveWorld {
 
 func composeID(t *testing.T, namespace, kind, instance string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID(testOrg, namespace, testTemplate, kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		t.Fatalf("DomainForType(%q): unknown type", kind)
+	}
+	id, err := vocabulary.ComposeEntityID(testOrg, "dep1", namespace, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("compose %s id: %v", kind, err)
 	}
@@ -244,10 +248,10 @@ func (w *archiveWorld) buildStages(t *testing.T, instantiation campaign.Instanti
 
 func (w *archiveWorld) buildLedger(t *testing.T) {
 	t.Helper()
-	decoder := message.NewDecoder(w.harness.Registry)
+	decoder := message.NewDecoder(w.harness.SERegistry)
 
 	writer, err := ledger.NewWriter(
-		w.graph, w.harness.Client, w.harness.Client, w.harness.Client, decoder, w.campaignID,
+		w.graph, w.harness.SEClient, w.harness.SEClient, w.harness.Durable, decoder, w.campaignID,
 		ledger.WithPageLimit(2))
 	if err != nil {
 		t.Fatalf("ledger.NewWriter: %v", err)

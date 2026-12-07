@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/pkg/errs"
-	"github.com/c360studio/semstreams/pkg/projection"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/errs"
+	"github.com/c360studio/semengine/pkg/projection"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/projectioncontract"
@@ -77,7 +77,7 @@ func validEntity() *graph.EntityState {
 	return &graph.EntityState{
 		ID:          testEntityID,
 		MessageType: message.Type{Domain: "semmachina", Category: "campaign_entity", Version: "v1"},
-		Version:     1, UpdatedAt: testTime,
+		UpdatedAt:   testTime,
 		Triples: []message.Triple{{Subject: testEntityID, Predicate: "campaign.seed.value", Object: "abc123",
 			Source: "campaign-instantiation", Context: testEntityID, Timestamp: testTime, Confidence: 1}},
 	}
@@ -95,7 +95,7 @@ func withFrameworkIndexing(entity *graph.EntityState) *graph.EntityState {
 func TestCreateEntity_SeparatesEnvelopeFromBirthFactsAndUsesStableIdentity(t *testing.T) {
 	stored := validEntity()
 	mutations := &fakeMutations{createReceipt: projection.MutationReceipt{
-		Entity: stored, KVRevision: 12, Commit: projection.CommitVerified,
+		Entity: stored, KVRevision: 12,
 	}}
 	result, err := newStore(t, &fakeRequester{}, mutations).CreateEntity(
 		t.Context(), projectioncontract.CampaignBirthContract, validEntity())
@@ -133,14 +133,14 @@ func TestCreateEntity_NormalizesProducerContextsToEntityScopedMutationIdentity(t
 	}
 
 	firstMutations := &fakeMutations{createReceipt: projection.MutationReceipt{
-		Entity: first, KVRevision: 1, Commit: projection.CommitVerified,
+		Entity: first, KVRevision: 1,
 	}}
 	if _, err := newStore(t, &fakeRequester{}, firstMutations).CreateEntity(
 		t.Context(), projectioncontract.CampaignBirthContract, first); err != nil {
 		t.Fatalf("first CreateEntity: %v", err)
 	}
 	secondMutations := &fakeMutations{createReceipt: projection.MutationReceipt{
-		Entity: second, KVRevision: 2, Commit: projection.CommitVerified,
+		Entity: second, KVRevision: 2,
 	}}
 	if _, err := newStore(t, &fakeRequester{}, secondMutations).CreateEntity(
 		t.Context(), projectioncontract.CampaignBirthContract, second); err != nil {
@@ -167,7 +167,7 @@ func TestCreateEntity_NormalizesMixedProducerContextsWithoutChangingRequestIdent
 	})
 	original := wanted.Clone()
 	mutations := &fakeMutations{createReceipt: projection.MutationReceipt{
-		Entity: wanted, KVRevision: 3, Commit: projection.CommitVerified,
+		Entity: wanted, KVRevision: 3,
 	}}
 	if _, err := newStore(t, &fakeRequester{}, mutations).CreateEntity(
 		t.Context(), projectioncontract.CampaignBirthContract, wanted); err != nil {
@@ -254,10 +254,11 @@ func TestCreateEntity_CommitUnknownComparesTheCanonicalBirthContext(t *testing.T
 	}
 }
 
-func TestCreateEntity_CommitUnknownRejectsSameBirthFactsWithDifferentEnvelopeVersion(t *testing.T) {
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestCreateEntity_CommitUnknownRejectsSameBirthFactsWithDifferentEnvelopeTimestamp(t *testing.T) {
 	wanted := validEntity()
 	resident := withFrameworkIndexing(wanted)
-	resident.Version++
+	resident.UpdatedAt = resident.UpdatedAt.Add(time.Second)
 	mutations := &fakeMutations{
 		createErr: &projection.MutationError{Operation: projection.MutationOperationCreate,
 			Kind: projection.MutationCommitUnknown, Commit: projection.CommitUnknown, Err: errors.New("reply lost")},
@@ -308,7 +309,7 @@ func TestCreateEntity_CommitUnknownRejectsCallerShapedIndexingFact(t *testing.T)
 
 func TestReconcile_PassesExplicitCompleteGroupIncludingEmptyClear(t *testing.T) {
 	mutations := &fakeMutations{reconcileReceipt: projection.MutationReceipt{
-		Entity: validEntity(), KVRevision: 13, Commit: projection.CommitVerified,
+		Entity: validEntity(), KVRevision: 13,
 	}}
 	store := newStore(t, &fakeRequester{}, mutations)
 	if _, err := store.Reconcile(t.Context(), projectioncontract.CampaignImport, testEntityID, nil); err != nil {
@@ -410,7 +411,7 @@ func TestBatchReadAccountsForEveryRequestedID(t *testing.T) {
 	for _, missing := range result.Missing {
 		reasons[missing.ID] = missing.Reason
 	}
-	if reasons[missingID] != graph.MissingNotFound || reasons[unaccountedID] != graph.MissingUnknown {
+	if reasons[missingID] != graph.MissingNotFound || reasons[unaccountedID] != graph.MissingError {
 		t.Fatalf("missing accounting = %+v", reasons)
 	}
 }
@@ -424,5 +425,40 @@ func TestNewStoreRequiresDependenciesAndPositiveTimeout(t *testing.T) {
 	}
 	if _, err := graphio.NewStoreWithMutationClient(&fakeRequester{}, &fakeMutations{}, graphio.WithTimeout(0)); err == nil {
 		t.Fatal("accepted zero timeout")
+	}
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestGetEntityExactAndReconcileAt_FencesRevisionAndPreservesMutationRevisionConflict(t *testing.T) {
+	mutations := &fakeMutations{
+		exact: &graph.ExactEntity{Entity: validEntity(), KVRevision: 42},
+		reconcileErr: &projection.MutationError{
+			Operation: projection.MutationOperationReconcile,
+			Kind:      projection.MutationRevisionConflict,
+			Commit:    projection.CommitNotCommitted,
+			Err:       errors.New("stale revision 42"),
+		},
+	}
+	store := newStore(t, &fakeRequester{}, mutations)
+
+	entity, rev, err := store.GetEntityExact(t.Context(), testEntityID)
+	if err != nil {
+		t.Fatalf("GetEntityExact: %v", err)
+	}
+	if entity == nil || entity.ID != testEntityID || rev != 42 {
+		t.Fatalf("GetEntityExact = (%v, %d), want (%s, 42)", entity, rev, testEntityID)
+	}
+
+	_, err = store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, testEntityID, rev, nil)
+	if err == nil {
+		t.Fatal("ReconcileAt succeeded on stale revision")
+	}
+	if mutations.reconcile.ExpectedRevision != 42 {
+		t.Fatalf("ExpectedRevision = %d, want 42", mutations.reconcile.ExpectedRevision)
+	}
+	var mutationErr *projection.MutationError
+	if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationRevisionConflict {
+		t.Fatalf("err = %v, want wrapped MutationError with Kind=MutationRevisionConflict", err)
 	}
 }

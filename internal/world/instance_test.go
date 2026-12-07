@@ -7,7 +7,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 	"github.com/c360studio/semmachina/internal/world"
@@ -27,7 +27,7 @@ func testPackage(t *testing.T, lines ...string) *world.Package {
 
 func testInstance() world.InstanceConfig {
 	return world.InstanceConfig{
-		Org:     "c360",
+		Org: "c360", Platform: "dep1",
 		WorldNS: "world1",
 		Player:  world.PlayerBinding{LocalID: "p1", Name: "Coby", Character: "local:rook"},
 	}
@@ -40,9 +40,9 @@ func TestResolve_ComposesTheDocumentedSixPartID(t *testing.T) {
 	}
 
 	want := map[string]string{
-		"rook":      "c360.semmachina.world1.starter.character.rook",
-		"gatehouse": "c360.semmachina.world1.starter.location.gatehouse",
-		"p1":        "c360.semmachina.world1.starter.player.p1",
+		"rook":      "c360.dep1.world1.world.character.rook",
+		"gatehouse": "c360.dep1.world1.world.location.gatehouse",
+		"p1":        "c360.dep1.world1.world.player.p1",
 	}
 	got := make(map[string]string, len(plan.Entities))
 	for _, entity := range plan.Entities {
@@ -273,7 +273,6 @@ func TestResolve_UsesValidatedCatalogSnapshotAfterPublicMutation(t *testing.T) {
 func TestResolve_RefusesDirectlyConstructedExplicitCatalog(t *testing.T) {
 	pkg := testPackage(t)
 	pkg.Catalog = world.PackCatalog{
-		Version:              1,
 		DefaultPersonaPack:   "forged",
 		DefaultMechanicsPack: "forged",
 		PersonaPacks:         map[string][]string{"forged": {"personas/forged.json"}},
@@ -449,7 +448,7 @@ func TestResolve_ResolvesForwardReferences(t *testing.T) {
 		t.Fatalf("Resolve: %v", err)
 	}
 	object := plan.Entities[0].Facts[0].Object
-	if object != "c360.semmachina.world1.starter.item.crowbar" {
+	if object != "c360.dep1.world1.world.item.crowbar" {
 		t.Fatalf("forward reference resolved to %v", object)
 	}
 }
@@ -591,7 +590,7 @@ func TestResolve_MaterializesThePlayerFromInstanceConfig(t *testing.T) {
 	if player.Kind != vocabulary.EntityKindPlayer {
 		t.Fatalf("last planned entity is a %q, want the player", player.Kind)
 	}
-	if player.ID != "c360.semmachina.world1.starter.player.p1" {
+	if player.ID != "c360.dep1.world1.world.player.p1" {
 		t.Fatalf("player id = %q", player.ID)
 	}
 
@@ -602,7 +601,7 @@ func TestResolve_MaterializesThePlayerFromInstanceConfig(t *testing.T) {
 	if facts[vocabulary.WorldEntityName] != "Coby" {
 		t.Fatalf("player name = %v, want the instance-configured name", facts[vocabulary.WorldEntityName])
 	}
-	if facts[vocabulary.PlayerCharacterCurrent] != "c360.semmachina.world1.starter.character.rook" {
+	if facts[vocabulary.PlayerCharacterCurrent] != "c360.dep1.world1.world.character.rook" {
 		t.Fatalf("played character = %v", facts[vocabulary.PlayerCharacterCurrent])
 	}
 

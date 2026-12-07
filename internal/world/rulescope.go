@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/message"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 	"github.com/c360studio/semstreams/processor/rule"
 	"github.com/c360studio/semstreams/processor/rule/expression"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -155,6 +155,12 @@ func enginePredicateNamespaces() ([]reservedDomain, error) {
 				"world rule that could write it could declare a half-imported world ready to play, and one " +
 				"that could clear it would make the next boot re-import a template over a living campaign — " +
 				"resetting every fact the template declares and dropping the relationships play created",
+		},
+		{
+			predicate: vocabulary.CampaignTemplateID,
+			width:     domainAndCategory,
+			why: "the campaign template provenance is recorded at instantiation under ADR-102, so a " +
+				"world rule may neither branch on nor rewrite it",
 		},
 		{
 			predicate: vocabulary.CampaignExperiencePersonaPack,

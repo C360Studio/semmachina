@@ -32,12 +32,12 @@ func TestImporter_PreflightsEveryEntityBeforePublishingTheFirst(t *testing.T) {
 		Org: "c360", WorldNS: "world1", TemplateID: "starter", TemplateVersion: "0.1.0",
 		Entities: []PlannedEntity{
 			{
-				ID: "c360.semmachina.world1.starter.scene.first", Kind: vocabulary.EntityKindScene,
+				ID: "c360.dep1.world1.world.scene.first", Kind: vocabulary.EntityKindScene,
 				Template: template("first"),
 				Facts:    []payload.WorldFact{{Predicate: vocabulary.WorldEntityName, Object: "First"}},
 			},
 			{
-				ID: "c360.semmachina.world1.starter.character.kit", Kind: vocabulary.EntityKindCharacter,
+				ID: "c360.dep1.world1.world.character.kit", Kind: vocabulary.EntityKindCharacter,
 				Template: template("kit"),
 				Facts: []payload.WorldFact{
 					{Predicate: vocabulary.WorldEntityName, Object: "Kit"},

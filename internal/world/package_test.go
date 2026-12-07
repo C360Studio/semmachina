@@ -8,7 +8,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -218,11 +218,12 @@ func TestLoadPackage_ChecksEveryRuleInAnArrayValuedRuleFile(t *testing.T) {
 	}
 }
 
+// spec: world-loading / Package-shaped world fixture
 func TestLoadPackage_DefaultsToTheEngineVersionThisBuildLinks(t *testing.T) {
 	fsys := minimalPackageFS()
 	fsys[world.ManifestFile] = &fstest.MapFile{Data: []byte(
 		strings.Replace(goodManifest,
-			`engine_compat: ">=v1.0.0-beta.150 <v2.0.0"`, `engine_compat: ">=v9.9.9"`, 1))}
+			`engine_compat: ">=v0.1.0-alpha.11 <v1.0.0"`, `engine_compat: ">=v9.9.9"`, 1))}
 
 	_, err := world.LoadPackage(fsys, world.LoadOptions{})
 	if err == nil {
@@ -424,7 +425,7 @@ func TestStarterWorld_DeclaresTwoSelectableExperiencePairs(t *testing.T) {
 		{"alternate", "personas/narrator-alternate.json", "[starter-narrator:alternate]", "[starter-narrator:plain]", "rules/20-wounded-drops-gear.json"},
 	} {
 		plan, err := pkg.Resolve(world.InstanceConfig{
-			Org: "c360", WorldNS: "fixture-" + tc.pack,
+			Org: "c360", Platform: "dep1", WorldNS: "fixture-" + tc.pack,
 			Player:     world.PlayerBinding{LocalID: "p1", Name: "Coby", Character: "local:rook"},
 			Experience: world.ExperienceSelection{PersonaPack: tc.pack, MechanicsPack: tc.pack},
 		})
@@ -492,7 +493,7 @@ func TestStarterWorld_ExperienceMechanicsAreSingleBoundedWorldReactions(t *testi
 		if definition.ID != tc.id || definition.Type != "expression" || !definition.Enabled {
 			t.Errorf("%s identity/type/enabled = %q/%q/%t", tc.file, definition.ID, definition.Type, definition.Enabled)
 		}
-		if definition.Entity.Pattern != "*.semmachina.*.*.character.rook" {
+		if definition.Entity.Pattern != "*.*.*.world.character.rook" {
 			t.Errorf("%s pattern = %q", tc.file, definition.Entity.Pattern)
 		}
 		if len(definition.Conditions) != 1 || definition.Conditions[0].Field != "character.status.current" ||
@@ -563,7 +564,7 @@ func TestFixtures_EmbedCarriesTheWholeStarterPackage(t *testing.T) {
 
 func starterInstance() world.InstanceConfig {
 	return world.InstanceConfig{
-		Org:     "c360",
+		Org: "c360", Platform: "dep1",
 		WorldNS: "world1",
 		Player:  world.PlayerBinding{LocalID: "p1", Name: "Coby", Character: "local:rook"},
 	}

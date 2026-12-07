@@ -208,3 +208,73 @@ func TestKinds_CoverEveryDeclaredKindConstant(t *testing.T) {
 		t.Fatalf("Kinds() reports %d kinds, source declares %d", len(registered), len(declared))
 	}
 }
+
+// CorePack bijection: every Go Predicate constant, RuleOpaque flag, and
+// EntityKind must match vocabulary.CorePack() 1:1 in both directions.
+// spec: fiction-adjudication / Fiction boundary
+// spec: world-loading / Deterministic template-to-instance ID mapping
+// spec: world-loading / Deterministic template-to-instance ID mapping
+func TestCorePack_BijectionWithGoConstants(t *testing.T) {
+	_, constants := declaredStringConstants(t)
+	pack := vocabulary.CorePack()
+
+	declaredPreds := constants["Predicate"]
+	if len(declaredPreds) == 0 {
+		t.Fatal("no Predicate constants declared in source")
+	}
+	opaqueWant := make(map[string]bool)
+	for _, p := range vocabulary.RuleOpaquePredicates() {
+		opaqueWant[p.String()] = true
+	}
+
+	packPreds := make(map[string]bool, len(pack.Predicates))
+	for _, spec := range pack.Predicates {
+		if packPreds[spec.Name] {
+			t.Fatalf("duplicate predicate %q in CorePack()", spec.Name)
+		}
+		packPreds[spec.Name] = true
+		if spec.RuleOpaque != opaqueWant[spec.Name] {
+			t.Fatalf("CorePack predicate %q RuleOpaque = %v, want %v", spec.Name, spec.RuleOpaque, opaqueWant[spec.Name])
+		}
+	}
+	declaredPredSet := make(map[string]bool, len(declaredPreds))
+	for _, p := range declaredPreds {
+		declaredPredSet[p] = true
+		if !packPreds[p] {
+			t.Fatalf("Predicate constant %q is missing from CorePack()", p)
+		}
+	}
+	for name := range packPreds {
+		if !declaredPredSet[name] {
+			t.Fatalf("CorePack() lists predicate %q with no matching Go Predicate constant", name)
+		}
+	}
+
+	// EntityTypes bijection: every EntityKind + engine.{campaign,turn}.
+	wantTypes := make(map[string]bool)
+	for _, kind := range vocabulary.EntityKinds() {
+		dt, ok := vocabulary.DomainTypeForKind(kind)
+		if !ok {
+			t.Fatalf("EntityKind %q has no DomainTypeForKind mapping", kind)
+		}
+		wantTypes[dt] = true
+	}
+	wantTypes[vocabulary.DomainEngine+".campaign"] = true
+	wantTypes[vocabulary.DomainEngine+".turn"] = true
+
+	gotTypes := make(map[string]bool, len(pack.EntityTypes))
+	for _, et := range pack.EntityTypes {
+		if gotTypes[et.DomainType] {
+			t.Fatalf("duplicate EntityType %q in CorePack()", et.DomainType)
+		}
+		gotTypes[et.DomainType] = true
+		if !wantTypes[et.DomainType] {
+			t.Fatalf("CorePack() declares unexpected EntityType %q", et.DomainType)
+		}
+	}
+	for dt := range wantTypes {
+		if !gotTypes[dt] {
+			t.Fatalf("CorePack() is missing EntityType %q", dt)
+		}
+	}
+}

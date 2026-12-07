@@ -21,7 +21,7 @@ const PackID = "semmachina-turn-sequencing"
 // Turn entities and nothing else: the pack is the turn's own state machine, and
 // a rule that also matched characters or scenes would evaluate the whole world
 // on every write to find the one entity it cares about.
-const EntityPattern = "*.semmachina.*.*." + turnTypeSegment + ".*"
+const EntityPattern = "*.*.*." + vocabulary.DomainEngine + "." + turnTypeSegment + ".*"
 
 // turnTypeSegment is the turn entity's position in the six-part ID. It is
 // restated here rather than imported from internal/turn because the dependency

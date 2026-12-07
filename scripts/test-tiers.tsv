@@ -13,6 +13,7 @@ integration	internal/dice/dice_integration_test.go
 integration	internal/effect/applier_integration_test.go
 integration	internal/egress/egress_integration_test.go
 integration	internal/gateway/gateway_integration_test.go
+integration	internal/graphio/store_integration_test.go
 integration	internal/ledger/ledger_integration_test.go
 integration	internal/ledger/reconcile_integration_test.go
 integration	internal/persona/persona_integration_test.go

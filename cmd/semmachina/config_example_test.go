@@ -4,8 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/c360studio/semstreams/payloadbuiltins"
-	"github.com/c360studio/semstreams/payloadregistry"
+	"github.com/c360studio/semengine/payloadregistry"
 
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/boot"
@@ -41,11 +40,8 @@ func TestExampleInstanceConfig_BuildsAnEngine(t *testing.T) {
 	cfg.World = world
 
 	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
-		t.Fatalf("register framework payloads: %v", err)
-	}
-	if err := payload.RegisterPayloads(registry); err != nil {
-		t.Fatalf("register semmachina payloads: %v", err)
+	if err := payload.RegisterAllPayloads(registry); err != nil {
+		t.Fatalf("register payloads: %v", err)
 	}
 	cfg.Registry = registry
 

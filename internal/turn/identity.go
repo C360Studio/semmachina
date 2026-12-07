@@ -22,10 +22,12 @@ const TypeSegment = "turn"
 // are, so a turn lands in the same namespace as the world it happened in and a
 // prefix query over the instance finds it alongside everything else.
 type Identity struct {
-	// Org is the federation organization position.
+	// Org is the federation organization position (ADR-102 pos 1).
 	Org string
-	// WorldNS is the world namespace — the position that makes two campaigns
-	// from one template disjoint.
+	// Platform is the configured deployment authority (ADR-102 pos 2).
+	Platform string
+	// WorldNS is the world namespace (ADR-102 pos 3 system) — the position that
+	// makes two campaigns from one template disjoint.
 	WorldNS string
 	// Template is the template the world instance was materialized from.
 	Template string
@@ -36,21 +38,21 @@ func (i Identity) Validate() error {
 	if err := vocabulary.ValidateIDSegment(i.Org); err != nil {
 		return fmt.Errorf("turn org: %w", err)
 	}
+	if err := vocabulary.ValidateIDSegment(i.Platform); err != nil {
+		return fmt.Errorf("turn platform: %w", err)
+	}
 	if err := vocabulary.ValidateIDSegment(i.WorldNS); err != nil {
 		return fmt.Errorf("turn world namespace: %w", err)
 	}
-	if err := vocabulary.ValidateIDSegment(i.Template); err != nil {
-		return fmt.Errorf("turn template: %w", err)
+	if i.Template != "" {
+		if err := vocabulary.ValidateIDSegment(i.Template); err != nil {
+			return fmt.Errorf("turn template: %w", err)
+		}
 	}
 	return nil
 }
 
-// EntityID composes the six-part ID for one turn.
-//
-// turnID becomes the INSTANCE segment, which is the binding
-// payload.RequireTurnEntityID asserts everywhere the two are paired. Composition
-// is total and pure: the same action always resolves to the same turn entity,
-// which is what makes the duplicate-delivery guard work at all.
+// EntityID composes the ADR-102 six-part ID for one turn.
 func (i Identity) EntityID(turnID string) (string, error) {
 	if err := i.Validate(); err != nil {
 		return "", err
@@ -58,7 +60,7 @@ func (i Identity) EntityID(turnID string) (string, error) {
 	if err := vocabulary.ValidateIDSegment(turnID); err != nil {
 		return "", fmt.Errorf("turn id: %w", err)
 	}
-	return vocabulary.ComposeEntityID(i.Org, i.WorldNS, i.Template, TypeSegment, turnID)
+	return vocabulary.ComposeEntityID(i.Org, i.Platform, i.WorldNS, vocabulary.DomainEngine, TypeSegment, turnID)
 }
 
 // EntityIDForAction composes the turn entity ID an action resolves to.

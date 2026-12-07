@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -286,7 +286,7 @@ func NewReconciler(
 	if err := types.ValidateEntityID(campaignID); err != nil {
 		return nil, fmt.Errorf("the stranded-turn pass requires a canonical campaign entity id: %w", err)
 	}
-	turnPrefix, err := vocabulary.SiblingTypePrefix(campaignID, TurnTypeSegment)
+	turnPrefix, err := vocabulary.SiblingTypePrefix(campaignID, vocabulary.DomainEngine, TurnTypeSegment)
 	if err != nil {
 		return nil, err
 	}

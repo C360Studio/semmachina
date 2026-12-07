@@ -10,7 +10,7 @@ import (
 )
 
 // CaseEntityPattern is the exact case lifecycle watch scope.
-const CaseEntityPattern = "*.semmachina.*.*.case.*"
+const CaseEntityPattern = "*.*.*." + vocabulary.DomainMystery + ".case.*"
 
 type caseEdge struct {
 	id   string

@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/epistemic"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -109,9 +109,6 @@ func knowledgeEvidenceIDs(records []graph.EntityState, companionID string) ([]st
 		runtimeType := message.Type{Domain: payload.Domain, Category: "knowledge_grant_entity", Version: payload.SchemaVersion}
 		if record.MessageType != worldType && record.MessageType != runtimeType {
 			return nil, fmt.Errorf("knowledge record %s has envelope %s", record.ID, record.MessageType)
-		}
-		if record.Version != 1 {
-			return nil, fmt.Errorf("knowledge record %s has version %d, want 1", record.ID, record.Version)
 		}
 		kind, err := soleRecordString(record, vocabulary.WorldEntityKind)
 		if err != nil {

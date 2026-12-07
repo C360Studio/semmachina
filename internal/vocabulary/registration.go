@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"slices"
 
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	sevocab "github.com/c360studio/semengine/vocabulary"
+	// shortcut: legacy semstreams/vocabulary mirror for live semstreams/processor/rule consumer; remove in #7 when processor/rule migrates to semengine
+	legacyvocab "github.com/c360studio/semstreams/vocabulary"
 )
 
 // ruleOpaquePredicates are predicates rules must never use as conditions.
@@ -69,65 +71,80 @@ func IsProtectedPredicate(p Predicate) bool { return slices.Contains(immutablePr
 // predicates that may never appear in a rule condition.
 func RuleOpaquePredicates() []Predicate { return slices.Clone(ruleOpaquePredicates) }
 
-// RegisterPredicates declares every predicate this engine writes in the
-// semstreams vocabulary registry.
-//
-// It is a HARD PREREQUISITE for the turn-sequencing rule pack, not a nicety.
-// Rule-config validation calls vocabulary.RequireDeclaredPredicate on every
-// condition field and on every triple-mutating action's predicate, and that
-// check is a registry lookup on top of the syntax parse: `turn.phase.current`
-// parses perfectly and still fails rule load until it has been declared here.
-// Nothing warns; the pack simply does not start.
-//
-// It must be called ONCE, EARLY, in every binary and every test that loads rule
-// configuration — the same bootstrap position payload.RegisterPayloads occupies.
-// The registry it writes is PROCESS-GLOBAL, which has two consequences worth
-// stating where they can be seen: there is exactly one exported entry point so
-// no caller has to know the per-predicate calls, and a test that touches the
-// registry cannot be t.Parallel.
-//
-// RegisterPredicate rather than Register, deliberately. Register AMENDS — it
-// starts from whatever is already there and keeps any field the new call omits
-// — so a predicate somebody else had declared rule-matchable would stay
-// rule-matchable. RegisterPredicate OVERWRITES, which makes this function's
-// output total: after it returns, the metadata for every engine predicate is
-// exactly what this file says, regardless of what ran before it.
-//
-// Only Name and RuleOpaque are populated. The rest of PredicateMetadata is
-// upstream's semantic-web and ranking surface (IRIs, alias roles, weights,
-// units) and none of it has a consumer here; the authoritative description of
-// what each predicate MEANS is the doc comment on its constant, and copying
-// those into registry strings would create a second place for them to disagree.
-//
-// Calling it repeatedly is safe and converges: every call writes the same
-// metadata over whatever it finds.
-func RegisterPredicates() error {
+// CorePack builds SemMachina's declarative SemEngine vocabulary pack from the
+// compiled Go predicate and entity-type constants. Registering it via
+// sevocab.RegisterPack at the composition root commits predicates and entity
+// types atomically and latches RuleOpaque monotonically.
+func CorePack() sevocab.PackSpec {
 	opaque := make(map[Predicate]bool, len(ruleOpaquePredicates))
+	for _, predicate := range ruleOpaquePredicates {
+		opaque[predicate] = true
+	}
+
+	predicates := make([]sevocab.PredicateSpec, 0, len(allPredicates))
+	for _, predicate := range allPredicates {
+		spec := sevocab.PredicateSpec{
+			Name:       predicate.String(),
+			RuleOpaque: opaque[predicate],
+		}
+		switch predicate {
+		case CampaignTemplateID, CampaignExperiencePersonaPack, CampaignExperienceMechanicsPack:
+			spec.DataType = "string"
+		}
+		predicates = append(predicates, spec)
+	}
+
+	kinds := EntityKinds()
+	entityTypes := make([]sevocab.EntityTypeSpec, 0, len(kinds)+2)
+	for _, kind := range kinds {
+		domainType, _ := DomainTypeForKind(kind)
+		entityTypes = append(entityTypes, sevocab.EntityTypeSpec{
+			DomainType: domainType,
+		})
+	}
+	entityTypes = append(entityTypes,
+		sevocab.EntityTypeSpec{DomainType: DomainEngine + ".campaign"},
+		sevocab.EntityTypeSpec{DomainType: DomainEngine + ".turn"},
+	)
+
+	return sevocab.PackSpec{
+		Name:        "semmachina-core",
+		Version:     "0.1.0",
+		Predicates:  predicates,
+		EntityTypes: entityTypes,
+	}
+}
+
+// RegisterPredicates declares SemMachina's core predicates and entity types in
+// SemEngine's process-global vocabulary registry via CorePack and RegisterPack.
+// Call it once at the composition root before rule loading or projection
+// validation.
+func RegisterPredicates() error {
 	for _, predicate := range ruleOpaquePredicates {
 		if !slices.Contains(allPredicates, predicate) {
 			return fmt.Errorf(
 				"predicate %q is marked rule-opaque but is not one this engine writes; a flag on a predicate "+
 					"nothing produces protects nothing", predicate)
 		}
-		opaque[predicate] = true
 	}
-
 	for _, predicate := range allPredicates {
-		// Validated before the call rather than after, because
-		// RegisterPredicate PANICS on a predicate the write gate would refuse.
-		// A returned error names the offending constant; a panic names a
-		// framework function and a stack.
 		if err := ValidatePredicate(predicate); err != nil {
 			return fmt.Errorf("cannot declare predicate %q: %w", predicate, err)
 		}
-		metadata := ssvocab.PredicateMetadata{
-			Name:       predicate.String(),
-			RuleOpaque: opaque[predicate],
-		}
-		if predicate == CampaignExperiencePersonaPack || predicate == CampaignExperienceMechanicsPack {
-			metadata.DataType = "string"
-		}
-		ssvocab.RegisterPredicate(metadata)
+	}
+
+	pack := CorePack()
+	if err := sevocab.RegisterPack(pack); err != nil {
+		return fmt.Errorf("register core vocabulary pack %q: %w", pack.Name, err)
+	}
+
+	// shortcut: mirror CorePack predicates into semstreams/vocabulary for live semstreams/processor/rule consumer; remove in #7 when processor/rule migrates to semengine
+	for _, spec := range pack.Predicates {
+		legacyvocab.RegisterPredicate(legacyvocab.PredicateMetadata{
+			Name:       spec.Name,
+			DataType:   spec.DataType,
+			RuleOpaque: spec.RuleOpaque,
+		})
 	}
 	return nil
 }

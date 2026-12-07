@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/payloadregistry"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/payloadregistry"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -30,7 +30,7 @@ const (
 
 	testActionID     = "act-1"
 	testTurnID       = "turn-act-1"
-	testTurnEntityID = "c360.semmachina.world1.starter.turn.turn-act-1"
+	testTurnEntityID = "c360.dep1.world1.engine.turn.turn-act-1"
 
 	testPlayerID   = "c360.semmachina.world1.starter.player.p1"
 	testSceneID    = "c360.semmachina.world1.starter.scene.gatehouse"
@@ -40,7 +40,7 @@ const (
 var testTime = time.Date(2026, 7, 28, 9, 15, 30, 0, time.UTC)
 
 func testIdentity() turn.Identity {
-	return turn.Identity{Org: testOrg, WorldNS: testWorldNS, Template: testTemplate}
+	return turn.Identity{Org: testOrg, Platform: "dep1", WorldNS: testWorldNS, Template: testTemplate}
 }
 
 func testAction() *payload.PlayerAction {
@@ -110,7 +110,6 @@ func newFakeStore() *fakeStore {
 	store.entities[testPlayerID] = &graph.EntityState{
 		ID:          testPlayerID,
 		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion},
-		Version:     1,
 		Triples: []message.Triple{{
 			Subject:   testPlayerID,
 			Predicate: vocabulary.WorldEntityKind.String(),
@@ -630,8 +629,7 @@ func TestCurrent_RefusesEveryUnreadableTurnRecord(t *testing.T) {
 			name: "a turn carrying no phase",
 			setup: func(s *fakeStore) {
 				s.entities[testTurnEntityID] = &graph.EntityState{
-					ID: testTurnEntityID, MessageType: turn.EntityMessageType, Version: 1,
-				}
+					ID: testTurnEntityID, MessageType: turn.EntityMessageType}
 			},
 		},
 		{
@@ -697,7 +695,6 @@ func turnEntityWithPhase(phase vocabulary.TurnPhase) *graph.EntityState {
 	return &graph.EntityState{
 		ID:          testTurnEntityID,
 		MessageType: turn.EntityMessageType,
-		Version:     1,
 		UpdatedAt:   testTime,
 		Triples: []message.Triple{{
 			Subject:    testTurnEntityID,

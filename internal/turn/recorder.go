@@ -7,8 +7,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -342,7 +342,6 @@ func (r *Recorder) acceptedEntity(
 	return &graph.EntityState{
 		ID:          turnEntityID,
 		MessageType: EntityMessageType,
-		Version:     1,
 		UpdatedAt:   at,
 		Triples:     triples,
 	}, nil

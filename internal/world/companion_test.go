@@ -45,8 +45,8 @@ func TestResolve_MaterializesDeterministicCompleteCompanionBond(t *testing.T) {
 		t.Fatalf("bond identity is not deterministic: %s vs %s", bond.ID, second.Entities[len(second.Entities)-1].ID)
 	}
 	want := map[vocabulary.Predicate]any{
-		vocabulary.CompanionBondPlayer:    "c360.semmachina.world1.starter.player.p1",
-		vocabulary.CompanionBondCharacter: "c360.semmachina.world1.starter.character.wren",
+		vocabulary.CompanionBondPlayer:    "c360.dep1.world1.world.player.p1",
+		vocabulary.CompanionBondCharacter: "c360.dep1.world1.world.character.wren",
 		vocabulary.CompanionBondPolicy:    string(vocabulary.CompanionPolicyReactive),
 		vocabulary.CompanionBondHintLevel: string(vocabulary.HintLevelNudge),
 	}

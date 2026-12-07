@@ -7,18 +7,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
 const (
-	testWorldCharacter = "c360.semmachina.world1.starter.character.rook"
-	testWorldScene     = "c360.semmachina.world1.starter.scene.gatehouse"
-	testWorldItem      = "c360.semmachina.world1.starter.item.crowbar"
+	testWorldCharacter = "c360.dep1.world1.world.character.rook"
+	testWorldScene     = "c360.dep1.world1.world.scene.gatehouse"
+	testWorldItem      = "c360.dep1.world1.world.item.crowbar"
 )
 
 func validWorldEntity() *payload.WorldEntity {
@@ -153,7 +153,6 @@ func TestWorldEntity_EveryProducedTripleSurvivesTheGraphContract(t *testing.T) {
 		ID:          entity.ID,
 		Triples:     entity.Triples(),
 		MessageType: entity.Schema(),
-		Version:     1,
 	}
 	if err := graph.ValidateEntityStateContract(state); err != nil {
 		t.Fatalf("graph rejected the projected entity state: %v", err)
@@ -185,7 +184,7 @@ func TestWorldEntity_ValidateRejectsStructuralViolations(t *testing.T) {
 		},
 		"id type position disagrees with the declared kind": {
 			mutate: func(e *payload.WorldEntity) {
-				e.ID = "c360.semmachina.world1.starter.item.rook"
+				e.ID = "c360.dep1.world1.world.item.rook"
 			},
 			names: "but the payload declares kind",
 		},
@@ -193,15 +192,11 @@ func TestWorldEntity_ValidateRejectsStructuralViolations(t *testing.T) {
 			mutate: func(e *payload.WorldEntity) { e.Template.LocalID = "wren" },
 			names:  "but the payload declares local id",
 		},
-		"id template position disagrees with the template id": {
-			mutate: func(e *payload.WorldEntity) { e.Template.ID = "other" },
-			names:  "but the payload declares",
-		},
-		"platform position is not semmachina": {
+		"id domain position disagrees with the declared kind": {
 			mutate: func(e *payload.WorldEntity) {
-				e.ID = "c360.elsewhere.world1.starter.character.rook"
+				e.ID = "c360.dep1.world1.mystery.character.rook"
 			},
-			names: "platform",
+			names: "belongs to domain",
 		},
 		"missing template version": {
 			mutate: func(e *payload.WorldEntity) { e.Template.Version = "" },
@@ -293,7 +288,7 @@ func TestWorldEntity_ValidateRejectsStructuralViolations(t *testing.T) {
 		},
 		"non-finite coordinate": {
 			mutate: func(e *payload.WorldEntity) {
-				e.ID = "c360.semmachina.world1.starter.location.gatehouse-place"
+				e.ID = "c360.dep1.world1.world.location.gatehouse-place"
 				e.Kind = vocabulary.EntityKindLocation
 				e.Template.LocalID = "gatehouse-place"
 				e.Facts = []payload.WorldFact{{Predicate: vocabulary.GeoLocationLatitude, Object: math.Inf(1)}}

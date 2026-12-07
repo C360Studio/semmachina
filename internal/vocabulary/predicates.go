@@ -3,7 +3,7 @@ package vocabulary
 import (
 	"slices"
 
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 )
 
 // Predicate is a canonical semstreams triple predicate: exactly three
@@ -136,6 +136,11 @@ const (
 	// Every per-roll seed derives from it and the turn_id; it is stored
 	// exactly once, here.
 	CampaignSeedValue Predicate = "campaign.seed.value"
+
+	// CampaignTemplateID records the immutable world template ID this campaign
+	// was instantiated from (moved from legacy entity-ID position 4 under
+	// SemEngine ADR-102).
+	CampaignTemplateID Predicate = "campaign.template.id"
 
 	// CampaignExperiencePersonaPack records the immutable persona pack selected
 	// when the campaign entity was first created. Its object is one canonical
@@ -413,6 +418,7 @@ var allPredicates = []Predicate{
 	TurnFailureReason,
 	TurnFailureRef,
 	CampaignSeedValue,
+	CampaignTemplateID,
 	CampaignExperiencePersonaPack,
 	CampaignExperienceMechanicsPack,
 	CampaignImportCompleted,

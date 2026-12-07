@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -33,6 +33,7 @@ func TestExperienceValidate_RequiresCanonicalPackIDs(t *testing.T) {
 	}
 }
 
+// spec: experience-packs / Experience selection is durable campaign provenance
 func TestGateClaim_FreshCreateAtomicallyStoresSeedAndExperience(t *testing.T) {
 	store := newFakeStore()
 	gate := newTestGate(t, store)
@@ -50,6 +51,7 @@ func TestGateClaim_FreshCreateAtomicallyStoresSeedAndExperience(t *testing.T) {
 	}
 	want := map[string]string{
 		vocabulary.CampaignSeedValue.String():               claim.Seed.String(),
+		vocabulary.CampaignTemplateID.String():              testIdentity.Template,
 		vocabulary.CampaignExperiencePersonaPack.String():   testExperience.PersonaPack,
 		vocabulary.CampaignExperienceMechanicsPack.String(): testExperience.MechanicsPack,
 	}

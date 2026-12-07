@@ -18,9 +18,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/payloadbuiltins"
-	"github.com/c360studio/semstreams/payloadregistry"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/gorilla/websocket"
 
 	"github.com/c360studio/semmachina/internal/boot"
@@ -123,8 +122,12 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("body-observation turn: %w", err)
 	}
+	platform := cfg.Platform
+	if platform == "" {
+		platform = boot.DefaultPlatform
+	}
 	caseEntityID, err := vocabulary.ComposeEntityID(
-		cfg.Org, cfg.WorldNS, bellweatherTemplate, string(vocabulary.EntityKindCase), "bellweather-case")
+		cfg.Org, platform, cfg.WorldNS, vocabulary.DomainMystery, string(vocabulary.EntityKindCase), "bellweather-case")
 	if err != nil {
 		return fmt.Errorf("compose Bellweather case identity: %w", err)
 	}
@@ -141,7 +144,7 @@ func run() error {
 		return fmt.Errorf("Kit hint turn: %w", err)
 	}
 	hintTurnEntityID, err := (turn.Identity{
-		Org: cfg.Org, WorldNS: cfg.WorldNS, Template: bellweatherTemplate,
+		Org: cfg.Org, Platform: platform, WorldNS: cfg.WorldNS, Template: bellweatherTemplate,
 	}).EntityID(delivery.Result.TurnID)
 	if err != nil {
 		return fmt.Errorf("compose authoritative Kit hint turn identity: %w", err)
@@ -354,11 +357,8 @@ func loadSmokeConfig(
 		return boot.Config{}, nil, err
 	}
 	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
-		return boot.Config{}, nil, fmt.Errorf("register framework payloads: %w", err)
-	}
-	if err := payload.RegisterPayloads(registry); err != nil {
-		return boot.Config{}, nil, fmt.Errorf("register SemMachina payloads: %w", err)
+	if err := payload.RegisterAllPayloads(registry); err != nil {
+		return boot.Config{}, nil, fmt.Errorf("register payloads: %w", err)
 	}
 	if err := vocabulary.RegisterPredicates(); err != nil {
 		return boot.Config{}, nil, fmt.Errorf("register predicates: %w", err)
@@ -512,8 +512,12 @@ func validateKitDelivery(delivery *payload.TurnDelivery, cfg boot.Config) error 
 	if companion == nil {
 		return errors.New("terminal delivery carries no Kit exchange")
 	}
+	platform := cfg.Platform
+	if platform == "" {
+		platform = boot.DefaultPlatform
+	}
 	wantKit, err := vocabulary.ComposeEntityID(
-		cfg.Org, cfg.WorldNS, bellweatherTemplate, string(vocabulary.EntityKindCharacter), "kit-finch")
+		cfg.Org, platform, cfg.WorldNS, vocabulary.DomainWorld, string(vocabulary.EntityKindCharacter), "kit-finch")
 	if err != nil {
 		return fmt.Errorf("compose Kit identity: %w", err)
 	}

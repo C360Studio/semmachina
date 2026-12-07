@@ -7,8 +7,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/c360studio/semstreams/natsclient"
+	"github.com/c360studio/semengine/natsclient"
 
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/ledger"
 	"github.com/c360studio/semmachina/internal/rulepack"
 )
@@ -92,7 +93,7 @@ type Consumer interface {
 }
 
 // The claim above, enforced by the compiler rather than by a doc comment.
-var _ Consumer = (*natsclient.Client)(nil)
+var _ Consumer = (*graphio.DurableConsumer)(nil)
 
 // Notifier pushes each resolved turn's result to the player it belongs to.
 //

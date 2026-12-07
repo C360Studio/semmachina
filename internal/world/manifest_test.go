@@ -10,10 +10,11 @@ import (
 const goodManifest = `id: starter
 name: The Gatehouse at Dusk
 version: 0.1.0
-engine_compat: ">=v1.0.0-beta.150 <v2.0.0"
+engine_compat: ">=v0.1.0-alpha.11 <v1.0.0"
 description: One scene, one player character, and a gate that will not open quietly.
 `
 
+// spec: world-loading / Package-shaped world fixture
 func TestParseManifest_AcceptsTheV0Shape(t *testing.T) {
 	manifest, err := world.ParseManifest([]byte(goodManifest), world.EngineVersion)
 	if err != nil {
@@ -28,7 +29,7 @@ func TestParseManifest_AcceptsTheV0Shape(t *testing.T) {
 	if manifest.Version != "0.1.0" {
 		t.Fatalf("version = %q", manifest.Version)
 	}
-	if manifest.EngineCompat != ">=v1.0.0-beta.150 <v2.0.0" {
+	if manifest.EngineCompat != ">=v0.1.0-alpha.11 <v1.0.0" {
 		t.Fatalf("engine_compat = %q", manifest.EngineCompat)
 	}
 	if manifest.Description == "" {
@@ -129,9 +130,10 @@ func TestParseManifest_AcceptsAPrereleaseTemplateVersion(t *testing.T) {
 
 // The spec's "Manifest validation" scenario: a constraint that excludes the
 // running engine fails the import, with a reason naming the violation.
+// spec: world-loading / Package-shaped world fixture
 func TestParseManifest_RejectsAConstraintThatExcludesTheRunningEngine(t *testing.T) {
 	bad := strings.Replace(goodManifest,
-		`engine_compat: ">=v1.0.0-beta.150 <v2.0.0"`,
+		`engine_compat: ">=v0.1.0-alpha.11 <v1.0.0"`,
 		`engine_compat: ">=v9.9.9"`, 1)
 
 	_, err := world.ParseManifest([]byte(bad), world.EngineVersion)
@@ -145,9 +147,10 @@ func TestParseManifest_RejectsAConstraintThatExcludesTheRunningEngine(t *testing
 	}
 }
 
+// spec: world-loading / Package-shaped world fixture
 func TestParseManifest_RejectsAMalformedConstraint(t *testing.T) {
 	bad := strings.Replace(goodManifest,
-		`engine_compat: ">=v1.0.0-beta.150 <v2.0.0"`,
+		`engine_compat: ">=v0.1.0-alpha.11 <v1.0.0"`,
 		`engine_compat: "^v1.0.0"`, 1)
 
 	_, err := world.ParseManifest([]byte(bad), world.EngineVersion)

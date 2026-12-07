@@ -13,15 +13,16 @@ import (
 
 	"github.com/c360studio/semstreams/agentic"
 	"github.com/c360studio/semstreams/component"
+	// shortcut: semstreams/agentic LoopFailedEvent decodes via semstreams/message until #6
+	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/payloadbuiltins"
 	"github.com/c360studio/semstreams/payloadregistry"
 	agenticloop "github.com/c360studio/semstreams/processor/agentic-loop"
 	agentictools "github.com/c360studio/semstreams/processor/agentic-tools"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/content"
+	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/stage"
 	"github.com/c360studio/semmachina/internal/turn"
@@ -67,8 +68,8 @@ func (f *fakeDetails) PutFailureDetail(
 func capDecoder(t *testing.T) *message.Decoder {
 	t.Helper()
 	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
-		t.Fatalf("register framework payloads: %v", err)
+	if err := payload.RegisterLegacyPayloads(registry); err != nil {
+		t.Fatalf("register legacy payloads: %v", err)
 	}
 	return message.NewDecoder(registry)
 }

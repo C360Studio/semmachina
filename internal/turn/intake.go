@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
 
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
 )
 
@@ -70,7 +71,7 @@ type Consumer interface {
 }
 
 // The claim above, enforced by the compiler rather than by a doc comment.
-var _ Consumer = (*natsclient.Client)(nil)
+var _ Consumer = (*graphio.DurableConsumer)(nil)
 
 // Intake turns delivered player actions into turns.
 type Intake struct {

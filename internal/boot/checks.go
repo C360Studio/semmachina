@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semstreams/component"
 	"github.com/c360studio/semstreams/graph"
 	"github.com/c360studio/semstreams/graph/readiness"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/payloadregistry"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/payload"
@@ -46,9 +46,9 @@ func checkPayloadRegistry(registry *payloadregistry.Registry) error {
 	}
 	probe := &payload.PlayerAction{
 		ActionID:   "boot-probe",
-		PlayerID:   "c360.semmachina.boot.probe.player.one",
-		CampaignID: "c360.semmachina.boot.probe.campaign.main",
-		SceneID:    "c360.semmachina.boot.probe.scene.one",
+		PlayerID:   "c360.local.boot.world.player.one",
+		CampaignID: "c360.local.boot.engine.campaign.main",
+		SceneID:    "c360.local.boot.world.scene.one",
 		Text:       "a registry probe",
 		ArrivedAt:  time.Unix(0, 0).UTC(),
 		Channel:    payload.ChannelBinding{Adapter: "websocket", ReplyTo: "boot-probe"},
