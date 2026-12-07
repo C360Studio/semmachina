@@ -1,6 +1,6 @@
 ## 1. Approval & Module Floor
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (`proposal.md` + `design.md` + `specs/world-loading/spec.md` at `ateam state spec-queue` digest).
+- [x] 1.1 Proposal and design approved at sha256:d6c594653377.
 - [ ] 1.2 Add `github.com/c360studio/semengine v0.1.0-alpha.11` and align `go 1.26.11` in `go.mod` (`go.mod:3-6`, `semengine@v0.1.0-alpha.11/go.mod:3`). Acceptance: `go list -m github.com/c360studio/semengine` reports `v0.1.0-alpha.11`.
 - [ ] 1.3 Update `internal/world/compat.go:12,22` (`EngineModulePath`, `EngineVersion`) and fixture `engine_compat` ranges (`fixtures/worlds/{starter,bellweather-maze}/manifest.yaml`, `internal/world/*_test.go`). Acceptance: `go test -race ./internal/world/...` passes including `TestEngineVersion_MatchesTheGoModRequireDirective`.
 
