@@ -13,10 +13,13 @@ $ARGUMENTS
 Game payloads carry the closed exit vocabulary (M2): verdict classes, consequence classes, reaction
 classes, salience levels are typed constants here, not free strings.
 
-> **Pinned to semstreams v1.0.0-beta.158.** The package-level payload-registry singleton and the
-> `init()` registration style were **retired upstream in beta.18** — see
-> `~/Code/c360/semstreams/docs/operations/migration-beta18.md`. Code written against the old pattern
-> does not compile. `internal/payload/registry.go` is this repo's reference implementation.
+> **Substrate: transitional `semstreams v1.0.0-beta.160` pin, migrating to SemEngine
+> `payloadregistry`** (verified at `semengine@v0.1.0-alpha.11`). Both use explicit, ordered
+> registration — no `init()`, no package-level singleton. SemEngine differences to expect at cutover
+> (#5): the constructor is `payloadregistry.New()`, there is no `payloadbuiltins` package, and a
+> `Registration` can bind projection `Contracts` and an `IndexingProfile`. Check the pinned tag in
+> `go.mod` and verify in `$(go env GOMODCACHE)`. `internal/payload/registry.go` is this repo's
+> reference implementation.
 
 ## Step 1: Define the Type
 
@@ -154,5 +157,5 @@ half-empty fixture is comparing zeros to zeros and proves nothing.
 | Stack overflow on Marshal | No type alias in `MarshalJSON` | Add `type Alias YourMessage` before the marshal call |
 | Predicate rejected at the write gate | Two segments, or an underscore | Three lower-kebab segments (F2) |
 
-Read `~/Code/c360/semstreams/docs/concepts/15-payload-registry.md` and
-`~/Code/c360/semstreams/docs/operations/migration-beta18.md` for full documentation.
+Verify against `payloadregistry/registry.go` and `message/decoder.go` at the pinned tag in
+`$(go env GOMODCACHE)`. SemStreams' `15-payload-registry.md` is historical background.

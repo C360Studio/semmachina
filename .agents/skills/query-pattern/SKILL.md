@@ -1,6 +1,6 @@
 ---
 name: query-pattern
-description: Choose the right query access pattern (GraphQL, MCP, NATS Direct) for a use case. Use when designing query APIs, adding new access points, or choosing between gateway types.
+description: Choose the right query access pattern (GraphQL, persona tools, NATS Direct) for a use case. Use when designing query APIs, adding new access points, or choosing between gateway types.
 argument-hint: [access scenario or caller description]
 ---
 
@@ -14,17 +14,20 @@ $ARGUMENTS
 
 | Pattern | Best For | Key Property |
 |---------|----------|-------------|
-| **GraphQL** | External apps, web frontends, data exploration | Schema-validated, field selection, introspection |
-| **MCP** | AI agents, LLMs, automated reasoning | Bounded capabilities, full audit trail, structured tools |
-| **NATS Direct** | Internal services, low-latency paths | No gateway overhead, lowest latency |
+| **GraphQL** | External apps, dashboards, data exploration | SemEngine `gateway/graph-gateway`: read-only, schema-validated, field selection |
+| **Persona tools** | Agentic personas (LLMs) | SemMachina-owned bounded tools over NATS verbs; schema-validated, attributable (M2, M7) |
+| **NATS Direct** | Internal services, low-latency paths | `graph.query.*` verbs from `graph-query`; no gateway overhead |
+
+SemEngine ships no MCP gateway or agentic runtime (Tier 2 reserved; ADR-001). A persona reads the graph
+only through tools SemMachina registers, which call the same NATS verbs.
 
 ## Quick Decision
 
 ```
 Who is calling?
 
-  External app / web frontend   --> GraphQL
-  AI agent / LLM                --> MCP
+  External app / web frontend   --> GraphQL (graph-gateway)
+  Agentic persona               --> Persona tool over NATS Direct
   Internal service              --> NATS Direct
   Multiple caller types         --> Combine patterns (see below)
 ```
@@ -33,39 +36,39 @@ Who is calling?
 
 | Caller | Pattern | Notes |
 |--------|---------|-------|
-| Personas retrieving scene context (context assembler) | NATS Direct / agent tools | Internal, latency-sensitive, per-turn |
+| Personas retrieving scene context (context assembler) | NATS Direct (`entity`, `relationships`, `mergedSearch`) | Internal, latency-sensitive, per-turn; 1-hop reads plus a bounded search lane |
 | Player client (actions in, narration out) | WebSocket components | Not a query path — player I/O is evented |
 | GM / debug dashboard ("what does the world believe?") | GraphQL | Exploration, field selection |
-| Legends-mode queries ("what happened in the northern valley?") | GraphRAG via MCP or GraphQL | Theme-spanning; the hard retrieval path |
+| Legends-mode queries ("what happened in the northern valley?") | NATS Direct `mergedSearch` / `globalSearch` | Theme-spanning; the hard retrieval path (#14 measures it) |
 | Writer-loop batch replay | NATS Direct + ObjectStore reads | Offline consumer over event log + trajectories |
 
 ## Decision Matrix
 
-| Factor | GraphQL | MCP | NATS Direct |
+| Factor | GraphQL | Persona tools | NATS Direct |
 |--------|---------|-----|-------------|
-| Latency | Higher (HTTP) | Higher (HTTP) | Lowest (direct) |
+| Latency | Higher (HTTP) | NATS plus model turn | Lowest (direct) |
 | Schema control | Strong (SDL) | Strong (tool schemas) | Per-component |
 | Auditability | Good (query logs) | Excellent (tool call audit) | Manual |
 | Field selection | Yes (client picks fields) | Yes (tool parameters) | No (full response) |
-| External access | Yes | Yes | No (internal only) |
+| External access | Yes | No (personas only) | No (internal only) |
 | Discovery | Schema introspection | Tool list enumeration | Capability queries |
-| NL query support | Yes (query classification) | Yes (query classification) | No |
+| Text search | Not in the schema (`entity`, `prefix`, `predicate`, `pathSearch`) | Via the verbs its tools call | `localSearch`, `globalSearch`, `mergedSearch` |
 
 ## Key Points
 
-- All three patterns read from the same underlying knowledge graph
-- Consistency is eventually consistent regardless of access pattern
-- MCP wraps GraphQL capabilities with bounded tool definitions and structured audit
-- GraphRAG (community search) and PathRAG (structural traversal) are available through GraphQL and MCP,
-  not NATS Direct currently
+- All three patterns read from the same `ENTITY_STATES` graph and are eventually consistent.
+- Retrieval tiers: Tier 0 is `graph-lexical` BM25 plus `graph-clustering` communities derived from entity-ID
+  prefix groups (no LLM community summaries at Tier 0/1). Tier 1 adds `graph-embedding`, and `mergedSearch`
+  fuses the BM25 and embedding lists by reciprocal rank, answering the BM25 list alone when embeddings fail.
+- Scope every search by world namespace and audience eligibility before ranking, so exact keyword hits never
+  leak secret truth (epistemic gate).
 
-## GraphRAG vs PathRAG
+## Search vs traversal
 
 | Pattern | Use When | Returns |
 |---------|----------|---------|
-| **GraphRAG** | Discovery, Q&A, "what does this NPC know about X?" | Community-scoped results with summaries |
-| **PathRAG** | Impact analysis, "what's connected to this artifact?" | Bounded traversal from known entity |
+| **Search** (`localSearch`, `mergedSearch`, `globalSearch`) | Discovery, compendium lookup, off-screen recall | Ranked entity IDs (`globalSearch` also hydrates them) |
+| **Traversal** (`pathSearch`, `relationships`) | Impact analysis, "what's connected to this?" | Bounded traversal from a known entity |
 
-Read `~/Code/c360/semstreams/docs/concepts/11-query-access.md` for full documentation.
-Read `~/Code/c360/semstreams/docs/concepts/09-graphrag-pattern.md` and
-`~/Code/c360/semstreams/docs/concepts/10-pathrag-pattern.md` for retrieval details.
+Verify verbs in `$(go env GOMODCACHE)/github.com/c360studio/semengine@<pinned>/processor/graph-query` and
+`gateway/graph-gateway/schema.graphql`. SemStreams' GraphRAG/PathRAG concept docs are historical background.
