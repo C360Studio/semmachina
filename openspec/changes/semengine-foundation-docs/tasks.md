@@ -5,7 +5,6 @@
   domain/type and campaign template provenance, injected `VerdictContract` with canonical
   ordering, per-process vocabulary stack) against `semengine@v0.1.0-alpha.11`
   and `semvocab@v0.2.2` in GOMODCACHE
-  - Hold: OPEN-Q proposal awaits owner approval
 - [ ] 1.2 Update `openspec/project.md`: substrate list, transitional ID convention vs ADR-102
   target (same four elements as 1.1), `org.platform` authority,
   `on_deadline` vs `campaign.clock` guardrail, Stage 10 LOD pointer

@@ -1,6 +1,7 @@
 # SemEngine Foundation Docs and Persona-Seam ADR
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:b0e6986170fb
 
 ## Decisions you are making by approving
 
