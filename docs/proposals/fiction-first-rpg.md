@@ -58,7 +58,8 @@ actual stack in-session.
 >    positions 1–2 are the deployment authority from `platform.org`/`platform.id`, position 3 the
 >    world namespace, 4–5 the entity's `domain.type`; template provenance becomes a `campaign` fact.
 >    Today's IDs still use the transitional `org.platform.domain.system.type.instance` layout.
-> 5. **Timers.** SemEngine rules have native wall-clock `on_deadline` and `cron`. They drive
+> 5. **Timers.** SemEngine rules have native wall-clock timers: a `deadline` duration string paired
+>    with an `on_deadline` action list, and `cron` schedules. They drive
 >    operational timers (stalled turns) and scheduled-mode ticks only; in-fiction durations follow
 >    `campaign.clock` so reactive play keeps zero idle cost and deterministic replay.
 > 6. **semdragon** stays a pattern donor under the same audit-and-re-derive rule as SemStreams and

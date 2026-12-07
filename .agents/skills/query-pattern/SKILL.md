@@ -14,7 +14,7 @@ $ARGUMENTS
 
 | Pattern | Best For | Key Property |
 |---------|----------|-------------|
-| **GraphQL** | External apps, dashboards, data exploration | SemEngine `gateway/graph-gateway`: read-only, schema-validated, field selection |
+| **GraphQL** | External apps, dashboards, data exploration | SemEngine `gateway/graph-gateway`: read-only, schema-validated, field selection, no introspection |
 | **Persona tools** | Agentic personas (LLMs) | SemMachina-owned bounded tools over NATS verbs; schema-validated, attributable (M2, M7) |
 | **NATS Direct** | Internal services, low-latency paths | `graph.query.*` verbs from `graph-query`; no gateway overhead |
 
@@ -51,8 +51,8 @@ Who is calling?
 | Auditability | Good (query logs) | Excellent (tool call audit) | Manual |
 | Field selection | Yes (client picks fields) | Yes (tool parameters) | No (full response) |
 | External access | Yes | No (personas only) | No (internal only) |
-| Discovery | Schema introspection | Tool list enumeration | Capability queries |
-| Text search | Not in the schema (`entity`, `prefix`, `predicate`, `pathSearch`) | Via the verbs its tools call | `localSearch`, `globalSearch`, `mergedSearch` |
+| Discovery | Read the shipped `schema.graphql`; introspection (`__schema`, `__type`) is refused with HTTP 400, only `__typename` is served | Tool list enumeration | Verb handlers in `graph-query` `query.go` |
+| Text search | Not in the schema (root fields: `entity`, `entitiesByPrefix`, `entitiesByPredicate`, `pathSearch`) | Via the verbs its tools call | `localSearch`, `globalSearch`, `mergedSearch` |
 
 ## Key Points
 

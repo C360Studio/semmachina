@@ -18,3 +18,12 @@
   `docs/adr/001-semengine-and-persona-boundary.md`, and
   `.agents/skills/{kv-or-stream,orchestration-check,new-payload,query-pattern}/SKILL.md`
 - [ ] 2.2 Archive this change after the approving review record
+
+## 3. Review Round 1 (REQUEST CHANGES at 1515b01)
+
+- [x] 3.1 `query-pattern` skill: GraphQL discovery reads the shipped `schema.graphql` (introspection
+  `__schema`/`__type` is refused with HTTP 400; only `__typename` is served) and names the literal
+  root fields `entity`, `entitiesByPrefix`, `entitiesByPredicate`, `pathSearch`
+- [x] 3.2 Distinguish rule `deadline` (Go duration string) from `on_deadline` (action list fired once
+  while the condition still holds) in `openspec/project.md`, the founding proposal, and the
+  `kv-or-stream` and `orchestration-check` skills

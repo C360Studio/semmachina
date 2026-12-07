@@ -21,7 +21,7 @@ bookkeeping, it is a rule or component.
 
 | Layer | Responsibility | Owns | Does NOT Own |
 |-------|---------------|------|--------------|
-| **Rule engine** (SemEngine `processor/rule`) | State detection, triggers, bounded action sequencing, operational timers (`on_deadline`, `cron`) | Conditions, actions, match state, iteration caps, deadline entry | Actual work execution or semantic judgment |
+| **Rule engine** (SemEngine `processor/rule`) | State detection, triggers, bounded action sequencing, operational timers (`deadline` + `on_deadline`, `cron`) | Conditions, actions, match state, iteration caps, deadline entry | Actual work execution or semantic judgment |
 | **Lifecycle harness** (SemEngine `pkg/lifecycle`) | Declared phase discipline for named entities | Phase graph, transition validation, operator-writable state contract | Work execution or hidden private storage |
 | **Component** | Execute single units of work | Execution mechanics, internal state, output emission | Workflow awareness, caller context |
 | **Agentic persona** (SemMachina-owned runner, ADR-001) | Judgment over unstructured narrative | Reading fiction, emitting structured verdict/decision/delta triples | Deterministic sequencing, direct state writes |
@@ -36,7 +36,7 @@ bookkeeping, it is a rule or component.
 | "Is this proposed action plausible?" | Agentic persona (adjudicator) exiting via verdict triple |
 | Roll dice, assemble context, write prose to ObjectStore | Component |
 | Campaign / scene / story-arc with phases and resume | Lifecycle `Participant` (ADR-049 upstream; supersedes 047 — phases are graph triples) |
-| Turn stalled too long in real time | Rule `on_deadline` (wall-clock, operational only) |
+| Turn stalled too long in real time | Rule `deadline` (Go duration string) + `on_deadline` (action list fired once if the condition still holds); wall-clock, operational only |
 | Scheduled-mode world tick | Rule `type: "cron"` (scheduled clock policy only) |
 | Condition lasts "1 round" / "until rest" | Threshold rule on `campaign.clock` or scene phase — never `on_deadline`/`cron` |
 | NPC under inference/spend pressure | `fallback(decision persona, deterministic Tier-0 BT)` per `docs/proposals/event-driven-behavior-trees.md` |

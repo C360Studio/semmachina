@@ -46,7 +46,7 @@ substrate text; read it before scoping anything).
   `graph-clustering` (communities derived from ID-prefix groups, not detected;
   **no LLM community summaries at Tier 0/1**), `graph-query`,
   `gateway/graph-gateway` (read-only GraphQL), `output/websocket`,
-  `processor/rule` (`RegisterWith`, `on_deadline`, `cron`), `pkg/lifecycle`,
+  `processor/rule` (`RegisterWith`, `deadline` + `on_deadline`, `cron`), `pkg/lifecycle`,
   `pkg/projection`, `storage/objectstore`, `payloadregistry`, `vocabulary`
   (with `semvocab` packs); Tier 1 adds `graph-embedding` and `mergedSearch`
   (reciprocal-rank fusion of the BM25 and embedding lists, degrading to the
@@ -119,8 +119,12 @@ substrate text; read it before scoping anything).
   uses the action's arrival time (JetStream ingest timestamp), never processing
   time. Personas always judge against current authoritative state at execution
   time, never a submission-time snapshot.
-  **Timer guardrail:** SemEngine's wall-clock `on_deadline` (a Go duration after
-  condition entry) and `cron` rules govern only operational timers — stalled-turn
+  **Timer guardrail:** SemEngine rule deadlines are two paired fields — `deadline`,
+  a wall-clock Go duration string (`1s`–`720h`) measured from condition entry, and
+  `on_deadline`, the action list fired once when that duration passes while the
+  condition still holds (leaving the condition cancels it; a rule has both fields
+  or neither; `processor/rule/definition.go`). Deadline rules and `type: "cron"`
+  rules (wall-clock `schedule` plus `actions`) govern only operational timers — stalled-turn
   recovery and turn-deadline warnings (#3) — and **scheduled-mode** world ticks.
   In-fiction durations (`1 round`, `10 rounds`, `until rest`) never use them: they
   are stamped as tick or phase facts and cleared by threshold rules when
