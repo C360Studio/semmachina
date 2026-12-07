@@ -34,6 +34,37 @@ actual stack in-session.
 >    experience/world per broker and process. Concurrent worlds needing different voices require
 >    separate brokers/stacks; namespace-disjoint graph IDs alone do not isolate persona prompts.
 
+> **SemEngine post-import section (2026-12-07, issue #4).** The substrate named throughout this
+> document is moving from SemStreams (`v1.0.0-beta.160`, the transitional pin) to SemEngine
+> (`github.com/c360studio/semengine`, verified at `v0.1.0-alpha.11`). The review text below is kept
+> as written; read it through these corrections. Boundary and inventory:
+> `docs/adr/001-semengine-and-persona-boundary.md`.
+>
+> 1. **No agentic runtime in the substrate.** SemEngine omits SemStreams' `agentic`, `persona`,
+>    `model/wire`, `processor/agentic-loop`, `processor/agentic-model`, and `processor/agentic-tools`.
+>    SemMachina owns bounded persona execution and a world-scoped persona store on SemEngine,
+>    reusing an individual SemTeams piece when it fits and re-deriving any legacy SemStreams agentic
+>    behavior only after a line-by-line audit. "`model_registry`" routing below means that
+>    SemMachina-owned runner's model configuration after the cutover.
+> 2. **Broker-global `PERSONAS` is retired** (correction 4 above and the MVP deployment section).
+>    The persona store becomes world-scoped. Instance-per-world still holds, now because SemEngine's
+>    vocabulary registries are process-global: one process carries one RPG vocabulary stack.
+> 3. **Retrieval is BM25 plus prefix communities, not LLM community summaries.** Tier 0 is
+>    `graph-lexical` BM25 and `graph-clustering` communities derived from entity-ID prefix groups
+>    (no LLM summaries at Tier 0/1). Tier 1 adds `graph-embedding` and `mergedSearch`, a
+>    reciprocal-rank fusion of the BM25 and embedding lists. The "Epic B" / GraphRAG framing below
+>    reads as: retrieval quality is load-bearing, measured by the RPG corpus in #14.
+> 4. **Entity IDs follow SemEngine ADR-102** (`org.platform.system.domain.type.instance`):
+>    positions 1–2 are the deployment authority from `platform.org`/`platform.id`, position 3 the
+>    world namespace, 4–5 the entity's `domain.type`; template provenance becomes a `campaign` fact.
+>    Today's IDs still use the transitional `org.platform.domain.system.type.instance` layout.
+> 5. **Timers.** SemEngine rules have native wall-clock timers: a `deadline` duration string paired
+>    with an `on_deadline` action list, and `cron` schedules. They drive
+>    operational timers (stalled turns) and scheduled-mode ticks only; in-fiction durations follow
+>    `campaign.clock` so reactive play keeps zero idle cost and deterministic replay.
+> 6. **semdragon** stays a pattern donor under the same audit-and-re-derive rule as SemStreams and
+>    SemTeams code; the semdragon section below is unchanged history.
+
 ## The idea
 
 A fiction-first AI RPG (PbtA-style: narrative positioning dictates mechanics) where semstreams is

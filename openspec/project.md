@@ -3,11 +3,14 @@
 ## Purpose
 
 SemMachina is a **fiction-first AI RPG** (PbtA-style: narrative positioning dictates
-mechanics) built **framework-native on SemStreams** from day one. SemStreams is the
-connective tissue between the LLM (storyteller) and authoritative game state (facts).
+mechanics) built **framework-native on C360's graph and durable-execution substrate**:
+`SemEngine` (`github.com/c360studio/semengine`) is the target, migrating off the
+transitional `SemStreams` pin (milestone "SemEngine & Agentic Cutover", #4–#9; boundary
+in `docs/adr/001-semengine-and-persona-boundary.md`). The substrate is the connective
+tissue between the LLM (storyteller) and authoritative game state (facts).
 The genre's known failure mode — narrative drift when one LLM holds world state and
-fiction simultaneously — is exactly the problem shape SemStreams' authoritative-state
-design center solves: the world has a truth independent of any story told about it.
+fiction simultaneously — is exactly the problem shape an authoritative-state graph
+solves: the world has a truth independent of any story told about it.
 
 Secondary product: the **writer loop / chronicler** — a running prose collection
 during play, replayable into long-form manuscript from the event log + trajectories.
@@ -17,33 +20,48 @@ complete a scene, understand why consequences occurred (legible resolution, not
 raw triples), and leave with reusable prose.
 
 Founding document: `docs/proposals/fiction-first-rpg.md` (imported from the
-SemStreams repo review; read it before scoping anything).
+SemStreams repo review; its dated SemEngine post-import section supersedes earlier
+substrate text; read it before scoping anything).
 
 ## Product Boundary
 
-- **SemMachina owns** game domain semantics composed from SemStreams primitives:
+- **SemMachina owns** game domain semantics composed from SemEngine primitives:
   - **Agentic personas** (judgment over unstructured narrative): narrator/GM,
     fiction adjudicator, NPC agents, continuity checker, chronicler, writer loop.
   - **Rule packs** (deterministic triggers, JSON data): turn sequencing chains,
     consequence propagation, world reactions, bounded loops, salience markers,
     fiction↔crunch dial, tone/hardness packs.
   - **Game components** (caller-agnostic work): dice/resolution
-    (seeded-deterministic), context assembler (GraphRAG retrieval path),
+    (seeded-deterministic), context assembler (graph-retrieval path: 1-hop scene reads plus BM25/`mergedSearch`),
     inventory/economy, chronicle egress.
   - **Lifecycle workflows**: campaign, scene/encounter, story-arc as
     `Participant`s (ADR-049, which supersedes ADR-047 — phases land as graph
     triples in `ENTITY_STATES`); operator patch contract = human-GM override.
-- **SemStreams owns the substrate** — graph, KV-twofer, rule engine, lifecycle
-  harness, agentic loop/tool/model primitives, payload registry, governance.
-  **Substrate gaps are filed upstream as engine asks, never hand-rolled here.**
+  - **Bounded persona execution and the world-scoped persona store** (ADR-001):
+    SemEngine ships no agentic runtime, so SemMachina owns the narrow runner.
+    An individual SemTeams piece is reused when it fits; legacy SemStreams
+    agentic code is audited line by line and re-derived, never ported unread.
+- **SemEngine owns the substrate** (Tier 0, NATS only): `ENTITY_STATES` with
+  `graph-ingest` as sole writer, `graph-index`, `graph-lexical` BM25,
+  `graph-clustering` (communities derived from ID-prefix groups, not detected;
+  **no LLM community summaries at Tier 0/1**), `graph-query`,
+  `gateway/graph-gateway` (read-only GraphQL), `output/websocket`,
+  `processor/rule` (`RegisterWith`, `deadline` + `on_deadline`, `cron`), `pkg/lifecycle`,
+  `pkg/projection`, `storage/objectstore`, `payloadregistry`, `vocabulary`
+  (with `semvocab` packs); Tier 1 adds `graph-embedding` and `mergedSearch`
+  (reciprocal-rank fusion of the BM25 and embedding lists, degrading to the
+  BM25 list). SemEngine stays out of agentic runtime (Tier 2 reserved).
+  **Substrate gaps are filed upstream in `semengine` as engine asks, never
+  hand-rolled here.**
   Known asks from the founding review: per-session LLM cost governance
   (admission, budgets, degradation tiers), consumer-grade realtime fanout
   hardening, user-authored rule sandboxing, and (post-MVP) multi-tenant campaign
   scoping.
-- **semdragon is a pattern donor, not a fork target.** Lift by re-derivation only:
-  quest lifecycle FSMs, bossbattle evaluator shape (→ adjudicator), promptmanager
-  fragment assembly (→ persona composition), tokenbudget (→ cost governance seed),
-  mockllm + trajectory capture (→ token-free game E2E).
+- **Reference code is re-derived, never ported unread.** semdragon, legacy
+  SemStreams agentic packages, and any SemTeams piece all pass the same line-by-line
+  audit; semdragon patterns (quest lifecycle FSMs, bossbattle evaluator shape,
+  promptmanager fragment assembly, tokenbudget, mockllm + trajectory capture) remain
+  useful donors on those terms.
 
 ## Core Design Rules
 
@@ -101,6 +119,17 @@ SemStreams repo review; read it before scoping anything).
   uses the action's arrival time (JetStream ingest timestamp), never processing
   time. Personas always judge against current authoritative state at execution
   time, never a submission-time snapshot.
+  **Timer guardrail:** SemEngine rule deadlines are two paired fields — `deadline`,
+  a wall-clock Go duration string (`1s`–`720h`) measured from condition entry, and
+  `on_deadline`, the action list fired once when that duration passes while the
+  condition still holds (leaving the condition cancels it; a rule has both fields
+  or neither; `processor/rule/definition.go`). Deadline rules and `type: "cron"`
+  rules (wall-clock `schedule` plus `actions`) govern only operational timers — stalled-turn
+  recovery and turn-deadline warnings (#3) — and **scheduled-mode** world ticks.
+  In-fiction durations (`1 round`, `10 rounds`, `until rest`) never use them: they
+  are stamped as tick or phase facts and cleared by threshold rules when
+  `campaign.clock` or the scene phase advances, so reactive campaigns keep zero idle
+  cost and replay deterministically (`docs/proposals/semvocab-ruleset-packs.md` § 4).
 - **Player I/O is adapter-shaped.** The engine's contract is a canonical action
   payload in (JetStream) and a canonical committed result out (ledger, graph,
   ObjectStore); channels — WebSocket now; Slack, email, SMS later — are thin
@@ -118,7 +147,9 @@ SemStreams repo review; read it before scoping anything).
 
 Standalone 32GB Apple Silicon, **instance-per-world** (one world = one stack).
 This deletes multi-tenant campaign scoping from the MVP by resolving isolation at
-the process boundary. Federation (cross-world entity references via 6-part IDs,
+the process boundary. SemEngine's vocabulary registries are process-global, so one
+process holds exactly one RPG vocabulary stack (core, selected ruleset, optional world
+overlay, registered in order by `vocabulary.RegisterPack`). Federation (cross-world entity references via 6-part IDs,
 NATS leaf nodes) is post-MVP, pre-adapted by design.
 
 ## Sequencing (working roadmap)
@@ -141,8 +172,8 @@ vision but are NOT on the active MVP path.
    proves the capability is not case-specific. The case lifecycle and exact-ID accusation
    verifier complete one mock-model E2E; Gemini is an opt-in smoke, never a CI dependency.
    This stage does not complete the full epistemic or NPC-cognition roadmap stages. The focused
-   `mystery-companion-hardening` follow-up is active but blocked by open SemStreams issues #818,
-   #851, and #807. It owns post-import truth-write enforcement, revision-safe hint reset, and
+   `mystery-companion-hardening` follow-up is active but blocked on the SemEngine cutover and the
+   substrate capabilities formerly tracked as SemStreams #818, #851, and #807. It owns post-import truth-write enforcement, revision-safe hint reset, and
    crash-safe provider dispatch without reopening the completed acceptance proof.
 3. **Template proof + place ontology** (complete; archived as
    `2026-08-02-template-place-proof`) — instantiate the same starter world twice;
@@ -192,6 +223,9 @@ vision but are NOT on the active MVP path.
      keep a large map in a modest band), and there is a **single** canonical
      event-time predicate, so indexing world time means real time falls back to
      ingestion time. Needing both indexed is an upstream ask, not a local index.
+     (These are SemStreams-era indexes. At `semengine@v0.1.0-alpha.11`, `graph-query`
+     routes `spatial` and `temporal` verbs but no index processor answers them; the
+     cutover re-verifies and files the gap upstream.)
 5. **Scene completion + chronicler** — salience marking, vignette emission,
    Markdown preview/export (play-to-draft becomes demonstrable).
 6. **Continuity checking + retrieval evaluation** — the ops-role diff persona and
@@ -212,7 +246,10 @@ vision but are NOT on the active MVP path.
    channel bindings, world-time stamps in the ledger. Prerequisite for NPC life
    ticks; useful long before them (time-sensitive choices work solo).
 10. **NPC cognition + cost governance** — tiered NPCs, decision/voice split,
-   admission-gate LOD (needs the upstream governance engine ask).
+   admission-gate LOD (needs the upstream governance engine ask). LOD degradation
+   (`pkg/lifecycle` stance modes + `fallback(small-model decision persona,
+   deterministic Tier-0 BT)` under admission-gate throttling):
+   `docs/proposals/event-driven-behavior-trees.md`.
 11. **Deferred**: procedural world generation (as a **template author**, not an
    engine feature — a generator emits a package that imports through the existing
    path, adding no engine surface and keeping worlds-as-data; an LLM naming and
@@ -236,14 +273,25 @@ vision but are NOT on the active MVP path.
 
 ## Standing Technical Conventions
 
-- Go 1.26+; depends on `github.com/c360studio/semstreams` pinned to the latest
-  `v1.0.0-beta.*` tag; retarget v1 on release. File upstream issues rather than
-  working around beta gaps.
-- All SemStreams standing conventions apply: 6-part entity IDs
-  (`org.platform.domain.system.type.instance`), semantic envelopes on every graph
-  write, `graph-ingest` as sole `ENTITY_STATES` writer, facts-vs-requests
-  (KV Watch vs JetStream), rules trigger / components execute (no separate
-  workflow engine), no NATS TTL/MaxBytes/MaxAge for live-graph lifecycle.
+- Go 1.26+; depends on `github.com/c360studio/semstreams v1.0.0-beta.160` as the
+  transitional pin until the cutover (#5–#9) moves it to a pinned
+  `github.com/c360studio/semengine` tag. Verify substrate behavior in
+  `$(go env GOMODCACHE)` at the pinned tag, and file upstream issues in `semengine`
+  rather than working around gaps.
+- Substrate conventions: semantic envelopes on every graph write, `graph-ingest` as
+  sole `ENTITY_STATES` writer, facts-vs-requests (KV Watch vs JetStream), rules
+  trigger / components execute (no separate workflow engine), no NATS
+  TTL/MaxBytes/MaxAge for live-graph lifecycle.
+- **6-part entity IDs.** Transitional (today, `ComposeEntityID`):
+  `org.platform.domain.system.type.instance` =
+  `<org>.semmachina.<world_ns>.<template>.<type>.<instance>`. Target (SemEngine
+  ADR-102, `pkg/types/entity_id.go`): `org.platform.system.domain.type.instance` —
+  positions 1–2 are the **deployment authority** from `platform.org`/`platform.id`
+  config (never a product name); position 3 (`system`) is the **world namespace**;
+  positions 4–5 are the entity's **`domain.type`**, matching
+  `EntityTypeSpec.DomainType`; position 6 is the leaf. **Campaign template
+  provenance** moves from the ID onto the `campaign` entity as a fact. The
+  persisted-ID migration strategy belongs to the cutover work; see ADR-001.
 - Large or cross-cutting changes go through OpenSpec (proposal + tasks + spec
   deltas) before code. Specs are seeded lazily and verified against code.
 - Genuine decisions (irreversible choices, cross-repo contracts) are recorded as

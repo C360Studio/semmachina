@@ -63,6 +63,9 @@ split into separate concerns.
 | NPC agent loop current state | KV | Fact; queryable; recoverable |
 | Chronicler trigger (salient scene complete) | JetStream Stream | Request; queue; background priority |
 | World-tick / ambient reaction | KV Watch | Fact-driven; fan-out; the always-on world is KV watch doing its job |
+| Turn stalled past a wall-clock limit | Rule `deadline` (Go duration string) + `on_deadline` (action list), SemEngine `processor/rule` | Operational timer over a fact the rule already watches; no new stream |
+| Scheduled-mode world tick | Rule `type: "cron"` | Wall-clock schedule; only under the scheduled clock policy |
+| In-fiction duration ends (`1 round`, `until rest`) | KV Watch + threshold rule on `campaign.clock` / scene phase | Never `on_deadline`/`cron`: reactive play must not expire in real time |
 
 ## Key Architecture Context
 
@@ -82,7 +85,10 @@ its whole state as fresh events.
 No replay of already-handled messages.
 
 **Using both is normal**: A component using KV for state AND JetStream for work items in the same process is
-the standard pattern (see agentic-loop upstream).
+the standard pattern (SemMachina's persona runner does it: persona requests on a stream, results as graph facts).
 
-Read `~/Code/c360/semstreams/docs/concepts/03-streams-vs-kv-watches.md` for full documentation.
-Read `~/Code/c360/semstreams/docs/concepts/02-kv-twofer.md` for KV Twofer details.
+**Substrate**: SemEngine (`github.com/c360studio/semengine`) owns `ENTITY_STATES` (written only by
+`graph-ingest`), `natsclient`, `processor/rule`, and `storage/objectstore`; the transitional `semstreams`
+pin exposes the same KV and stream semantics. Verify behavior in `$(go env GOMODCACHE)` at the tag pinned
+in `go.mod`, never from memory. SemStreams concept docs (`~/Code/c360/semstreams/docs/concepts/02-kv-twofer.md`,
+`03-streams-vs-kv-watches.md`) remain useful background, not the contract.

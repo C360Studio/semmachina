@@ -21,10 +21,10 @@ bookkeeping, it is a rule or component.
 
 | Layer | Responsibility | Owns | Does NOT Own |
 |-------|---------------|------|--------------|
-| **Rule engine** | State detection, triggers, bounded action sequencing | Conditions, actions, match state, iteration caps | Actual work execution or semantic judgment |
-| **Lifecycle harness** | Declared phase discipline for named entities | Phase graph, transition validation, operator-writable state contract | Work execution or hidden private storage |
+| **Rule engine** (SemEngine `processor/rule`) | State detection, triggers, bounded action sequencing, operational timers (`deadline` + `on_deadline`, `cron`) | Conditions, actions, match state, iteration caps, deadline entry | Actual work execution or semantic judgment |
+| **Lifecycle harness** (SemEngine `pkg/lifecycle`) | Declared phase discipline for named entities | Phase graph, transition validation, operator-writable state contract | Work execution or hidden private storage |
 | **Component** | Execute single units of work | Execution mechanics, internal state, output emission | Workflow awareness, caller context |
-| **Agentic persona** | Judgment over unstructured narrative | Reading fiction, emitting structured verdict/decision/delta triples | Deterministic sequencing, direct state writes |
+| **Agentic persona** (SemMachina-owned runner, ADR-001) | Judgment over unstructured narrative | Reading fiction, emitting structured verdict/decision/delta triples | Deterministic sequencing, direct state writes |
 
 ## Quick Decision
 
@@ -36,6 +36,10 @@ bookkeeping, it is a rule or component.
 | "Is this proposed action plausible?" | Agentic persona (adjudicator) exiting via verdict triple |
 | Roll dice, assemble context, write prose to ObjectStore | Component |
 | Campaign / scene / story-arc with phases and resume | Lifecycle `Participant` (ADR-049 upstream; supersedes 047 — phases are graph triples) |
+| Turn stalled too long in real time | Rule `deadline` (Go duration string) + `on_deadline` (action list fired once if the condition still holds); wall-clock, operational only |
+| Scheduled-mode world tick | Rule `type: "cron"` (scheduled clock policy only) |
+| Condition lasts "1 round" / "until rest" | Threshold rule on `campaign.clock` or scene phase — never `on_deadline`/`cron` |
+| NPC under inference/spend pressure | `fallback(decision persona, deterministic Tier-0 BT)` per `docs/proposals/event-driven-behavior-trees.md` |
 
 ## The 5 Rules
 
@@ -56,7 +60,7 @@ bookkeeping, it is a rule or component.
    | Trigger conditions | Rules |
    | Rule match/iteration counters | Rule engine |
    | Campaign/scene/arc phase | Lifecycle-managed graph entity |
-   | Persona execution state (pending tools, loop phase) | Agentic loop component (upstream) |
+   | Persona execution state (pending tools, loop phase) | SemMachina persona runner (ADR-001; SemEngine has none) |
    | World entities (character/item/location) | Knowledge graph (`ENTITY_STATES`) |
 
 5. **If it has operator-visible phase/progress, model it explicitly** -- Simple handoffs use rules; durable
@@ -70,6 +74,8 @@ bookkeeping, it is a rule or component.
 - Components checking workflow context to decide behavior (should be caller-agnostic)
 - Rule payloads carrying content — rules pass references (loop IDs, entity IDs, storage refs), never prose
 - An LLM-triggering path without an iteration cap, or a cap without an exhaust action (M5)
+- A wall-clock `on_deadline` or `cron` rule expiring an in-fiction duration (breaks reactive zero idle cost
+  and deterministic replay)
 
 ## State Storage Boundaries
 
@@ -82,5 +88,6 @@ bookkeeping, it is a rule or component.
 
 Do NOT write opaque execution artifacts to `ENTITY_STATES` -- it pollutes the world graph.
 
-Read `~/Code/c360/semstreams/docs/concepts/14-orchestration-layers.md` for the full pattern catalog and
-`~/Code/c360/semstreams/docs/concepts/25-phased-agentic-chains.md` for multi-step agentic workflows.
+Verify rule and lifecycle behavior in `$(go env GOMODCACHE)/github.com/c360studio/semengine@<pinned>`
+(`processor/rule/definition.go`, `pkg/lifecycle`). SemStreams' `14-orchestration-layers.md` and
+`25-phased-agentic-chains.md` remain background; the agentic chain pattern is SemMachina-owned (ADR-001).
