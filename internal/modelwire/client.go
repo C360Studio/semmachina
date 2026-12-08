@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -102,10 +103,19 @@ func WithRetryBaseDelay(d time.Duration) ClientOption {
 	}
 }
 
+// AttemptRecord captures the outcome of one physical HTTP completion attempt.
+type AttemptRecord struct {
+	Attempt   int
+	LatencyMS int64
+	Response  *ChatCompletionResponse
+	Err       error
+}
+
 // Client invokes an OpenAI-compatible /chat/completions endpoint using
 // SemEngine's model.NewHTTPClient transport tuning.
 type Client struct {
 	endpoint   *model.ResolvedEndpoint
+	cfg        *model.EndpointConfig
 	httpClient *http.Client
 	maxRetries int
 	retryBase  time.Duration
@@ -118,6 +128,7 @@ func NewClient(resolved *model.ResolvedEndpoint, cfg *model.EndpointConfig, opts
 	}
 	c := &Client{
 		endpoint:   resolved,
+		cfg:        cfg,
 		httpClient: model.NewHTTPClient(model.HTTPClientOptionsFromEndpoint(cfg)),
 		maxRetries: DefaultMaxRetries,
 		retryBase:  DefaultRetryBaseDelay,
@@ -131,9 +142,7 @@ func NewClient(resolved *model.ResolvedEndpoint, cfg *model.EndpointConfig, opts
 // ChatCompletion sends req to /chat/completions, retrying only transient
 // transport, 429, and 5xx errors up to the configured retry budget.
 func (c *Client) ChatCompletion(ctx context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
-	if req.Model == "" {
-		req.Model = c.endpoint.Model
-	}
+	prepared := c.prepareRequest(req)
 	var lastErr error
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if attempt > 0 {
@@ -146,7 +155,17 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatCompletionRequest) 
 			case <-timer.C:
 			}
 		}
-		resp, err := c.doOnce(ctx, req)
+		start := time.Now()
+		resp, err := c.doOnce(ctx, prepared)
+		latencyMS := max(time.Since(start).Milliseconds(), 0)
+		if req.OnAttempt != nil {
+			req.OnAttempt(AttemptRecord{
+				Attempt:   attempt + 1,
+				LatencyMS: latencyMS,
+				Response:  resp,
+				Err:       err,
+			})
+		}
 		if err == nil {
 			return resp, nil
 		}
@@ -156,6 +175,27 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatCompletionRequest) 
 		}
 	}
 	return nil, lastErr
+}
+
+func (c *Client) prepareRequest(req ChatCompletionRequest) ChatCompletionRequest {
+	if req.Model == "" {
+		req.Model = c.endpoint.Model
+	}
+	if c.cfg != nil {
+		if req.MaxTokens == nil && c.cfg.MaxOutputTokens > 0 {
+			maxOut := c.cfg.MaxOutputTokens
+			req.MaxTokens = &maxOut
+		}
+		if req.ReasoningEffort == "" && c.cfg.ReasoningEffort != "" {
+			req.ReasoningEffort = c.cfg.ReasoningEffort
+		}
+		if len(req.ChatTemplateKwargs) == 0 && len(c.cfg.Options) > 0 {
+			req.ChatTemplateKwargs = maps.Clone(c.cfg.Options)
+		}
+	}
+	req.Messages = NormalizeMessages(req.Messages)
+	req.OnAttempt = nil
+	return req
 }
 
 func (c *Client) retryDelay(attempt int, lastErr error) time.Duration {

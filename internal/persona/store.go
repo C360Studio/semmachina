@@ -1,11 +1,13 @@
 package persona
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -41,6 +43,46 @@ func (r *Record) Validate() error {
 		return errors.New("invalid persona: content is required")
 	}
 	return nil
+}
+
+// ValidateRecord enforces both base structural invariants and role targeting on
+// a persona fragment. Role-less fragments are rejected because they would leak
+// across unrelated personas.
+func ValidateRecord(r *Record) error {
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	if len(r.Roles) == 0 {
+		return errors.New(
+			"the persona record declares no roles, so its text would be prepended to EVERY persona's prompt; " +
+				"a world's adjudicator voice reaching the narrator is a world speaking in the wrong mouth")
+	}
+	for i, role := range r.Roles {
+		if strings.TrimSpace(role) == "" {
+			return fmt.Errorf("invalid persona: roles[%d] is empty", i)
+		}
+	}
+	return nil
+}
+
+// DecodeRecord strict-decodes a persona fragment JSON payload, rejecting
+// unknown fields (such as model or max_iterations), trailing tokens, and
+// role-less records. Reused at both world-package load and KV read boundaries.
+func DecodeRecord(data []byte) (*Record, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	var rec Record
+	if err := dec.Decode(&rec); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("invalid persona: unexpected trailing JSON data")
+	}
+	if err := ValidateRecord(&rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }
 
 // BucketName returns the world-scoped NATS KV bucket name for worldNS.
@@ -90,11 +132,8 @@ func (s *Store) openBucket(ctx context.Context) (jetstream.KeyValue, error) {
 
 // Upsert validates and writes record into the world-scoped KV bucket.
 func (s *Store) Upsert(ctx context.Context, record *Record) error {
-	if err := record.Validate(); err != nil {
+	if err := ValidateRecord(record); err != nil {
 		return err
-	}
-	if len(record.Roles) == 0 {
-		return errors.New("invalid persona: at least one role is required")
 	}
 	bucket, err := s.openBucket(ctx)
 	if err != nil {
@@ -138,12 +177,12 @@ func (s *Store) ListForRole(ctx context.Context, role Role) ([]Record, error) {
 			}
 			return nil, fmt.Errorf("read persona %q from %s: %w", key, s.bucket, getErr)
 		}
-		var rec Record
-		if unmarshalErr := json.Unmarshal(entry.Value(), &rec); unmarshalErr != nil {
-			return nil, fmt.Errorf("decode persona %q from %s: %w", key, s.bucket, unmarshalErr)
+		rec, decErr := DecodeRecord(entry.Value())
+		if decErr != nil {
+			return nil, fmt.Errorf("decode persona %q from %s: %w", key, s.bucket, decErr)
 		}
 		if slices.Contains(rec.Roles, target) {
-			records = append(records, rec)
+			records = append(records, *rec)
 		}
 	}
 

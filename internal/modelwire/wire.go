@@ -10,13 +10,16 @@ import (
 
 // ChatCompletionRequest is an OpenAI-compatible /v1/chat/completions request.
 type ChatCompletionRequest struct {
-	Model       string    `json:"model"`
-	Messages    []Message `json:"messages"`
-	Tools       []Tool    `json:"tools,omitempty"`
-	ToolChoice  any       `json:"tool_choice,omitempty"`
-	Stream      bool      `json:"stream,omitempty"`
-	MaxTokens   *int      `json:"max_tokens,omitempty"`
-	Temperature *float64  `json:"temperature,omitempty"`
+	Model              string              `json:"model"`
+	Messages           []Message           `json:"messages"`
+	Tools              []Tool              `json:"tools,omitempty"`
+	ToolChoice         any                 `json:"tool_choice,omitempty"`
+	Stream             bool                `json:"stream,omitempty"`
+	MaxTokens          *int                `json:"max_tokens,omitempty"`
+	Temperature        *float64            `json:"temperature,omitempty"`
+	ReasoningEffort    string              `json:"reasoning_effort,omitempty"`
+	ChatTemplateKwargs map[string]any      `json:"chat_template_kwargs,omitempty"`
+	OnAttempt          func(AttemptRecord) `json:"-"`
 }
 
 // Message is a single chat message on the OpenAI wire format.
@@ -78,10 +81,11 @@ type FunctionDefinition struct {
 
 // ToolCall is a single tool invocation returned by the model.
 type ToolCall struct {
-	Index    *int     `json:"index,omitempty"`
-	ID       string   `json:"id,omitempty"`
-	Type     string   `json:"type,omitempty"`
-	Function Function `json:"function"`
+	Index        *int            `json:"index,omitempty"`
+	ID           string          `json:"id,omitempty"`
+	Type         string          `json:"type,omitempty"`
+	Function     Function        `json:"function"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 // Function holds a tool call's name and JSON-encoded arguments string.
@@ -128,4 +132,57 @@ func ParseToolArguments(raw string) map[string]any {
 		return map[string]any{}
 	}
 	return out
+}
+
+// NormalizeMessages returns a copy of in normalized for cross-provider
+// compatibility (OpenAI, Gemini 3.x, Anthropic/OpenRouter bridges):
+//   - clears outgoing reasoning_content
+//   - ensures tool messages carry a non-empty name (required by Gemini)
+//   - ensures assistant messages with tool_calls carry non-empty content (" ")
+//   - collapses consecutive non-tool, non-tool-call messages of the same role
+func NormalizeMessages(in []Message) []Message {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]Message, 0, len(in))
+	for _, msg := range in {
+		msg.ReasoningContent = ""
+		if msg.Role == "tool" && msg.Name == "" {
+			msg.Name = "unknown_tool"
+		}
+		if msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
+			if s, ok := msg.ContentString(); !ok || s == "" {
+				_ = msg.SetContentString(" ")
+			}
+		}
+		last := len(out) - 1
+		canMerge := last >= 0 &&
+			out[last].Role == msg.Role &&
+			msg.Role != "tool" &&
+			len(msg.ToolCalls) == 0 && len(out[last].ToolCalls) == 0
+		if !canMerge {
+			out = append(out, msg)
+			continue
+		}
+		prevContent, prevIsString := mergeableContent(out[last])
+		curContent, curIsString := mergeableContent(msg)
+		if !prevIsString || !curIsString {
+			out = append(out, msg)
+			continue
+		}
+		switch {
+		case prevContent == "":
+			_ = out[last].SetContentString(curContent)
+		case curContent != "":
+			_ = out[last].SetContentString(prevContent + "\n\n" + curContent)
+		}
+	}
+	return out
+}
+
+func mergeableContent(m Message) (string, bool) {
+	if len(m.Content) == 0 || string(m.Content) == "null" {
+		return "", true
+	}
+	return m.ContentString()
 }

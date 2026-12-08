@@ -1,6 +1,7 @@
 package modelwire_test
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -93,5 +94,202 @@ func TestParseToolArguments_HandlesValidAndMalformedJSON(t *testing.T) {
 		if m := modelwire.ParseToolArguments(bad); len(m) != 0 {
 			t.Fatalf("ParseToolArguments(%q) = %#v, want empty map", bad, m)
 		}
+	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestWire_PreservesGeminiThoughtSignatureOnEcho(t *testing.T) {
+	// Matches pinned SemStreams fixture response_gemini_thought_signature.json.
+	const geminiResp = `{
+		"id": "chatcmpl-gemini-fixture",
+		"object": "chat.completion",
+		"created": 1700000000,
+		"model": "gemini-3-pro-preview",
+		"choices": [{
+			"index": 0,
+			"message": {
+				"role": "assistant",
+				"content": null,
+				"tool_calls": [{
+					"id": "function-call-1",
+					"type": "function",
+					"function": {
+						"name": "submit_verdict",
+						"arguments": "{\"rationale\":\"bad\"}"
+					},
+					"extra_content": {
+						"google": {
+							"thought_signature": "BASE64_ENCODED_REASONING_BLOB_PLACEHOLDER"
+						}
+					}
+				}]
+			},
+			"finish_reason": "tool_calls"
+		}]
+	}`
+
+	var resp modelwire.ChatCompletionResponse
+	if err := json.Unmarshal([]byte(geminiResp), &resp); err != nil {
+		t.Fatalf("unmarshal gemini fixture: %v", err)
+	}
+	if len(resp.Choices) != 1 || resp.Choices[0].Message == nil || len(resp.Choices[0].Message.ToolCalls) != 1 {
+		t.Fatalf("unexpected decoded choices: %+v", resp.Choices)
+	}
+
+	req := modelwire.ChatCompletionRequest{
+		Model: "gemini-3-pro-preview",
+		Messages: modelwire.NormalizeMessages([]modelwire.Message{
+			modelwire.TextMessage("user", "act"),
+			*resp.Choices[0].Message,
+			{Role: "tool", ToolCallID: "function-call-1", Content: json.RawMessage(`"invalid args"`)},
+		}),
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal echoed request: %v", err)
+	}
+
+	var wireBody struct {
+		Messages []struct {
+			Role      string `json:"role"`
+			Content   string `json:"content"`
+			Name      string `json:"name"`
+			ToolCalls []struct {
+				ID           string `json:"id"`
+				ExtraContent struct {
+					Google struct {
+						ThoughtSignature string `json:"thought_signature"`
+					} `json:"google"`
+				} `json:"extra_content"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &wireBody); err != nil {
+		t.Fatalf("unmarshal echoed request: %v", err)
+	}
+	if len(wireBody.Messages) != 3 {
+		t.Fatalf("messages = %d, want 3", len(wireBody.Messages))
+	}
+	assistant := wireBody.Messages[1]
+	if assistant.Content != " " {
+		t.Fatalf("normalized assistant content = %q, want single space for Gemini", assistant.Content)
+	}
+	if len(assistant.ToolCalls) != 1 ||
+		assistant.ToolCalls[0].ExtraContent.Google.ThoughtSignature != "BASE64_ENCODED_REASONING_BLOB_PLACEHOLDER" {
+		t.Fatalf("thought_signature lost on echo: %s", string(raw))
+	}
+	if wireBody.Messages[2].Name == "" {
+		t.Fatalf("tool message name must be populated for Gemini: %s", string(raw))
+	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestClient_ObservesEveryHTTPAttempt(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"overloaded"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}`))
+	}))
+	defer srv.Close()
+
+	client, err := modelwire.NewClient(
+		&model.ResolvedEndpoint{URL: srv.URL + "/v1", Model: "test-model"},
+		nil,
+		modelwire.WithRetryBaseDelay(time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	var observed []modelwire.AttemptRecord
+	_, err = client.ChatCompletion(t.Context(), modelwire.ChatCompletionRequest{
+		Messages: []modelwire.Message{modelwire.TextMessage("user", "hello")},
+		OnAttempt: func(rec modelwire.AttemptRecord) {
+			observed = append(observed, rec)
+		},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion: %v", err)
+	}
+	if len(observed) != 2 {
+		t.Fatalf("observed attempts = %d, want 2 (503 + 200)", len(observed))
+	}
+	if observed[0].Attempt != 1 || observed[0].Err == nil {
+		t.Fatalf("attempt 1 = %+v, want error", observed[0])
+	}
+	if observed[1].Attempt != 2 || observed[1].Err != nil || observed[1].Response == nil || observed[1].Response.Usage.TotalTokens != 15 {
+		t.Fatalf("attempt 2 = %+v, want ok with 15 total tokens", observed[1])
+	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestClient_AppliesConfiguredEndpointGenerationSettings(t *testing.T) {
+	var captured []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		captured = append(captured, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	epCfg := &model.EndpointConfig{
+		Provider:        "openai",
+		URL:             srv.URL + "/v1",
+		Model:           "configured-model",
+		MaxOutputTokens: 2048,
+		ReasoningEffort: "medium",
+		Options: map[string]any{
+			"enable_thinking": true,
+			"thinking_budget": 1024,
+		},
+	}
+	client, err := modelwire.NewClient(
+		&model.ResolvedEndpoint{URL: epCfg.URL, Model: epCfg.Model},
+		epCfg,
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Default request inherits endpoint MaxOutputTokens, ReasoningEffort, and Options.
+	if _, err := client.ChatCompletion(t.Context(), modelwire.ChatCompletionRequest{
+		Messages: []modelwire.Message{modelwire.TextMessage("user", "hi")},
+	}); err != nil {
+		t.Fatalf("ChatCompletion default: %v", err)
+	}
+
+	// Explicit per-request MaxTokens overrides endpoint MaxOutputTokens.
+	explicitMax := 512
+	if _, err := client.ChatCompletion(t.Context(), modelwire.ChatCompletionRequest{
+		Messages:  []modelwire.Message{modelwire.TextMessage("user", "hi")},
+		MaxTokens: &explicitMax,
+	}); err != nil {
+		t.Fatalf("ChatCompletion override: %v", err)
+	}
+
+	if len(captured) != 2 {
+		t.Fatalf("captured = %d, want 2", len(captured))
+	}
+	first := captured[0]
+	if got, _ := first["max_tokens"].(float64); got != 2048 {
+		t.Fatalf("max_tokens = %v, want 2048", first["max_tokens"])
+	}
+	if got, _ := first["reasoning_effort"].(string); got != "medium" {
+		t.Fatalf("reasoning_effort = %v, want medium", first["reasoning_effort"])
+	}
+	kwargs, ok := first["chat_template_kwargs"].(map[string]any)
+	if !ok || kwargs["enable_thinking"] != true || kwargs["thinking_budget"] != float64(1024) {
+		t.Fatalf("chat_template_kwargs = %#v, want enable_thinking=true thinking_budget=1024", first["chat_template_kwargs"])
+	}
+	if got, _ := captured[1]["max_tokens"].(float64); got != 512 {
+		t.Fatalf("override max_tokens = %v, want 512", captured[1]["max_tokens"])
 	}
 }

@@ -49,6 +49,7 @@ func validModelCallEvent() *payload.ModelCallEvent {
 		Capability:       "fiction_adjudication",
 		Model:            "mock-adjudicator",
 		Iteration:        1,
+		Attempt:          1,
 		PromptTokens:     1200,
 		CompletionTokens: 180,
 		TotalTokens:      1380,
@@ -61,16 +62,43 @@ func validModelCallEvent() *payload.ModelCallEvent {
 
 // spec: runtime-composition / Owned bounded persona runner
 func TestAgenticPayloads_RejectInvalidFields(t *testing.T) {
+	oneTool := []payload.ToolDefinition{{Name: "submit_verdict", Description: "Exit."}}
 	badBudget := 0
 	if err := (&payload.TaskMessage{
-		TaskID: "t1", Role: "adjudicator", Model: "m", Prompt: "p", MaxIterations: &badBudget,
+		TaskID: "t1", Role: "adjudicator", Model: "m", Prompt: "p", Tools: oneTool, MaxIterations: &badBudget,
 	}).Validate(); err == nil {
 		t.Fatal("expected zero max_iterations to fail validation")
 	}
 	if err := (&payload.TaskMessage{
-		TaskID: "t1", Role: "adjudicator", Model: "m", Prompt: "p", Timeout: "not-a-duration",
+		TaskID: "t1", Role: "adjudicator", Model: "m", Prompt: "p", Tools: oneTool, Timeout: "not-a-duration",
 	}).Validate(); err == nil {
 		t.Fatal("expected invalid timeout to fail validation")
+	}
+	if err := (&payload.TaskMessage{
+		TaskID: "t1", Role: "adjudicator", Model: "m", Prompt: "p", Tools: nil,
+	}).Validate(); err == nil {
+		t.Fatal("expected zero tools to fail validation")
+	}
+	if err := (&payload.TaskMessage{
+		TaskID: "t1", Role: "adjudicator", Model: "m", Prompt: "p",
+		Tools: []payload.ToolDefinition{
+			{Name: "submit_verdict", Description: "One."},
+			{Name: "submit_narration", Description: "Two."},
+		},
+	}).Validate(); err == nil {
+		t.Fatal("expected multiple tools to fail validation")
+	}
+	if err := (&payload.TaskMessage{
+		TaskID: "t1", Role: "adjudicator", Model: "m", Prompt: "p", Tools: oneTool,
+		ToolChoice: &payload.ToolChoice{Mode: "none"},
+	}).Validate(); err == nil {
+		t.Fatal("expected tool_choice mode=none to fail validation")
+	}
+	if err := (&payload.TaskMessage{
+		TaskID: "t1", Role: "adjudicator", Model: "m", Prompt: "p", Tools: oneTool,
+		ToolChoice: &payload.ToolChoice{Mode: "function", FunctionName: "submit_narration"},
+	}).Validate(); err == nil {
+		t.Fatal("expected mismatched tool_choice function_name to fail validation")
 	}
 	if err := (&payload.LoopFailedEvent{
 		LoopID: "l1", TaskID: "t1", Role: "adjudicator", Reason: "max_iterations", Iterations: -1,

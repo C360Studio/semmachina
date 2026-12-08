@@ -305,38 +305,16 @@ func checkPersonaRecord(data []byte) error {
 	return err
 }
 
-// DecodePersonaRecord is the single package/boot gate for world-authored
-// persona fragments. It strict-decodes the production upstream type, applies
-// its validator, and refuses role-less fragments because upstream treats them
-// as global prompt text rather than as one selected voice.
+// DecodePersonaRecord is the single package/boot/store gate for world-authored
+// persona fragments. It delegates to persona.DecodeRecord so seed files and
+// world KV bucket reads enforce identical strict decoding and role validation.
 func DecodePersonaRecord(data []byte) (*persona.Record, error) {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-
-	var record persona.Record
-	if err := decoder.Decode(&record); err != nil {
-		return nil, err
-	}
-	if err := ValidatePersonaRecord(&record); err != nil {
-		return nil, err
-	}
-	return &record, nil
+	return persona.DecodeRecord(data)
 }
 
 // ValidatePersonaRecord applies the semantic half of DecodePersonaRecord to an
 // already-decoded record. Boot uses it to validate every owned cached record
 // before the first persistent write.
 func ValidatePersonaRecord(record *persona.Record) error {
-	if record == nil {
-		return errors.New("the persona record is nil")
-	}
-	if err := record.Validate(); err != nil {
-		return err
-	}
-	if len(record.Roles) == 0 {
-		return errors.New(
-			"the persona record declares no roles, so its text would be prepended to EVERY persona's prompt; " +
-				"a world's adjudicator voice reaching the narrator is a world speaking in the wrong mouth")
-	}
-	return nil
+	return persona.ValidateRecord(record)
 }

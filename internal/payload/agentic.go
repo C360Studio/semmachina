@@ -85,14 +85,22 @@ func (m *TaskMessage) Validate() error {
 	if err := requireNonEmpty("prompt", m.Prompt); err != nil {
 		return err
 	}
-	for i, tool := range m.Tools {
-		if err := tool.Validate(); err != nil {
-			return fmt.Errorf("tools[%d]: %w", i, err)
-		}
+	if len(m.Tools) != 1 {
+		return fmt.Errorf("persona task requires exactly one terminal tool, got %d", len(m.Tools))
+	}
+	if err := m.Tools[0].Validate(); err != nil {
+		return fmt.Errorf("tools[0]: %w", err)
 	}
 	if m.ToolChoice != nil {
 		if err := m.ToolChoice.Validate(); err != nil {
 			return err
+		}
+		if m.ToolChoice.Mode == "none" {
+			return errors.New("tool_choice mode \"none\" is incompatible with a terminal-tool persona task")
+		}
+		if m.ToolChoice.Mode == "function" && m.ToolChoice.FunctionName != m.Tools[0].Name {
+			return fmt.Errorf("tool_choice function_name %q does not match declared terminal tool %q",
+				m.ToolChoice.FunctionName, m.Tools[0].Name)
 		}
 	}
 	if m.MaxIterations != nil && *m.MaxIterations < 1 {
@@ -182,6 +190,7 @@ type ModelCallEvent struct {
 	Capability       string    `json:"capability"`
 	Model            string    `json:"model"`
 	Iteration        int       `json:"iteration"`
+	Attempt          int       `json:"attempt,omitempty"`
 	PromptTokens     int       `json:"prompt_tokens"`
 	CompletionTokens int       `json:"completion_tokens"`
 	TotalTokens      int       `json:"total_tokens"`
@@ -218,6 +227,9 @@ func (e *ModelCallEvent) Validate() error {
 	}
 	if e.Iteration < 1 {
 		return fmt.Errorf("iteration must be positive, got %d", e.Iteration)
+	}
+	if e.Attempt < 0 {
+		return fmt.Errorf("attempt must be non-negative, got %d", e.Attempt)
 	}
 	if e.PromptTokens < 0 || e.CompletionTokens < 0 || e.TotalTokens < 0 {
 		return errors.New("token counts must be non-negative")
