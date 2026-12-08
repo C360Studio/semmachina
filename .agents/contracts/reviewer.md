@@ -30,3 +30,5 @@ Verdict: APPROVE | REQUEST CHANGES
 On GitHub, a later commit that is neither a merge of `main` touching none of the pull request's code files nor docs-only needs a new record naming the new commit. On Gitea, every later commit needs one, since the gate cannot yet prove a Gitea commit's file list complete.
 
 The record alone does not clear the gate. After `Verdict: APPROVE`, the pull request description also needs your `reviewed-by: <agent> (<model>, <effort>)` line. After either verdict, refresh `Merge check` and confirm its result at the commit you reviewed: a comment starts no run, so a rejection after an earlier approval at the same head needs a rerun of the whole check, observed failing. If you cannot edit the description or rerun the check, report that instead of claiming it changed. The `review-pr` skill § 5 gives the commands.
+
+In SemMachina, also read and follow `.agents/contracts/semmachina-reviewer.md` for game-domain pins (M1–M7), substrate silent-failure classes, and finding format.

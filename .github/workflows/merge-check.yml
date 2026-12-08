@@ -1,0 +1,114 @@
+name: Merge check
+
+# Separate review-attestation workflow modeled on C360Studio/semengine and
+# C360Studio/ateam:
+# - Triggers on `edited` too so a reviewer adding `reviewed-by:` to the PR
+#   description reaches the gate without rerunning CI.
+# - Queues one run per PR (`cancel-in-progress: false`) so no cancelled Merge
+#   check sits beside a passing one at the same head.
+# - Checks out `base.sha` so the policy and ateam pin come from the target
+#   branch, never from the PR under review.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+concurrency:
+  group: merge-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Probes whether a non-draft code PR is still awaiting its review record
+  # (no `reviewed-by:` line and no passing Merge check already at head).
+  awaiting:
+    name: Merge check probe
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      awaiting: ${{ steps.probe.outputs.awaiting }}
+    steps:
+      - name: Checkout base commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pinned ateam
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          version=$(jq -r .ateam_version .agents/ateam.json)
+          test -n "$version" && [ "$version" != "null" ]
+          go install "github.com/c360studio/ateam/cmd/ateam@${version}"
+
+      - name: Is the pull request awaiting its review record
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          out=$(ateam review gate --awaiting "$PR_NUMBER") || { rc=$?; printf '%s\n' "$out"; exit "$rc"; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -xE 'awaiting=(true|false)' >> "$GITHUB_OUTPUT"
+
+  # Skipped and renamed on drafts and while awaiting a review record so GitHub
+  # never counts a skipped draft run as passing and unreviewed PRs avoid
+  # red-check alert spam. A failed probe leaves no answer, so the full gate runs.
+  merge-check:
+    needs: awaiting
+    name: ${{ github.event.pull_request.draft && 'Merge check (draft, skipped)' || needs.awaiting.outputs.awaiting == 'true' && 'Merge check (awaiting review record, skipped)' || 'Merge check' }}
+    if: ${{ always() && !github.event.pull_request.draft && needs.awaiting.outputs.awaiting != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout base commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pinned ateam
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          version=$(jq -r .ateam_version .agents/ateam.json)
+          test -n "$version" && [ "$version" != "null" ]
+          go install "github.com/c360studio/ateam/cmd/ateam@${version}"
+
+      - name: Check up-to-date ruleset, review strength, and known flakes
+        env:
+          ATEAM_REQUIRED_CHECKS: CI Status Check
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: ateam review gate "$PR_NUMBER"

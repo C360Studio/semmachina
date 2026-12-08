@@ -80,8 +80,9 @@ before porting or cherry-picking.
 
 The reviewer contract (`.agents/contracts/semmachina-reviewer.md`, Part 2) carries the full silent-failure
 catalog; internalize it while writing, not just at review: classified NATS RPC (`RequestClassified`, never
-raw `Request` + unmarshal), payload-registry triple registration (`init()` + alias-based `MarshalJSON` +
-binary import), `BaseMessage` on every polymorphic publish, replace-not-append for single-valued predicates,
+raw `Request` + unmarshal), payload-registry triple registration (`RegisterPayloads(reg)` + alias-based
+`MarshalJSON` without `BaseMessage` double-enveloping + explicit `RegisterPayloads` call in every binary's
+bootstrap), `BaseMessage` on every polymorphic publish, replace-not-append for single-valued predicates,
 graph-ingest as sole `ENTITY_STATES` writer, explicit component registration in every binary, `errors.Is`
 for JetStream sentinels with sibling states covered.
 

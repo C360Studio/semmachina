@@ -65,7 +65,7 @@ tasks:
     deps: [tools:ateam]
     desc: Run ateam review gate on PR <n> (-- <n>); reads GitHub, so not in verify
     cmds:
-      - 'scripts/ateam review gate {{.CLI_ARGS}}'
+      - 'ATEAM_REQUIRED_CHECKS="${ATEAM_REQUIRED_CHECKS:-CI Status Check}" scripts/ateam review gate {{.CLI_ARGS}}'
 
   lint:
     desc: Go and frontend static analysis, formatting, and gate self-checks
