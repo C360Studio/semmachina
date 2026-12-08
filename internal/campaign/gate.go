@@ -305,10 +305,6 @@ func instantiationFromEntity(state *graph.EntityState, campaignID string) (Seed,
 	if err != nil {
 		return Seed{}, "", Experience{}, err
 	}
-	templateID, err := templateFromEntity(state, campaignID)
-	if err != nil {
-		return Seed{}, "", Experience{}, err
-	}
 	personaObjects := predicateObjects(state, vocabulary.CampaignExperiencePersonaPack)
 	mechanicsObjects := predicateObjects(state, vocabulary.CampaignExperienceMechanicsPack)
 	switch {
@@ -347,6 +343,10 @@ func instantiationFromEntity(state *graph.EntityState, campaignID string) (Seed,
 	experience := Experience{PersonaPack: personaPack, MechanicsPack: mechanicsPack}
 	if err := experience.Validate(); err != nil {
 		return Seed{}, "", Experience{}, fmt.Errorf("campaign entity %s records malformed experience provenance: %w", campaignID, err)
+	}
+	templateID, err := templateFromEntity(state, campaignID)
+	if err != nil {
+		return Seed{}, "", Experience{}, err
 	}
 	return seed, templateID, experience, nil
 }
