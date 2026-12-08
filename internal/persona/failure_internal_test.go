@@ -3,7 +3,11 @@ package persona
 import (
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"github.com/c360studio/semmachina/internal/modelwire"
+	"github.com/c360studio/semmachina/internal/payload"
 )
 
 // clip is the only reason the cap-exhaustion explanation fits a budget the
@@ -45,5 +49,29 @@ func TestClip_NeverExceedsItsLimitAndNeverSplitsARune(t *testing.T) {
 					"refusal names the field it could not accept", len(text), limit)
 			}
 		}
+	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestSpendEventSanitizationAndUniqueMsgID(t *testing.T) {
+	idA := newSpendMsgID("loop-1", 1, 1)
+	idB := newSpendMsgID("loop-1", 1, 1)
+	if idA == idB {
+		t.Fatalf("newSpendMsgID collided across distinct physical invocations: %q", idA)
+	}
+
+	ev := &payload.ModelCallEvent{
+		LoopID: "loop-1", TaskID: "task-1", Role: "adjudicator",
+		Capability: "fiction_adjudication", Model: "m", Iteration: 1, Attempt: 1,
+		Status: "ok", RecordedAt: time.Now().UTC(),
+	}
+	applySanitizedUsage(ev, &modelwire.ChatCompletionResponse{
+		Usage: &modelwire.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: -1},
+	})
+	if err := ev.Validate(); err != nil {
+		t.Fatalf("sanitized event failed validation: %v", err)
+	}
+	if ev.Status != "usage_invalid" || ev.Error == "" || ev.TotalTokens != 0 {
+		t.Fatalf("sanitized event = %+v, want status=usage_invalid with zeroed tokens and non-empty error", ev)
 	}
 }

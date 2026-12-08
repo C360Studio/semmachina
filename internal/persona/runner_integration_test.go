@@ -815,22 +815,221 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 			t.Fatalf("verdict puts after spend refusal = %d, want 0", artifacts.verdictPuts)
 		}
 
-		// Restore agent.spend.* and redeliver the task.
+		// Restore agent.spend.* and redeliver the task to a FRESH runner
+		// (simulating a process restart during the spend outage).
 		if _, err := js.UpdateStream(ctx, origCfg); err != nil {
 			t.Fatalf("restore stream subjects: %v", err)
 		}
-		if err := runner.HandleTask(ctx, encoded); err != nil {
-			t.Fatalf("HandleTask redelivery after spend restored: %v", err)
+		freshRunner, freshArtifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		if err := freshRunner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("fresh runner HandleTask redelivery after spend restored: %v", err)
 		}
 		if hits.Load() != 1 {
-			t.Fatalf("HTTP hits after redelivery = %d, want 1 (must not repeat paid request)", hits.Load())
+			t.Fatalf("HTTP hits after redelivery = %d, want 1 (must not repeat paid request across restart)", hits.Load())
 		}
-		if artifacts.verdictPuts != 1 {
-			t.Fatalf("verdict puts after recovery = %d, want 1", artifacts.verdictPuts)
+		if freshArtifacts.verdictPuts != 1 {
+			t.Fatalf("verdict puts after recovery = %d, want 1", freshArtifacts.verdictPuts)
 		}
 		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
 		if len(events) != 1 || events[0].TotalTokens != 240 {
 			t.Fatalf("recovered spend events = %+v, want 1 event with 240 total tokens", events)
+		}
+	})
+
+	t.Run("repeated physical delivery and tool-network retry record distinct spend events", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "repeat-call",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-repeat",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 60, "completion_tokens": 15, "total_tokens": 75}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("repeat-ack-loss")
+		runner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook opens the door."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		encoded, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "test"))
+		if err != nil {
+			t.Fatalf("marshal task: %v", err)
+		}
+
+		// Simulate lost final ack: same encoded task delivered twice -> two physical HTTP calls.
+		if err := runner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("delivery 1: %v", err)
+		}
+		if err := runner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("delivery 2: %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("HTTP hits = %d, want 2", hits.Load())
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("HTTP hits=%d spend records=%d, want 2 distinct spend records", hits.Load(), len(events))
+		}
+
+		// Simulate terminal-tool ToolErrorNetwork forcing a redelivery -> two physical HTTP calls.
+		netID := uniqueIdentity("tool-net-retry")
+		netRunner, netArtifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, netID.TurnEntityID)
+		netArtifacts.verdictErr = errors.New("objectstore temporarily unavailable")
+		netTask, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: netID, Prompt: "Rook pushes."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		netEncoded, err := json.Marshal(message.NewBaseMessage(netTask.Schema(), &netTask, "test"))
+		if err != nil {
+			t.Fatalf("marshal netTask: %v", err)
+		}
+		if err := netRunner.HandleTask(ctx, netEncoded); err == nil {
+			t.Fatal("expected ToolErrorNetwork to return error for redelivery")
+		}
+		netArtifacts.verdictErr = nil
+		if err := netRunner.HandleTask(ctx, netEncoded); err != nil {
+			t.Fatalf("redelivery after ObjectStore recovery: %v", err)
+		}
+		netEvents := readSpendEventsForTask(t, ctx, seClient, decoder, netTask.TaskID)
+		if len(netEvents) != 2 {
+			t.Fatalf("tool-network retry spend records = %d, want 2", len(netEvents))
+		}
+	})
+
+	t.Run("parent cancellation after observed HTTP attempt retains spend across fresh runner", func(t *testing.T) {
+		parentCtx, cancelParent := context.WithCancel(ctx)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"503 before shutdown"}}`))
+				cancelParent()
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "after-restart",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-after-restart",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"recovered\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 70, "completion_tokens": 14, "total_tokens": 84}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("cancel-after-503")
+		runner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook leaps."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		encoded, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "test"))
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		if err := runner.HandleTask(parentCtx, encoded); !errors.Is(err, context.Canceled) {
+			t.Fatalf("HandleTask err = %v, want context.Canceled", err)
+		}
+		// Fresh runner picks up redelivery on a live context.
+		freshRunner, freshArtifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		if err := freshRunner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("fresh runner HandleTask: %v", err)
+		}
+		if freshArtifacts.verdictPuts != 1 {
+			t.Fatalf("verdict puts = %d, want 1", freshArtifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("spend events = %d, want 2 (canceled 503 attempt + recovered 200 attempt)", len(events))
+		}
+		if events[0].Status != "error" || events[1].Status != "ok" {
+			t.Fatalf("statuses = [%s, %s], want [error, ok]", events[0].Status, events[1].Status)
+		}
+	})
+
+	t.Run("negative provider token usage still records attributable spend event", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"transient 503"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "bad-usage",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-bad-usage",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": -1}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("neg-usage")
+		runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook checks."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		if err := runner.ExecuteTask(ctx, &task); err != nil {
+			t.Fatalf("ExecuteTask: %v", err)
+		}
+		if artifacts.verdictPuts != 1 {
+			t.Fatalf("verdict puts = %d, want 1", artifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("spend events = %d, want 2 (1 error + 1 usage_invalid)", len(events))
+		}
+		if events[0].Status != "error" {
+			t.Fatalf("event[0].Status = %q, want error", events[0].Status)
+		}
+		if events[1].Status != "usage_invalid" || events[1].Error == "" || events[1].TotalTokens != 0 {
+			t.Fatalf("event[1] = %+v, want status=usage_invalid with non-empty error and zeroed tokens", events[1])
 		}
 	})
 }
