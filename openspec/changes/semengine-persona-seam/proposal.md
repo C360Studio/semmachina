@@ -18,7 +18,8 @@ Approving accepts the recommended option of each decision unless you name anothe
 ## What Changes
 
 - Add shared OpenAI chat-completions wire types (`internal/modelwire`) used by both the owned persona runner and `internal/mockmodel`, removing `semstreams/model/wire` and migrating `mockmodel` and `boot.Config.Models` to `semengine/model`.
-- Own bounded persona execution (`internal/persona`): task/tool/failure/spend types, in-process `ToolRegistry`, `Runner` consuming `agent.task.*` on `AGENT` via `semengine/natsclient` + `semengine/model`, world-scoped KV `Store` (`PERSONAS_<world_ns>`), and injected `VerdictContract` (`2d6-pbta/v1`) with zero `vocabulary.Sets()` reads and 100-iteration byte-identical `ToolDefinition` JSON determinism.
+- Define `TaskMessage`, `LoopFailedEvent`, `ModelCallEvent`, and tool definition/choice wire types in `internal/payload` registered in `payload.RegisterPayloads`, and remove retired `semstreams/agentic` registration from `RegisterLegacyPayloads`.
+- Own bounded persona execution (`internal/persona`): in-process `ToolRegistry`, `Runner` consuming `agent.task.*` on `AGENT` via `semengine/natsclient` + `semengine/model`, world-scoped KV `Store` (`PERSONAS_<world_ns>`), and injected `VerdictContract` (`2d6-pbta/v1`) with zero `vocabulary.Sets()` reads and 100-iteration byte-identical `ToolDefinition` JSON determinism.
 - Migrate `internal/{persona,companion,stage,world,payload,mockmodel,boot}` and tests off `semstreams/{agentic*,persona,model/wire}`, keeping `objectstore` inside `boot`'s `agenticManager` until `#7` migrates `service.ComponentManager`.
 
 ## Track

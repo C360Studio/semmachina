@@ -46,14 +46,14 @@ Verified in this session against `semengine@v0.1.0-alpha.11` in `GOMODCACHE` and
   - *Cost:* Violates issue #6 DoD and ADR-001 Decision 4. *Forecloses:* Drift-free schema/executor contract before `#15`.
 - **Adopter seam:** Composition roots build one `VerdictContract` at boot and pass it to both `Spec` and `VerdictExecutor`; invalid/zero contracts fail `Validate()` at construction.
 
-### D4. Native `semengine/message` envelopes for agentic payloads
-- **Option A (Recommended):** Implement `semengine/message.Payload` on `persona.TaskMessage`, `persona.LoopFailedEvent`, and `persona.ModelCallEvent`; register them in `payload.RegisterPayloads` (removing `semstreams/agentic.RegisterPayloads` from `internal/payload/registry.go:118`); switch `stage.{Spawner,CompanionStage,LoopFailureWatcher}` and `boot.startLoopFailures` to `semengine/message.BaseMessage` and `semengine/message.NewDecoder(e.cfg.Registry)`.
-  - *Cost:* Deletes all `semstreams/agentic` and `legacymsg` shortcuts from `internal/stage` and `internal/payload`.
-  - *Blast radius:* `internal/persona`, `internal/stage`, `internal/payload`, `internal/boot/engine.go:1039`.
+### D4. Native `semengine/message` envelopes for agentic payloads in `internal/payload`
+- **Option A (Recommended):** Define `TaskMessage`, `LoopFailedEvent`, and `ModelCallEvent` (alongside their pure wire `ToolDefinition` and `ToolChoice` value types) in `internal/payload` so `internal/persona` and `internal/ledger` keep an acyclic dependency graph (`persona -> payload`, `ledger -> payload`, never `payload -> persona`). Register their factories in `payload.RegisterPayloads`, have the runner and stage producers/consumers (`stage.{Spawner,CompanionStage,LoopFailureWatcher}` and `boot.startLoopFailures`) use those types directly with `semengine/message.BaseMessage` and `semengine/message.NewDecoder(e.cfg.Registry)`, and remove the retired `semstreams/agentic.RegisterPayloads` call from `RegisterLegacyPayloads` (`internal/payload/registry.go:118`).
+  - *Cost:* Zero import cycles, zero aliases or adapter packages; deletes all `semstreams/agentic` and `legacymsg` shortcuts from `internal/stage` and `internal/payload`.
+  - *Blast radius:* `internal/payload`, `internal/persona`, `internal/stage`, `internal/boot/engine.go:1039`.
   - *Forecloses:* Interoperating with retired `semstreams/processor/agentic-loop`.
-- **Option B:** Keep `semstreams/message` on `AGENT` until `#7`.
-  - *Cost:* Retains dead `legacymsg` shortcuts in `internal/stage`. *Forecloses:* Clean `semengine/message` cutover in `#6`.
-- **Adopter seam:** Binaries calling `payload.RegisterPayloads(reg)` automatically register agentic task, failure, and spend payloads.
+- **Option B:** Keep `semstreams/message` on `AGENT` until `#7` or put payloads in `internal/persona` with callback registration.
+  - *Cost:* Retains dead `legacymsg` shortcuts or adds indirection/import-cycle risk. *Forecloses:* Clean acyclic `semengine/message` cutover in `#6`.
+- **Adopter seam:** Binaries calling `payload.RegisterPayloads(reg)` automatically register `TaskMessage`, `LoopFailedEvent`, and `ModelCallEvent`; `LoopFailureWatcher` decodes through the main `semengine` payload registry.
 
 ## Risks / Trade-offs
 
@@ -63,7 +63,7 @@ Verified in this session against `semengine@v0.1.0-alpha.11` in `GOMODCACHE` and
 ## Migration Plan
 
 1. Add `internal/modelwire` and migrate `internal/mockmodel` to `internal/modelwire` + `semengine/model`.
-2. Add `persona.Record`, world-scoped `persona.Store`, `persona.VerdictContract` (`2d6-pbta/v1`), native `TaskMessage`/`LoopFailedEvent`/`ModelCallEvent`/`ToolDefinition`/`ToolCall`/`ToolResult`/`ToolRegistry`, and bounded `persona.Runner`; remove all `vocabulary.Sets()` reads from `internal/persona`.
+2. Define `TaskMessage`, `LoopFailedEvent`, `ModelCallEvent`, and `ToolDefinition`/`ToolChoice` in `internal/payload` registered in `payload.RegisterPayloads` (removing `semstreams/agentic` from `RegisterLegacyPayloads`); add `persona.Record`, world-scoped `persona.Store`, `persona.VerdictContract` (`2d6-pbta/v1`), `ToolCall`/`ToolResult`/`ToolRegistry`, and bounded `persona.Runner`; remove all `vocabulary.Sets()` reads from `internal/persona`.
 3. Migrate `internal/{companion,stage,world,payload,boot,ledger,egress,e2e}` off `semstreams/{agentic*,persona,model/wire}` and register agentic payloads in `payload.RegisterPayloads`.
 4. Run `task verify`, `task mutate:check`, and Docker integration/e2e/recovery lanes; archive after approving review record.
 
