@@ -167,13 +167,48 @@ func TestDecodeLocator_RejectsCrossTaskUnknownBodyAndInvalidNonce(t *testing.T) 
 		{"non-hex version nonce", `{"task_id":"task-a","version":"not-a-hex-nonce!"}`},
 		{"predecessor equals version", `{"task_id":"task-a","version":"` + validNonceA + `","predecessor_version":"` + validNonceA + `"}`},
 		{"invalid predecessor nonce", `{"task_id":"task-a","version":"` + validNonceA + `","predecessor_version":"short"}`},
-		{"candidate without lease expiry", `{"task_id":"task-a","candidate_version":"` + validNonceA + `"}`},
-		{"retiring with candidate", `{"task_id":"task-a","version":"` + validNonceA + `","candidate_version":"` + validNonceB + `","candidate_lease_until":100,"retiring":true}`},
+		{"candidate_closed without candidate", `{"task_id":"task-a","version":"` + validNonceA + `","candidate_closed":true}`},
+		{"retiring with candidate", `{"task_id":"task-a","version":"` + validNonceA + `","candidate_version":"` + validNonceB + `","retiring":true}`},
+		{"unknown lease field rejected", `{"task_id":"task-a","candidate_version":"` + validNonceA + `","candidate_lease_until":100}`},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := decodeLocator([]byte(tc.raw), "task-a"); err == nil {
 				t.Fatalf("expected decodeLocator to reject %s", tc.name)
+			}
+		})
+	}
+	// Valid closed candidate locator must decode cleanly.
+	closedRaw := `{"task_id":"task-a","version":"` + validNonceA + `","candidate_version":"` + validNonceB + `","candidate_closed":true}`
+	if got, err := decodeLocator([]byte(closedRaw), "task-a"); err != nil || !got.CandidateClosed || got.CandidateVersion != validNonceB {
+		t.Fatalf("decodeLocator(valid closed candidate) = %+v, err=%v", got, err)
+	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestDecodeBodyMeta_StrictValidation(t *testing.T) {
+	validNonce := "0123456789abcdef"
+	validHash := strings.Repeat("a", 64)
+	valid := `{"task_id":"task-a","version":"` + validNonce + `","size":200000,"chunks":2,"chunk_size":131072,"sha256":"` + validHash + `"}`
+	if _, err := decodeBodyMeta([]byte(valid), "task-a", validNonce); err != nil {
+		t.Fatalf("valid metadata rejected: %v", err)
+	}
+
+	bad := []struct {
+		name string
+		raw  string
+	}{
+		{"wrong task", `{"task_id":"task-b","version":"` + validNonce + `","size":10,"chunks":1,"chunk_size":131072,"sha256":"` + validHash + `"}`},
+		{"wrong version", `{"task_id":"task-a","version":"fedcba9876543210","size":10,"chunks":1,"chunk_size":131072,"sha256":"` + validHash + `"}`},
+		{"chunk count mismatch", `{"task_id":"task-a","version":"` + validNonce + `","size":200000,"chunks":1,"chunk_size":131072,"sha256":"` + validHash + `"}`},
+		{"bad sha256", `{"task_id":"task-a","version":"` + validNonce + `","size":10,"chunks":1,"chunk_size":131072,"sha256":"not-hex"}`},
+		{"zero chunk size", `{"task_id":"task-a","version":"` + validNonce + `","size":10,"chunks":1,"chunk_size":0,"sha256":"` + validHash + `"}`},
+		{"trailing json", valid + `{}`},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := decodeBodyMeta([]byte(tc.raw), "task-a", validNonce); err == nil {
+				t.Fatalf("expected decodeBodyMeta to reject %s", tc.name)
 			}
 		})
 	}
