@@ -97,20 +97,37 @@ func TestDecodeAndValidateRecovery_RejectsCorruptIncompleteAndMismatchedRecords(
 		MaxIterations: &budget,
 	}
 
-	validSpend := &payload.ModelCallEvent{
+	validSpend1 := &payload.ModelCallEvent{
 		LoopID: task.TaskID, TaskID: task.TaskID, Role: task.Role,
 		Capability: task.Model, Model: "m", Iteration: 1, Attempt: 1,
+		Status: "error", Error: "503", RecordedAt: time.Now().UTC(),
+	}
+	baseSpend1, err := message.NewBaseMessage(validSpend1.Schema(), validSpend1, RunnerSource).MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal base spend 1: %v", err)
+	}
+	validSpend2 := &payload.ModelCallEvent{
+		LoopID: task.TaskID, TaskID: task.TaskID, Role: task.Role,
+		Capability: task.Model, Model: "m", Iteration: 1, Attempt: 2,
 		Status: "ok", RecordedAt: time.Now().UTC(),
 	}
-	spendJSON, err := validSpend.MarshalJSON()
+	baseSpend2, err := message.NewBaseMessage(validSpend2.Schema(), validSpend2, RunnerSource).MarshalJSON()
 	if err != nil {
-		t.Fatalf("marshal spend: %v", err)
+		t.Fatalf("marshal base spend 2: %v", err)
 	}
-	_ = spendJSON
-	baseSpend, err := message.NewBaseMessage(validSpend.Schema(), validSpend, RunnerSource).MarshalJSON()
+	wrongIterSpend := &payload.ModelCallEvent{
+		LoopID: task.TaskID, TaskID: task.TaskID, Role: task.Role,
+		Capability: task.Model, Model: "m", Iteration: 2, Attempt: 1,
+		Status: "ok", RecordedAt: time.Now().UTC(),
+	}
+	baseWrongIter, err := message.NewBaseMessage(wrongIterSpend.Schema(), wrongIterSpend, RunnerSource).MarshalJSON()
 	if err != nil {
-		t.Fatalf("marshal base spend: %v", err)
+		t.Fatalf("marshal wrong-iter spend: %v", err)
 	}
+
+	b1 := encodeBase64ForTest(baseSpend1)
+	b2 := encodeBase64ForTest(baseSpend2)
+	bWrongIter := encodeBase64ForTest(baseWrongIter)
 
 	cases := []struct {
 		name string
@@ -118,9 +135,12 @@ func TestDecodeAndValidateRecovery_RejectsCorruptIncompleteAndMismatchedRecords(
 	}{
 		{"malformed json", `{not-json`},
 		{"unknown field", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"spends":[],"extra":true}`},
-		{"empty choices on completion", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"resp":{"choices":[]},"spends":[{"msg_id":"m1","data":"` + encodeBase64ForTest(baseSpend) + `"}]}`},
-		{"mismatched role", `{"task_id":"adjudicator-turn-1","role":"narrator","iteration":1,"spend_only":true,"spends":[{"msg_id":"m1","data":"` + encodeBase64ForTest(baseSpend) + `"}]}`},
+		{"empty choices on completion", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"resp":{"choices":[]},"spends":[{"msg_id":"m1","data":"` + b1 + `"}]}`},
+		{"mismatched role", `{"task_id":"adjudicator-turn-1","role":"narrator","iteration":1,"spend_only":true,"spends":[{"msg_id":"m1","data":"` + b1 + `"}]}`},
 		{"zero spends", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"spend_only":true,"spends":[]}`},
+		{"duplicate msg_id", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"spend_only":true,"spends":[{"msg_id":"same-id","data":"` + b1 + `"},{"msg_id":"same-id","data":"` + b2 + `"}]}`},
+		{"duplicate attempt", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"spend_only":true,"spends":[{"msg_id":"m1","data":"` + b1 + `"},{"msg_id":"m2","data":"` + b1 + `"}]}`},
+		{"mismatched iteration attribution", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"spend_only":true,"spends":[{"msg_id":"m1","data":"` + bWrongIter + `"}]}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

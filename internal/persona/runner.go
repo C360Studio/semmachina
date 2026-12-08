@@ -160,7 +160,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		logger:        cfg.Logger,
 		now:           cfg.Clock,
 		newClient:     cfg.ModelClientFactory,
-		recovery:      &objectRecoveryStore{client: cfg.Client, bucket: RunnerRecoveryBucket},
+		recovery:      newObjectRecoveryStore(cfg.Client),
 		unpersisted:   make(map[string]*recoveryRecord),
 	}, nil
 }
@@ -300,25 +300,14 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	perCallTimeout := parsePerCallTimeout(task.Timeout)
 	spendSubject := SpendSubjectPrefix + sanitizeSubjectToken(task.Role)
 
-	// Non-destructive, fail-closed recovery lookup BEFORE any provider call,
-	// tool execution, or publication.
+	// Non-destructive, fail-closed recovery lookup BEFORE any provider setup,
+	// provider call, tool execution, or publication.
 	loaded, err := r.loadRecovery(ctx, task, budget)
 	if err != nil {
 		return err
 	}
-
-	systemPrompt, err := r.store.AssembleSystemPrompt(ctx, Role(task.Role))
-	if err != nil {
-		return fmt.Errorf("load persona prompt for %s: %w", task.Role, err)
-	}
-
-	resolved, epCfg, err := model.ResolveEndpointWithConfig(r.models, task.Model)
-	if err != nil {
-		return r.publishFailure(ctx, task, loopID, FailureReasonModelError, 0, err.Error())
-	}
-	chatClient, err := r.newClient(resolved, epCfg)
-	if err != nil {
-		return r.publishFailure(ctx, task, loopID, FailureReasonModelError, 0, err.Error())
+	if loaded != nil && loaded.retiring {
+		return r.retireLoadedRecovery(ctx, task.TaskID, loaded)
 	}
 
 	wireTools, allowedTools, err := buildWireTools(task.Tools)
@@ -327,27 +316,16 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	}
 	toolChoice := buildWireToolChoice(task.ToolChoice)
 
-	messages := make([]modelwire.Message, 0, 2+budget*2)
-	if systemPrompt != "" {
-		messages = append(messages, modelwire.TextMessage("system", systemPrompt))
-	}
-	messages = append(messages, modelwire.TextMessage("user", task.Prompt))
-
 	startIter := 1
-	var activeRecovery *loadedRecovery
+	var (
+		messages       []modelwire.Message
+		activeRecovery *loadedRecovery
+	)
 	if loaded != nil {
-		if err := r.flushSpends(ctx, spendSubject, loaded.record.Spends); err != nil {
-			// If this record was retained in memory after an earlier refused write,
-			// retry durable persistence now while keeping it retained on refusal.
-			if loaded.unpersisted {
-				if ver, saveErr := r.persistRecovery(ctx, loaded.record); saveErr == nil {
-					r.clearUnpersisted(task.TaskID)
-					_ = ver
-				} else {
-					return fmt.Errorf("publish pending model spend events: %w; persist recovery record: %w", err, saveErr)
-				}
-			}
-			return fmt.Errorf("publish pending model spend events: %w", err)
+		// Flush validated pending spend BEFORE any provider setup branch can
+		// publishFailure or acknowledge the task.
+		if err := r.flushLoadedSpends(ctx, task.TaskID, spendSubject, loaded); err != nil {
+			return err
 		}
 		if loaded.record.SpendOnly {
 			if err := r.retireLoadedRecovery(ctx, task.TaskID, loaded); err != nil {
@@ -360,7 +338,11 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 		}
 	}
 
-	var lastErr string
+	var (
+		resolved   *model.ResolvedEndpoint
+		chatClient ChatClient
+		lastErr    string
+	)
 	for iteration := startIter; iteration <= budget; iteration++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -373,27 +355,20 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 		if activeRecovery != nil {
 			resp, callErr = activeRecovery.record.Resp, activeRecovery.record.reconstructErr()
 		} else {
-			inv, buildErr := r.invokeModel(ctx, chatClient, resolved.Model, task, loopID, iteration,
-				perCallTimeout, messages, wireTools, toolChoice)
-			if buildErr != nil {
-				return fmt.Errorf("build model spend events: %w", buildErr)
-			}
-			resp, callErr = inv.resp, inv.callErr
-			if ctx.Err() != nil {
-				if len(inv.spends) > 0 {
-					rec := newRecoveryRecord(task, iteration, messages, resp, callErr, resp == nil, inv.spends)
-					if err := r.retainRecovery(ctx, rec); err != nil {
-						return fmt.Errorf("%w (persist recovery record: %w)", ctx.Err(), err)
-					}
+			if chatClient == nil {
+				var ready bool
+				resolved, chatClient, messages, ready, err = r.initProvider(ctx, task, loopID, budget, messages)
+				if err != nil {
+					return err
 				}
-				return ctx.Err()
-			}
-			if err := r.flushSpends(ctx, spendSubject, inv.spends); err != nil {
-				rec := newRecoveryRecord(task, iteration, messages, resp, callErr, false, inv.spends)
-				if saveErr := r.retainRecovery(ctx, rec); saveErr != nil {
-					return fmt.Errorf("publish model spend events: %w; persist recovery record: %w", err, saveErr)
+				if !ready {
+					return nil
 				}
-				return fmt.Errorf("publish model spend events: %w", err)
+			}
+			resp, callErr, err = r.runModelStep(ctx, chatClient, resolved.Model, task, loopID, iteration,
+				perCallTimeout, spendSubject, messages, wireTools, toolChoice)
+			if err != nil {
+				return err
 			}
 		}
 
@@ -422,6 +397,86 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 			task.Role, budget)
 	}
 	return r.publishFailure(ctx, task, loopID, FailureReasonMaxIterations, budget, lastErr)
+}
+
+func (r *Runner) flushLoadedSpends(ctx context.Context, taskID, spendSubject string, loaded *loadedRecovery) error {
+	if err := r.flushSpends(ctx, spendSubject, loaded.record.Spends); err != nil {
+		if loaded.unpersisted {
+			if _, saveErr := r.persistRecovery(ctx, loaded.record); saveErr == nil {
+				r.clearUnpersisted(taskID)
+			} else {
+				return fmt.Errorf("publish pending model spend events: %w; persist recovery record: %w", err, saveErr)
+			}
+		}
+		return fmt.Errorf("publish pending model spend events: %w", err)
+	}
+	return nil
+}
+
+func (r *Runner) initProvider(
+	ctx context.Context,
+	task *payload.TaskMessage,
+	loopID string,
+	budget int,
+	messages []modelwire.Message,
+) (*model.ResolvedEndpoint, ChatClient, []modelwire.Message, bool, error) {
+	if len(messages) == 0 {
+		systemPrompt, err := r.store.AssembleSystemPrompt(ctx, Role(task.Role))
+		if err != nil {
+			return nil, nil, nil, false, fmt.Errorf("load persona prompt for %s: %w", task.Role, err)
+		}
+		messages = make([]modelwire.Message, 0, 2+budget*2)
+		if systemPrompt != "" {
+			messages = append(messages, modelwire.TextMessage("system", systemPrompt))
+		}
+		messages = append(messages, modelwire.TextMessage("user", task.Prompt))
+	}
+	resolved, epCfg, err := model.ResolveEndpointWithConfig(r.models, task.Model)
+	if err != nil {
+		return nil, nil, messages, false, r.publishFailure(ctx, task, loopID, FailureReasonModelError, 0, err.Error())
+	}
+	chatClient, err := r.newClient(resolved, epCfg)
+	if err != nil {
+		return nil, nil, messages, false, r.publishFailure(ctx, task, loopID, FailureReasonModelError, 0, err.Error())
+	}
+	return resolved, chatClient, messages, true, nil
+}
+
+func (r *Runner) runModelStep(
+	ctx context.Context,
+	chatClient ChatClient,
+	modelName string,
+	task *payload.TaskMessage,
+	loopID string,
+	iteration int,
+	perCallTimeout time.Duration,
+	spendSubject string,
+	messages []modelwire.Message,
+	wireTools []modelwire.Tool,
+	toolChoice any,
+) (*modelwire.ChatCompletionResponse, error, error) {
+	inv, buildErr := r.invokeModel(ctx, chatClient, modelName, task, loopID, iteration,
+		perCallTimeout, messages, wireTools, toolChoice)
+	if buildErr != nil {
+		return nil, nil, fmt.Errorf("build model spend events: %w", buildErr)
+	}
+	if ctx.Err() != nil {
+		if len(inv.spends) > 0 {
+			rec := newRecoveryRecord(task, iteration, messages, inv.resp, inv.callErr, inv.resp == nil, inv.spends)
+			if err := r.retainRecovery(ctx, rec); err != nil {
+				return nil, nil, fmt.Errorf("%w (persist recovery record: %w)", ctx.Err(), err)
+			}
+		}
+		return nil, nil, ctx.Err()
+	}
+	if err := r.flushSpends(ctx, spendSubject, inv.spends); err != nil {
+		rec := newRecoveryRecord(task, iteration, messages, inv.resp, inv.callErr, false, inv.spends)
+		if saveErr := r.retainRecovery(ctx, rec); saveErr != nil {
+			return nil, nil, fmt.Errorf("publish model spend events: %w; persist recovery record: %w", err, saveErr)
+		}
+		return nil, nil, fmt.Errorf("publish model spend events: %w", err)
+	}
+	return inv.resp, inv.callErr, nil
 }
 
 func (r *Runner) effectiveBudget(task *payload.TaskMessage) int {
@@ -715,12 +770,15 @@ func (r *Runner) loadRecovery(ctx context.Context, task *payload.TaskMessage, bu
 		return &loadedRecovery{record: mem, unpersisted: true}, nil
 	}
 
-	data, version, found, err := r.recovery.Load(ctx, task.TaskID)
+	data, version, retiring, found, err := r.recovery.Load(ctx, task.TaskID)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
 		return nil, nil
+	}
+	if retiring {
+		return &loadedRecovery{version: version, retiring: true}, nil
 	}
 	rec, err := decodeAndValidateRecovery(data, task, budget, r.decoder)
 	if err != nil {
