@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval. Premise: `openspec/changes/semengine-rules-lifecycle-boot/{proposal.md,design.md,specs/*/spec.md}` revised per judge rulings `#issuecomment-7534736778` and `#issuecomment-7534844795` (D1 pinned to `semengine v0.1.0-alpha.14` per `#issuecomment-7532281648`, D2–D4 amended). Acceptance: `Approved-by:` or `Judged-by:` recorded matching `spec:queue` SHA-256 digest and hold removed in one commit.
+- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval. Premise: `openspec/changes/semengine-rules-lifecycle-boot/{proposal.md,design.md,specs/*/spec.md}` revised per judge rulings `#issuecomment-7534736778`, `#issuecomment-7534844795`, and `#issuecomment-7534957042` (D1 pinned to `semengine v0.1.0-alpha.14`, D2–D4 amended, `graph-projection-writes` and `turn-sequencing` use `ADDED` requirements leaving canonical requirements verbatim). Acceptance: `Approved-by:` or `Judged-by:` recorded matching `spec:queue` SHA-256 digest and hold removed in one commit.
 
 ## 2. Substrate Bump & Legacy Shim Deletion
 
