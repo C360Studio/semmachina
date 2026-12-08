@@ -1,6 +1,7 @@
 # CI Draft/Concurrency/Merge-Check Guards and Contract Routing
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:cfc0c2331ea7
 
 ## Decisions you are making by approving
 

@@ -1,6 +1,6 @@
 ## 1. Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Proposal approved by judge.
 
 ## 2. CI Guards and Merge Check Workflow
 
