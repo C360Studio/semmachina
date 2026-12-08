@@ -1,11 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Rule-chain sequencing with conditional roll
-Turn progression SHALL be driven by rules matching structured triples, never prose, with reference-only
-payloads: accepted → interpreting → adjudicating → optional dice resolving → applying → companion →
-narrating → complete (or `failed` on rejected effect batches without narration). The pack's
-`turn.roll.band` `in` values SHALL be cross-validated at load against `MechanicSpec.RollBands()` so
-rule routing stays synchronized with the active mechanic contract.
+Turn progression SHALL be driven by rules matching structured triples (never prose) with
+reference-only payloads: accepted → interpreting → adjudicating → optional dice resolving →
+applying → companion → narrating → complete. The pack's `turn.roll.band` `in` values SHALL match
+`MechanicSpec.RollBands()` at load. Rejected effect batches SHALL fail the turn with a
+player-visible failure code and no narration; fictional denials SHALL narrate normally via `auto`.
 
 #### Scenario: Roll-requiring verdict routes through dice
 - **WHEN** a verdict lands with a class that requires a roll
@@ -21,6 +21,12 @@ rule routing stays synchronized with the active mechanic contract.
 - **WHEN** `turn-sequencing.json`'s `turn.roll.band` `in` values disagree with
   `MechanicSpec.RollBands()`
 - **THEN** rule-pack loading fails before boot rather than stalling turns in `resolving`
+
+#### Scenario: Rejected effect batch fails without narration while fictional denial narrates
+- **WHEN** effect application rejects a proposed intent batch as a closed-vocabulary fault
+- **THEN** the turn moves to terminal `failed` and delivers the resolution summary with its failure
+  code rather than prose, whereas a fictional denial with failure-shaped `auto` intents narrates
+  normally
 
 #### Scenario: Non-mystery interpretation is a deterministic no-op
 - **WHEN** a turn does not belong to an active mystery case

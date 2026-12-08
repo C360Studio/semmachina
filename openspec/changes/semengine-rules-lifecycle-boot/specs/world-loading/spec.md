@@ -2,10 +2,11 @@
 
 ### Requirement: World rules may not author the turn loop, dispatch personas, or write engine state
 World rules SHALL be preflighted with `SemEngine` `rule.DecodeDefinition` and `rule.Load` before
-materialization. Conditions, `when` guards, and actions across `on_enter`, `on_exit`,
-`while_true`, `on_recovery`, `on_deadline`, and `actions` SHALL NOT touch reserved engine state,
-use `type: "cron"` or wall-clock `deadline`/`on_deadline` under reactive pacing, use unassigned or
-retired actions, exceed `max_iterations` 1–4, or escape the narrowed instance.
+materialization. Conditions, `when` guards, and all action lists (including `on_deadline`) SHALL
+NOT touch reserved state, use `cron`/`deadline` under reactive pacing, use unassigned/retired
+actions, or exceed `max_iterations` 1–4. Graph actions SHALL target the narrowed instance
+(`$entity.id`/omitted subject), name admitted projection contracts/groups, and allow empty-set
+group clearing.
 
 #### Scenario: Reserved engine state is refused
 - **WHEN** a package rule condition, per-action guard, or graph mutation (including inside
@@ -30,12 +31,14 @@ retired actions, exceed `max_iterations` 1–4, or escape the narrowed instance.
 - **THEN** it passes the action-bound check, while explicit zero, a value above 4, or an upstream
   default outside the package ceiling is refused
 
-#### Scenario: Graph mutations remain in the selected instance
+#### Scenario: Graph mutations remain in the selected instance and admitted projection groups
 - **WHEN** a graph action (`remove_triple`, `update_triple`, or `reconcile_predicates` rewritten
   in `Action.Body` and re-decoded at boot; `add_triple` refused at boot) targets the narrowed
-  entity via omitted subject or `$entity.id` with literal predicates and safe values
-- **THEN** the action passes the identity boundary, while a foreign ID or unprovable substitution is
-  refused before startup
+  entity via omitted subject or `$entity.id`, names a literal predicate outside reserved
+  namespaces, declares an admitted projection contract and group, and uses safe same-instance
+  references, scalar literals, or an empty desired set to clear that owned group
+- **THEN** the action passes the identity and projection boundary, while a foreign ID, unprovable
+  substitution, or unowned contract/group is refused before startup
 
 #### Scenario: The campaign clock stays world content
 - **WHEN** a package rule reads a campaign clock predicate outside the reserved campaign namespaces
