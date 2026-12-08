@@ -164,7 +164,10 @@ func (e *VerdictExecutor) Execute(ctx context.Context, call agentic.ToolCall) (a
 		// something the model said.
 		return internalFailure(call, "project the verdict onto the turn", err)
 	}
-	if _, err := e.graph.Reconcile(ctx, projectioncontract.TurnVerdict, identity.TurnEntityID, triples); err != nil {
+	if err := graphio.RetryRevisionConflict(ctx, func() error {
+		_, err := e.graph.Reconcile(ctx, projectioncontract.TurnVerdict, identity.TurnEntityID, triples)
+		return err
+	}); err != nil {
 		return transientFailure(call, "record the verdict on the turn", err)
 	}
 

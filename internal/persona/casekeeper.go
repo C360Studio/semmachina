@@ -9,6 +9,7 @@ import (
 	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/internal/content"
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/projectioncontract"
 )
@@ -96,7 +97,10 @@ func (e *CaseDecisionExecutor) Execute(
 	if err != nil {
 		return internalFailure(call, "project the case decision onto the turn", err)
 	}
-	if _, err := e.graph.Reconcile(ctx, projectioncontract.TurnCaseDecision, identity.TurnEntityID, triples); err != nil {
+	if err := graphio.RetryRevisionConflict(ctx, func() error {
+		_, err := e.graph.Reconcile(ctx, projectioncontract.TurnCaseDecision, identity.TurnEntityID, triples)
+		return err
+	}); err != nil {
 		return transientFailure(call, "record the case decision reference on the turn", err)
 	}
 	body, err := json.Marshal(record)
