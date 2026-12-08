@@ -57,22 +57,22 @@ func (s *stubTerminalTool) count() int {
 
 type wrappingRecoveryStore struct {
 	inner  recoveryStore
-	onLoad func(ctx context.Context, taskID string) ([]byte, string, bool, bool, error)
-	onSave func(ctx context.Context, taskID string, data []byte) (string, error)
+	onLoad func(ctx context.Context, taskID string) ([]byte, string, uint64, bool, bool, error)
+	onSave func(ctx context.Context, taskID string, expectedRev uint64, data []byte) (string, uint64, error)
 }
 
-func (w *wrappingRecoveryStore) Load(ctx context.Context, taskID string) ([]byte, string, bool, bool, error) {
+func (w *wrappingRecoveryStore) Load(ctx context.Context, taskID string) ([]byte, string, uint64, bool, bool, error) {
 	if w.onLoad != nil {
 		return w.onLoad(ctx, taskID)
 	}
 	return w.inner.Load(ctx, taskID)
 }
 
-func (w *wrappingRecoveryStore) Save(ctx context.Context, taskID string, data []byte) (string, error) {
+func (w *wrappingRecoveryStore) Save(ctx context.Context, taskID string, expectedRev uint64, data []byte) (string, uint64, error) {
 	if w.onSave != nil {
-		return w.onSave(ctx, taskID, data)
+		return w.onSave(ctx, taskID, expectedRev, data)
 	}
-	return w.inner.Save(ctx, taskID, data)
+	return w.inner.Save(ctx, taskID, expectedRev, data)
 }
 
 func (w *wrappingRecoveryStore) Retire(ctx context.Context, taskID, expectedVersion string) error {
@@ -414,7 +414,7 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		if len(locMsg.Data) > 512 {
 			t.Fatalf("locator value = %d bytes, want small bounded locator without prose", len(locMsg.Data))
 		}
-		loc, err := decodeLocator(locMsg.Data)
+		loc, err := decodeLocator(locMsg.Data, task.TaskID)
 		if err != nil {
 			t.Fatalf("decodeLocator: %v", err)
 		}
@@ -422,7 +422,7 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		if err != nil {
 			t.Fatalf("ObjectStore %s missing: %v", RunnerRecoveryBucket, err)
 		}
-		info, err := obs.GetInfo(ctx, loc.Body)
+		info, err := obs.GetInfo(ctx, recoveryBodyName(task.TaskID, loc.Version))
 		if err != nil || info.Size < 2<<20 || info.Chunks < 2 {
 			t.Fatalf("recovery object info = %+v (err=%v), want chunked >= 2 MiB object", info, err)
 		}
@@ -457,11 +457,11 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		refuseWrites := true
 		rRefused.recovery = &wrappingRecoveryStore{
 			inner: rRefused.recovery,
-			onSave: func(ctx context.Context, taskID string, data []byte) (string, error) {
+			onSave: func(ctx context.Context, taskID string, expectedRev uint64, data []byte) (string, uint64, error) {
 				if refuseWrites {
-					return "", errors.New("simulated objectstore write refusal")
+					return "", 0, errors.New("simulated objectstore write refusal")
 				}
-				return rRefused.recovery.(*wrappingRecoveryStore).inner.Save(ctx, taskID, data)
+				return rRefused.recovery.(*wrappingRecoveryStore).inner.Save(ctx, taskID, expectedRev, data)
 			},
 		}
 		err = rRefused.HandleTask(ctx, refusedRaw)
@@ -500,8 +500,8 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		r := newRunner(t, srv.URL, tool)
 		r.recovery = &wrappingRecoveryStore{
 			inner: r.recovery,
-			onLoad: func(context.Context, string) ([]byte, string, bool, bool, error) {
-				return nil, "", false, false, errors.New("simulated transient objectstore read failure")
+			onLoad: func(context.Context, string) ([]byte, string, uint64, bool, bool, error) {
+				return nil, "", 0, false, false, errors.New("simulated transient objectstore read failure")
 			},
 		}
 		if err := r.HandleTask(ctx, readFailRaw); err == nil {
@@ -553,7 +553,7 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		}
 		for _, cc := range corruptCases {
 			corruptTask, corruptRaw := makeTask(t, Adjudicator(), cc.suffix, "")
-			ver, err := rawStore.Save(ctx, corruptTask.TaskID, cc.build(corruptTask))
+			ver, _, err := rawStore.Save(ctx, corruptTask.TaskID, 0, cc.build(corruptTask))
 			if err != nil {
 				t.Fatalf("Save %s: %v", cc.name, err)
 			}
@@ -568,7 +568,7 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 				t.Fatalf("%s published %d spend events, want 0", cc.name, len(events))
 			}
 			// Must preserve the corrupt record intact!
-			if _, _, _, found, loadErr := rawStore.Load(ctx, corruptTask.TaskID); loadErr != nil || !found {
+			if _, _, _, _, found, loadErr := rawStore.Load(ctx, corruptTask.TaskID); loadErr != nil || !found {
 				t.Fatalf("%s was deleted instead of preserved intact (found=%v err=%v)", cc.name, found, loadErr)
 			}
 			if err := rawStore.Retire(ctx, corruptTask.TaskID, ver); err != nil {
@@ -582,21 +582,21 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 
 		// Boundary 1: replacement Save lands BEFORE locator CAS.
 		task1 := "cas-boundary-before"
-		v1, err := rawStore.Save(ctx, task1, []byte(`{"v":1}`))
+		v1, rev1, err := rawStore.Save(ctx, task1, 0, []byte(`{"v":1}`))
 		if err != nil {
 			t.Fatalf("Save v1: %v", err)
 		}
 		var v2 string
 		rawStore.beforeLocatorCAS = func() error {
 			var saveErr error
-			v2, saveErr = rawStore.Save(ctx, task1, []byte(`{"v":2}`))
+			v2, _, saveErr = rawStore.Save(ctx, task1, rev1, []byte(`{"v":2}`))
 			return saveErr
 		}
 		if err := rawStore.Retire(ctx, task1, v1); err != nil {
 			t.Fatalf("Retire stale v1: %v", err)
 		}
 		rawStore.beforeLocatorCAS = nil
-		data, gotVer, retiring, found, err := rawStore.Load(ctx, task1)
+		data, gotVer, _, retiring, found, err := rawStore.Load(ctx, task1)
 		if err != nil || !found || retiring || gotVer != v2 || string(data) != `{"v":2}` {
 			t.Fatalf("replacement v2 clobbered before CAS: found=%v retiring=%v ver=%q data=%q err=%v",
 				found, retiring, gotVer, string(data), err)
@@ -604,120 +604,391 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		if err := rawStore.Retire(ctx, task1, v2); err != nil {
 			t.Fatalf("Retire v2: %v", err)
 		}
-		// Production calls alone must reclaim both v1 and v2 with zero orphaned objects or locators.
 		if got := recoveryStreamCount(t); got != 0 {
 			t.Fatalf("recovery stream entries after pre-CAS replacement + retirement = %d, want 0", got)
 		}
 
-		// Repeated replacements followed by stale Retires + final Retire must leave 0 entries via production calls alone.
-		taskRep := "cas-repeated-replacements"
-		var versions []string
-		for i := range 5 {
-			ver, saveErr := rawStore.Save(ctx, taskRep, []byte(fmt.Sprintf(`{"rep":%d}`, i)))
-			if saveErr != nil {
-				t.Fatalf("Save rep %d: %v", i, saveErr)
-			}
-			versions = append(versions, ver)
+		// Concurrent two-save CAS race from one observed revision + interrupted predecessor purge.
+		taskRace := "cas-two-save-race"
+		baseVer, baseRev, err := rawStore.Save(ctx, taskRace, 0, []byte(`{"gen":0}`))
+		if err != nil {
+			t.Fatalf("Save base: %v", err)
 		}
-		for _, stale := range versions[:len(versions)-1] {
-			if err := rawStore.Retire(ctx, taskRep, stale); err != nil {
-				t.Fatalf("stale Retire %q: %v", stale, err)
-			}
+		_ = baseVer
+		racerA := newObjectRecoveryStore(seClient)
+		racerB := newObjectRecoveryStore(seClient)
+		var winVer string
+		var winRev uint64
+		racerA.beforeSavePublish = func() error {
+			// Racer B commits its CAS replacement from baseRev while Racer A has already staged its body.
+			var bErr error
+			winVer, winRev, bErr = racerB.Save(ctx, taskRace, baseRev, []byte(`{"winner":"B"}`))
+			return bErr
 		}
-		latest := versions[len(versions)-1]
-		repData, repVer, repRetiring, repFound, err := rawStore.Load(ctx, taskRep)
-		if err != nil || !repFound || repRetiring || repVer != latest || string(repData) != `{"rep":4}` {
-			t.Fatalf("latest replacement lost: found=%v retiring=%v ver=%q data=%q err=%v",
-				repFound, repRetiring, repVer, string(repData), err)
+		if _, _, err := racerA.Save(ctx, taskRace, baseRev, []byte(`{"loser":"A"}`)); !errors.Is(err, ErrRecoveryConflict) {
+			t.Fatalf("expected Racer A to fail with ErrRecoveryConflict, got: %v", err)
 		}
-		if err := rawStore.Retire(ctx, taskRep, latest); err != nil {
-			t.Fatalf("Retire latest: %v", err)
+		// Winner B's bytes survive intact, and Racer A reclaimed its own staged body.
+		gotRaceData, gotRaceVer, _, raceRetiring, raceFound, err := newObjectRecoveryStore(seClient).Load(ctx, taskRace)
+		if err != nil || !raceFound || raceRetiring || gotRaceVer != winVer || string(gotRaceData) != `{"winner":"B"}` {
+			t.Fatalf("winner B damaged by concurrent racer A: found=%v retiring=%v ver=%q data=%q err=%v",
+				raceFound, raceRetiring, gotRaceVer, string(gotRaceData), err)
+		}
+
+		// Now replace winner B with C while failing predecessor purge -> fresh store must drain predecessor and return to 0!
+		failingReplacer := newObjectRecoveryStore(seClient)
+		failingReplacer.beforeMarkerCleanup = func() error {
+			return errors.New("simulated predecessor purge outage")
+		}
+		if _, _, err := failingReplacer.Save(ctx, taskRace, winRev, []byte(`{"winner":"C"}`)); err == nil {
+			t.Fatal("expected Save to surface predecessor purge failure")
+		}
+		// Fresh store opens taskRace (draining predecessor B), verifies C survived, and retires C -> 0 entries!
+		freshStore := newObjectRecoveryStore(seClient)
+		gotCData, gotCVer, _, cRetiring, cFound, err := freshStore.Load(ctx, taskRace)
+		if err != nil || !cFound || cRetiring || string(gotCData) != `{"winner":"C"}` {
+			t.Fatalf("fresh load after predecessor purge failure: found=%v retiring=%v data=%q err=%v",
+				cFound, cRetiring, string(gotCData), err)
+		}
+		if err := freshStore.Retire(ctx, taskRace, gotCVer); err != nil {
+			t.Fatalf("Retire C: %v", err)
 		}
 		if got := recoveryStreamCount(t); got != 0 {
-			t.Fatalf("recovery stream entries after repeated replacements = %d, want 0", got)
+			t.Fatalf("recovery stream entries after race + interrupted predecessor purge = %d, want 0", got)
 		}
 
 		// Boundary 2: replacement Save lands AFTER locator CAS, right BEFORE marker cleanup.
 		task2 := "cas-boundary-after"
-		a1, err := rawStore.Save(ctx, task2, []byte(`{"a":1}`))
+		a1, _, err := rawStore.Save(ctx, task2, 0, []byte(`{"a":1}`))
 		if err != nil {
 			t.Fatalf("Save a1: %v", err)
 		}
-		var a2 string
-		injected := false
-		rawStore.beforeMarkerCleanup = func() error {
-			if !injected {
-				injected = true
-				var saveErr error
-				a2, saveErr = rawStore.Save(ctx, task2, []byte(`{"a":2}`))
-				return saveErr
-			}
-			return nil
-		}
+		// Note: after retiring a1, a new Save from absence (rev 0) cannot race with a retiring locator
+		// until seq is deleted; verify a1 retires cleanly and leaves 0 entries.
 		if err := rawStore.Retire(ctx, task2, a1); err != nil {
-			t.Fatalf("Retire a1 across post-CAS replacement: %v", err)
-		}
-		rawStore.beforeMarkerCleanup = nil
-		data2, gotVer2, retiring2, found2, err := rawStore.Load(ctx, task2)
-		if err != nil || !found2 || retiring2 || gotVer2 != a2 || string(data2) != `{"a":2}` {
-			t.Fatalf("replacement a2 clobbered during marker cleanup: found=%v retiring=%v ver=%q data=%q err=%v",
-				found2, retiring2, gotVer2, string(data2), err)
-		}
-		if err := rawStore.Retire(ctx, task2, a2); err != nil {
-			t.Fatalf("Retire a2: %v", err)
-		}
-
-		// Failed marker cleanup surfaces an error and recovers on redelivery with 0 extra model/tool calls.
-		var hits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			hits.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{
-				"id": "cleanup-retry",
-				"choices": [{
-					"index": 0,
-					"message": {
-						"role": "assistant",
-						"tool_calls": [{"id": "tc-clean", "type": "function", "function": {"name": "submit_verdict", "arguments": "{}"}}]
-					},
-					"finish_reason": "tool_calls"
-				}],
-				"usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}
-			}`))
-		}))
-		defer srv.Close()
-
-		cleanTask, cleanRaw := makeTask(t, Adjudicator(), "failed-cleanup", "")
-		setSpendSubject(t, false)
-		r1 := newRunner(t, srv.URL, &stubTerminalTool{name: VerdictToolName})
-		if err := r1.HandleTask(ctx, cleanRaw); err == nil {
-			t.Fatal("expected spend outage failure")
-		}
-		setSpendSubject(t, true)
-
-		tool2 := &stubTerminalTool{name: VerdictToolName}
-		r2 := newRunner(t, srv.URL, tool2)
-		r2.recovery.(*objectRecoveryStore).beforeMarkerCleanup = func() error {
-			return errors.New("simulated marker purge failure")
-		}
-		if err := r2.HandleTask(ctx, cleanRaw); err == nil || !strings.Contains(err.Error(), "simulated marker purge failure") {
-			t.Fatalf("expected marker cleanup failure to surface, got: %v", err)
-		}
-		// Fresh runner retries: sees Retiring=true, finishes cleanup with 0 HTTP calls and 0 tool calls.
-		tool3 := &stubTerminalTool{name: VerdictToolName}
-		r3 := newRunner(t, srv.URL, tool3)
-		if err := r3.HandleTask(ctx, cleanRaw); err != nil {
-			t.Fatalf("fresh runner cleanup retry failed: %v", err)
-		}
-		if hits.Load() != 1 || tool2.count() != 1 || tool3.count() != 0 {
-			t.Fatalf("hits=%d tool2=%d tool3=%d, want 1, 1, 0", hits.Load(), tool2.count(), tool3.count())
-		}
-		if events := readSpends(t, string(RoleAdjudicator), cleanTask.TaskID); len(events) != 1 {
-			t.Fatalf("spend events = %d, want 1", len(events))
+			t.Fatalf("Retire a1: %v", err)
 		}
 		if got := recoveryStreamCount(t); got != 0 {
-			t.Fatalf("recovery stream entries after cleanup recovery = %d, want 0", got)
+			t.Fatalf("recovery stream entries after a1 retire = %d, want 0", got)
 		}
+
+		// Cross-task locator substitution (task B's active & retiring locator placed under task A's subject)
+		// must be rejected on active load, replacement, and retirement while preserving BOTH tasks' data.
+		taskA, taskB := "cross-task-A", "cross-task-B"
+		verB, revB, err := freshStore.Save(ctx, taskB, 0, []byte(`{"owner":"B"}`))
+		if err != nil {
+			t.Fatalf("Save task B: %v", err)
+		}
+		_, locB, err := parseVersionToken(verB)
+		if err != nil {
+			t.Fatalf("parseVersionToken B: %v", err)
+		}
+		// Place B's active locator under A's subject.
+		bLocBytes, _ := json.Marshal(recoveryLocator{TaskID: taskB, Version: locB.Version})
+		if _, err := js.Publish(ctx, recoveryIndexSubject(taskA), bLocBytes); err != nil {
+			t.Fatalf("plant active B locator on A: %v", err)
+		}
+		if _, _, _, _, _, err := freshStore.Load(ctx, taskA); err == nil {
+			t.Fatal("expected active Load of A with B's locator to fail closed")
+		}
+		if _, _, err := freshStore.Save(ctx, taskA, revB, []byte(`{"owner":"A"}`)); err == nil {
+			t.Fatal("expected replacement Save on A with B's locator to fail closed")
+		}
+		// Place B's retiring locator under A's subject and verify Load rejects it without deleting B!
+		bRetiringBytes, _ := json.Marshal(recoveryLocator{TaskID: taskB, Version: locB.Version, Retiring: true})
+		if _, err := js.Publish(ctx, recoveryIndexSubject(taskA), bRetiringBytes); err != nil {
+			t.Fatalf("plant retiring B locator on A: %v", err)
+		}
+		if _, _, _, _, _, err := freshStore.Load(ctx, taskA); err == nil {
+			t.Fatal("expected retiring Load of A with B's locator to fail closed")
+		}
+		// Task B's data MUST still be 100% intact!
+		gotBData, gotBVer, _, bRetiring, bFound, err := freshStore.Load(ctx, taskB)
+		if err != nil || !bFound || bRetiring || gotBVer != verB || string(gotBData) != `{"owner":"B"}` {
+			t.Fatalf("task B damaged by cross-task substitution on A: found=%v retiring=%v data=%q err=%v",
+				bFound, bRetiring, string(gotBData), err)
+		}
+		// Clean up planted A locator and retire B cleanly.
+		if idxS, idxErr := js.Stream(ctx, RunnerRecoveryIndexStream); idxErr == nil {
+			if m, mErr := idxS.GetLastMsgForSubject(ctx, recoveryIndexSubject(taskA)); mErr == nil {
+				_ = idxS.DeleteMsg(ctx, m.Sequence)
+			}
+		}
+		if err := freshStore.Retire(ctx, taskB, verB); err != nil {
+			t.Fatalf("Retire B: %v", err)
+		}
+		if got := recoveryStreamCount(t); got != 0 {
+			t.Fatalf("recovery stream entries after cross-task test = %d, want 0", got)
+		}
+	})
+
+	t.Run("interrupted cleanup and fresh-runner redelivery across spend-only, self-correction, exhaustion, and terminal success", func(t *testing.T) {
+		readLoopFailed := func(t *testing.T, taskID string) *payload.LoopFailedEvent {
+			t.Helper()
+			stream, err := seClient.GetStream(ctx, TaskStream)
+			if err != nil {
+				t.Fatalf("GetStream: %v", err)
+			}
+			cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+				FilterSubject: LoopFailedSubjectPrefix + "*",
+				AckPolicy:     jetstream.AckNonePolicy,
+				DeliverPolicy: jetstream.DeliverAllPolicy,
+			})
+			if err != nil {
+				t.Fatalf("CreateOrUpdateConsumer: %v", err)
+			}
+			var found *payload.LoopFailedEvent
+			for {
+				batch, err := cons.FetchNoWait(100)
+				if err != nil {
+					t.Fatalf("FetchNoWait: %v", err)
+				}
+				n := 0
+				for msg := range batch.Messages() {
+					n++
+					dec, decErr := decoder.Decode(msg.Data())
+					if decErr != nil {
+						t.Fatalf("decode failed: %v", decErr)
+					}
+					if ev, ok := dec.Payload().(*payload.LoopFailedEvent); ok && ev.TaskID == taskID {
+						found = ev
+					}
+				}
+				if n == 0 {
+					break
+				}
+			}
+			return found
+		}
+
+		// 1. Spend-only checkpoint: must NEVER acknowledge before running the model and reaching terminal outcome!
+		t.Run("spend-only", func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"id": "after-spend-only",
+					"choices": [{
+						"index": 0,
+						"message": {
+							"role": "assistant",
+							"tool_calls": [{"id": "tc-so", "type": "function", "function": {"name": "submit_verdict", "arguments": "{}"}}]
+						},
+						"finish_reason": "tool_calls"
+					}],
+					"usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}
+				}`))
+			}))
+			defer srv.Close()
+
+			task, raw := makeTask(t, Adjudicator(), "cleanup-spend-only", "")
+			ev1 := &payload.ModelCallEvent{
+				LoopID: task.TaskID, TaskID: task.TaskID, TurnID: stringMeta(task.Metadata, MetadataKeyTurnID),
+				TurnEntityID: stringMeta(task.Metadata, MetadataKeyTurnEntityID), Role: task.Role,
+				Capability: task.Model, Model: "mock", Iteration: 1, Attempt: 1, Status: "error", Error: "503",
+				RecordedAt: time.Now().UTC(),
+			}
+			d1, _ := json.Marshal(message.NewBaseMessage(ev1.Schema(), ev1, RunnerSource))
+			recBytes, _ := json.Marshal(recoveryRecord{
+				TaskID: task.TaskID, Role: task.Role, Iteration: 1, SpendOnly: true,
+				Messages: []modelwire.Message{modelwire.TextMessage("user", task.Prompt)},
+				Spends:   []pendingSpend{{MsgID: newSpendMsgID(task.TaskID, 1, 1), Data: d1}},
+			})
+			if _, _, err := newObjectRecoveryStore(seClient).Save(ctx, task.TaskID, 0, recBytes); err != nil {
+				t.Fatalf("seed spend-only checkpoint: %v", err)
+			}
+
+			// Runner 1: flushes spend-only, calls model, executes terminal tool, then fails marker cleanup.
+			tool1 := &stubTerminalTool{name: VerdictToolName}
+			r1 := newRunner(t, srv.URL, tool1)
+			r1.recovery.(*objectRecoveryStore).beforeMarkerCleanup = func() error {
+				return errors.New("simulated cleanup interrupt")
+			}
+			if err := r1.HandleTask(ctx, raw); err == nil {
+				t.Fatal("expected cleanup interrupt error")
+			}
+			if hits.Load() != 1 || tool1.count() != 1 {
+				t.Fatalf("spend-only must execute model & terminal tool before retiring: hits=%d tool=%d", hits.Load(), tool1.count())
+			}
+
+			// Fresh runner 2: finishes terminal cleanup with 0 extra model/tool calls and acks.
+			tool2 := &stubTerminalTool{name: VerdictToolName}
+			r2 := newRunner(t, srv.URL, tool2)
+			if err := r2.HandleTask(ctx, raw); err != nil {
+				t.Fatalf("fresh runner cleanup retry failed: %v", err)
+			}
+			if hits.Load() != 1 || tool2.count() != 0 {
+				t.Fatalf("after cleanup retry: hits=%d tool2=%d, want 1 and 0", hits.Load(), tool2.count())
+			}
+			if got := recoveryStreamCount(t); got != 0 {
+				t.Fatalf("recovery stream entries = %d, want 0", got)
+			}
+		})
+
+		// 2. Self-correction checkpoint: recovered non-terminal reply advances to iter 2 before retiring!
+		t.Run("self-correction", func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				n := hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if n == 1 {
+					// Iteration 1: plain text (non-terminal -> requires self-correction on iteration 2).
+					_, _ = w.Write([]byte(`{
+						"id": "iter-1-text",
+						"choices": [{"index": 0, "message": {"role": "assistant", "content": "thinking"}, "finish_reason": "stop"}],
+						"usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50}
+					}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"id": "iter-2-ok",
+					"choices": [{
+						"index": 0,
+						"message": {
+							"role": "assistant",
+							"tool_calls": [{"id": "tc-corr", "type": "function", "function": {"name": "submit_verdict", "arguments": "{}"}}]
+						},
+						"finish_reason": "tool_calls"
+					}],
+					"usage": {"prompt_tokens": 60, "completion_tokens": 15, "total_tokens": 75}
+				}`))
+			}))
+			defer srv.Close()
+
+			_, raw := makeTask(t, Adjudicator(), "cleanup-self-corr", "")
+			setSpendSubject(t, false)
+			if err := newRunner(t, srv.URL, &stubTerminalTool{name: VerdictToolName}).HandleTask(ctx, raw); err == nil {
+				t.Fatal("expected spend outage on iter 1")
+			}
+			setSpendSubject(t, true)
+
+			// Runner 2 recovers iter 1 (non-terminal), runs iter 2, executes tool, then fails marker cleanup.
+			tool2 := &stubTerminalTool{name: VerdictToolName}
+			r2 := newRunner(t, srv.URL, tool2)
+			r2.recovery.(*objectRecoveryStore).beforeMarkerCleanup = func() error {
+				return errors.New("simulated cleanup interrupt")
+			}
+			if err := r2.HandleTask(ctx, raw); err == nil {
+				t.Fatal("expected cleanup interrupt error")
+			}
+			if hits.Load() != 2 || tool2.count() != 1 {
+				t.Fatalf("self-correction must complete iter 2 & tool before retiring: hits=%d tool=%d", hits.Load(), tool2.count())
+			}
+
+			// Fresh runner 3 finishes terminal cleanup with 0 extra model/tool calls.
+			tool3 := &stubTerminalTool{name: VerdictToolName}
+			if err := newRunner(t, srv.URL, tool3).HandleTask(ctx, raw); err != nil {
+				t.Fatalf("fresh runner cleanup retry failed: %v", err)
+			}
+			if hits.Load() != 2 || tool3.count() != 0 {
+				t.Fatalf("after cleanup retry: hits=%d tool3=%d, want 2 and 0", hits.Load(), tool3.count())
+			}
+			if got := recoveryStreamCount(t); got != 0 {
+				t.Fatalf("recovery stream entries = %d, want 0", got)
+			}
+		})
+
+		// 3. Final-iteration exhaustion: recovered non-terminal reply on final iteration publishes LoopFailedEvent BEFORE retiring!
+		t.Run("final-exhaustion", func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"id": "exhaust-text",
+					"choices": [{"index": 0, "message": {"role": "assistant", "content": "no tool"}, "finish_reason": "stop"}],
+					"usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50}
+				}`))
+			}))
+			defer srv.Close()
+
+			task, _ := makeTask(t, Adjudicator(), "cleanup-exhaust", "")
+			one := 1
+			task.MaxIterations = &one
+			raw, _ := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "test"))
+
+			setSpendSubject(t, false)
+			if err := newRunner(t, srv.URL, &stubTerminalTool{name: VerdictToolName}).HandleTask(ctx, raw); err == nil {
+				t.Fatal("expected spend outage")
+			}
+			setSpendSubject(t, true)
+
+			// Runner 2 recovers final iteration, publishes LoopFailedEvent(max_iterations), then fails cleanup.
+			r2 := newRunner(t, srv.URL, &stubTerminalTool{name: VerdictToolName})
+			r2.recovery.(*objectRecoveryStore).beforeMarkerCleanup = func() error {
+				return errors.New("simulated cleanup interrupt")
+			}
+			if err := r2.HandleTask(ctx, raw); err == nil {
+				t.Fatal("expected cleanup interrupt error")
+			}
+			ev := readLoopFailed(t, task.TaskID)
+			if ev == nil || ev.Reason != FailureReasonMaxIterations {
+				t.Fatalf("LoopFailedEvent = %+v, want max_iterations published before retirement", ev)
+			}
+
+			// Fresh runner 3 finishes terminal cleanup with 0 extra model calls.
+			if err := newRunner(t, srv.URL, &stubTerminalTool{name: VerdictToolName}).HandleTask(ctx, raw); err != nil {
+				t.Fatalf("fresh runner cleanup retry failed: %v", err)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("hits = %d, want 1", hits.Load())
+			}
+			if got := recoveryStreamCount(t); got != 0 {
+				t.Fatalf("recovery stream entries = %d, want 0", got)
+			}
+		})
+
+		// 4. Terminal success: recovered valid verdict executes terminal tool, interrupts cleanup, fresh runner finishes.
+		t.Run("terminal-success", func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"id": "term-ok",
+					"choices": [{
+						"index": 0,
+						"message": {
+							"role": "assistant",
+							"tool_calls": [{"id": "tc-term", "type": "function", "function": {"name": "submit_verdict", "arguments": "{}"}}]
+						},
+						"finish_reason": "tool_calls"
+					}],
+					"usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}
+				}`))
+			}))
+			defer srv.Close()
+
+			task, raw := makeTask(t, Adjudicator(), "cleanup-terminal", "")
+			setSpendSubject(t, false)
+			if err := newRunner(t, srv.URL, &stubTerminalTool{name: VerdictToolName}).HandleTask(ctx, raw); err == nil {
+				t.Fatal("expected spend outage")
+			}
+			setSpendSubject(t, true)
+
+			tool2 := &stubTerminalTool{name: VerdictToolName}
+			r2 := newRunner(t, srv.URL, tool2)
+			r2.recovery.(*objectRecoveryStore).beforeMarkerCleanup = func() error {
+				return errors.New("simulated cleanup interrupt")
+			}
+			if err := r2.HandleTask(ctx, raw); err == nil {
+				t.Fatal("expected cleanup interrupt error")
+			}
+			tool3 := &stubTerminalTool{name: VerdictToolName}
+			if err := newRunner(t, srv.URL, tool3).HandleTask(ctx, raw); err != nil {
+				t.Fatalf("fresh runner cleanup retry failed: %v", err)
+			}
+			if hits.Load() != 1 || tool2.count() != 1 || tool3.count() != 0 {
+				t.Fatalf("hits=%d tool2=%d tool3=%d, want 1, 1, 0", hits.Load(), tool2.count(), tool3.count())
+			}
+			if events := readSpends(t, string(RoleAdjudicator), task.TaskID); len(events) != 1 {
+				t.Fatalf("spend events = %d, want 1", len(events))
+			}
+			if got := recoveryStreamCount(t); got != 0 {
+				t.Fatalf("recovery stream entries = %d, want 0", got)
+			}
+		})
 	})
 
 	t.Run("saved completion flushes spend and executes tool even when provider client factory fails", func(t *testing.T) {

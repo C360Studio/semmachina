@@ -36,7 +36,12 @@ const (
 	recoveryIndexSubjectPrefix = "persona.recovery.index."
 
 	recoveryObjectPrefix = "recovery/"
+	versionNonceHexLen   = 16
 )
+
+// ErrRecoveryConflict reports that a conditional recovery locator update lost
+// a broker-enforced CAS race to a concurrent writer.
+var ErrRecoveryConflict = errors.New("recovery locator version conflict")
 
 type pendingSpend struct {
 	MsgID string `json:"msg_id"`
@@ -55,22 +60,28 @@ type recoveryRecord struct {
 	Spends    []pendingSpend                    `json:"spends"`
 }
 
+// recoveryLocator binds one task's index subject to a strictly validated
+// version nonce. ObjectStore body names and purge targets are ALWAYS derived
+// deterministically from (delivery task key, version) — never read from an
+// untrusted path field.
 type recoveryLocator struct {
-	Body     string `json:"body"`
-	Version  string `json:"version"`
-	Retiring bool   `json:"retiring,omitempty"`
+	TaskID             string `json:"task_id"`
+	Version            string `json:"version"`
+	PredecessorVersion string `json:"predecessor_version,omitempty"`
+	Retiring           bool   `json:"retiring,omitempty"`
 }
 
 type loadedRecovery struct {
 	record      *recoveryRecord
 	version     string
+	rev         uint64
 	retiring    bool
 	unpersisted bool
 }
 
 type recoveryStore interface {
-	Load(ctx context.Context, taskID string) (data []byte, version string, retiring bool, found bool, err error)
-	Save(ctx context.Context, taskID string, data []byte) (version string, err error)
+	Load(ctx context.Context, taskID string) (data []byte, version string, rev uint64, retiring bool, found bool, err error)
+	Save(ctx context.Context, taskID string, expectedRev uint64, data []byte) (version string, rev uint64, err error)
 	Retire(ctx context.Context, taskID, expectedVersion string) error
 }
 
@@ -80,8 +91,9 @@ type objectRecoveryStore struct {
 	indexStream string
 
 	// Optional hooks used only by internal package tests to deterministically
-	// inject concurrent replacements or cleanup failures at exact boundaries.
+	// inject concurrent replacements, publish ambiguities, or cleanup failures.
 	beforeLocatorCAS    func() error
+	beforeSavePublish   func() error
 	beforeMarkerCleanup func() error
 }
 
@@ -93,20 +105,36 @@ func newObjectRecoveryStore(client *natsclient.Client) *objectRecoveryStore {
 	}
 }
 
-func recoveryIndexSubject(taskID string) string {
-	return recoveryIndexSubjectPrefix + recoveryTaskKey(taskID)
-}
-
 func recoveryTaskKey(taskID string) string {
 	sum := sha256.Sum256([]byte(taskID))
 	return hex.EncodeToString(sum[:])
 }
 
-func newRecoveryBodyName(taskID string) (bodyName, versionID string) {
-	var nonce [8]byte
+func recoveryIndexSubject(taskID string) string {
+	return recoveryIndexSubjectPrefix + recoveryTaskKey(taskID)
+}
+
+func newVersionNonce() string {
+	var nonce [versionNonceHexLen / 2]byte
 	_, _ = rand.Read(nonce[:])
-	versionID = hex.EncodeToString(nonce[:])
-	return recoveryObjectPrefix + recoveryTaskKey(taskID) + "/" + versionID, versionID
+	return hex.EncodeToString(nonce[:])
+}
+
+func isValidVersionNonce(v string) bool {
+	if len(v) != versionNonceHexLen {
+		return false
+	}
+	for i := range len(v) {
+		c := v[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func recoveryBodyName(taskID, version string) string {
+	return recoveryObjectPrefix + recoveryTaskKey(taskID) + "/" + version
 }
 
 func formatVersionToken(rev uint64, loc recoveryLocator) string {
@@ -114,7 +142,7 @@ func formatVersionToken(rev uint64, loc recoveryLocator) string {
 	if loc.Retiring {
 		state = "retiring"
 	}
-	return fmt.Sprintf("%d|%s|%s|%s", rev, state, loc.Version, loc.Body)
+	return fmt.Sprintf("%d|%s|%s|%s", rev, state, loc.Version, loc.PredecessorVersion)
 }
 
 func parseVersionToken(token string) (rev uint64, loc recoveryLocator, err error) {
@@ -127,17 +155,20 @@ func parseVersionToken(token string) (rev uint64, loc recoveryLocator, err error
 		return 0, recoveryLocator{}, fmt.Errorf("malformed recovery revision in %q", token)
 	}
 	loc = recoveryLocator{
-		Retiring: parts[1] == "retiring",
-		Version:  parts[2],
-		Body:     parts[3],
+		Retiring:           parts[1] == "retiring",
+		Version:            parts[2],
+		PredecessorVersion: parts[3],
 	}
-	if loc.Version == "" || loc.Body == "" {
-		return 0, recoveryLocator{}, fmt.Errorf("incomplete recovery version token %q", token)
+	if !isValidVersionNonce(loc.Version) {
+		return 0, recoveryLocator{}, fmt.Errorf("invalid recovery version nonce %q", loc.Version)
+	}
+	if loc.PredecessorVersion != "" && (!isValidVersionNonce(loc.PredecessorVersion) || loc.PredecessorVersion == loc.Version) {
+		return 0, recoveryLocator{}, fmt.Errorf("invalid recovery predecessor nonce %q", loc.PredecessorVersion)
 	}
 	return rev, loc, nil
 }
 
-func decodeLocator(data []byte) (recoveryLocator, error) {
+func decodeLocator(data []byte, expectedTaskID string) (recoveryLocator, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var loc recoveryLocator
@@ -147,55 +178,72 @@ func decodeLocator(data []byte) (recoveryLocator, error) {
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return recoveryLocator{}, errors.New("recovery locator has trailing JSON data")
 	}
-	if strings.TrimSpace(loc.Body) == "" || strings.TrimSpace(loc.Version) == "" {
-		return recoveryLocator{}, errors.New("recovery locator requires body and version")
+	if loc.TaskID != expectedTaskID {
+		return recoveryLocator{}, fmt.Errorf("recovery locator task_id %q does not match delivery task %q",
+			loc.TaskID, expectedTaskID)
+	}
+	if !isValidVersionNonce(loc.Version) {
+		return recoveryLocator{}, fmt.Errorf("recovery locator has invalid version nonce %q", loc.Version)
+	}
+	if loc.PredecessorVersion != "" && (!isValidVersionNonce(loc.PredecessorVersion) || loc.PredecessorVersion == loc.Version) {
+		return recoveryLocator{}, fmt.Errorf("recovery locator has invalid predecessor nonce %q", loc.PredecessorVersion)
 	}
 	return loc, nil
 }
 
-func (s *objectRecoveryStore) Load(ctx context.Context, taskID string) ([]byte, string, bool, bool, error) {
+func (s *objectRecoveryStore) Load(ctx context.Context, taskID string) ([]byte, string, uint64, bool, bool, error) {
 	js, err := s.client.JetStream()
 	if err != nil {
-		return nil, "", false, false, fmt.Errorf("open jetstream for recovery read: %w", err)
+		return nil, "", 0, false, false, fmt.Errorf("open jetstream for recovery read: %w", err)
 	}
 	idxStream, err := js.Stream(ctx, s.indexStream)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrStreamNotFound) {
-			return nil, "", false, false, nil
+			return nil, "", 0, false, false, nil
 		}
-		return nil, "", false, false, fmt.Errorf("open recovery index %s: %w", s.indexStream, err)
+		return nil, "", 0, false, false, fmt.Errorf("open recovery index %s: %w", s.indexStream, err)
 	}
 	rawMsg, err := idxStream.GetLastMsgForSubject(ctx, recoveryIndexSubject(taskID))
 	if err != nil {
 		if errors.Is(err, jetstream.ErrMsgNotFound) {
-			return nil, "", false, false, nil
+			return nil, "", 0, false, false, nil
 		}
-		return nil, "", false, false, fmt.Errorf("read recovery locator for %s: %w", taskID, err)
+		return nil, "", 0, false, false, fmt.Errorf("read recovery locator for %s: %w", taskID, err)
 	}
-	loc, err := decodeLocator(rawMsg.Data)
+	loc, err := decodeLocator(rawMsg.Data, taskID)
 	if err != nil {
-		return nil, "", false, false, fmt.Errorf("invalid recovery locator for %s: %w", taskID, err)
+		return nil, "", 0, false, false, fmt.Errorf("invalid recovery locator for %s: %w", taskID, err)
 	}
-	token := formatVersionToken(rawMsg.Sequence, loc)
+	curRev := rawMsg.Sequence
 	if loc.Retiring {
-		return nil, token, true, true, nil
+		return nil, formatVersionToken(curRev, loc), curRev, true, true, nil
 	}
 
 	obs, err := js.ObjectStore(ctx, s.bucket)
 	if err != nil {
-		return nil, "", false, false, fmt.Errorf("open recovery object store %s: %w", s.bucket, err)
+		return nil, "", 0, false, false, fmt.Errorf("open recovery object store %s: %w", s.bucket, err)
 	}
-	res, err := obs.Get(ctx, loc.Body)
+	// Finish any interrupted predecessor cleanup carried on this locator before
+	// returning so a restart always drains pending cleanup obligations.
+	if loc.PredecessorVersion != "" {
+		curRev, loc, err = s.drainPredecessor(ctx, js, obs, taskID, curRev, loc)
+		if err != nil {
+			return nil, "", 0, false, false, err
+		}
+	}
+
+	bodyName := recoveryBodyName(taskID, loc.Version)
+	res, err := obs.Get(ctx, bodyName)
 	if err != nil {
-		return nil, "", false, false, fmt.Errorf("read recovery body %q for %s: %w", loc.Body, taskID, err)
+		return nil, "", 0, false, false, fmt.Errorf("read recovery body %q for %s: %w", bodyName, taskID, err)
 	}
 	defer func() { _ = res.Close() }()
 
 	data, err := io.ReadAll(res)
 	if err != nil {
-		return nil, "", false, false, fmt.Errorf("read recovery body bytes for %s: %w", taskID, err)
+		return nil, "", 0, false, false, fmt.Errorf("read recovery body bytes for %s: %w", taskID, err)
 	}
-	return data, token, false, true, nil
+	return data, formatVersionToken(curRev, loc), curRev, false, true, nil
 }
 
 func (s *objectRecoveryStore) ensureIndexStream(ctx context.Context, js jetstream.JetStream) (jetstream.Stream, error) {
@@ -216,61 +264,185 @@ func (s *objectRecoveryStore) ensureIndexStream(ctx context.Context, js jetstrea
 	})
 }
 
-func (s *objectRecoveryStore) Save(ctx context.Context, taskID string, data []byte) (string, error) {
+func (s *objectRecoveryStore) ensureObjectStore(ctx context.Context, js jetstream.JetStream) (jetstream.ObjectStore, error) {
+	obs, err := js.ObjectStore(ctx, s.bucket)
+	if err == nil {
+		return obs, nil
+	}
+	if !errors.Is(err, jetstream.ErrBucketNotFound) {
+		return nil, fmt.Errorf("open recovery object store %s: %w", s.bucket, err)
+	}
+	obs, err = js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{
+		Bucket:      s.bucket,
+		Description: "Immutable chunked pending spend and outcome recovery bodies for persona runner",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create recovery object store %s: %w", s.bucket, err)
+	}
+	return obs, nil
+}
+
+func (s *objectRecoveryStore) Save(ctx context.Context, taskID string, expectedRev uint64, data []byte) (string, uint64, error) {
 	js, err := s.client.JetStream()
 	if err != nil {
-		return "", fmt.Errorf("open jetstream for recovery write: %w", err)
+		return "", 0, fmt.Errorf("open jetstream for recovery write: %w", err)
 	}
-	obs, err := js.ObjectStore(ctx, s.bucket)
+	obs, err := s.ensureObjectStore(ctx, js)
 	if err != nil {
-		if !errors.Is(err, jetstream.ErrBucketNotFound) {
-			return "", fmt.Errorf("open recovery object store %s: %w", s.bucket, err)
-		}
-		obs, err = js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{
-			Bucket:      s.bucket,
-			Description: "Immutable chunked pending spend and outcome recovery bodies for persona runner",
-		})
-		if err != nil {
-			return "", fmt.Errorf("create recovery object store %s: %w", s.bucket, err)
-		}
+		return "", 0, err
 	}
-
-	bodyName, versionID := newRecoveryBodyName(taskID)
-	if _, err := obs.PutBytes(ctx, bodyName, data); err != nil {
-		return "", fmt.Errorf("put recovery body %q for %s: %w", bodyName, taskID, err)
-	}
-
 	idxStream, err := s.ensureIndexStream(ctx, js)
 	if err != nil {
-		_ = s.deleteImmutableBody(ctx, js, obs, bodyName)
-		return "", fmt.Errorf("open recovery index %s: %w", s.indexStream, err)
+		return "", 0, fmt.Errorf("open recovery index %s: %w", s.indexStream, err)
 	}
 
 	subj := recoveryIndexSubject(taskID)
-	var supersededBody string
-	if prevMsg, prevErr := idxStream.GetLastMsgForSubject(ctx, subj); prevErr == nil {
-		if prevLoc, decErr := decodeLocator(prevMsg.Data); decErr == nil && prevLoc.Body != bodyName {
-			supersededBody = prevLoc.Body
+	curRev := expectedRev
+	var prevVersion string
+
+	prevMsg, prevErr := idxStream.GetLastMsgForSubject(ctx, subj)
+	switch {
+	case errors.Is(prevErr, jetstream.ErrMsgNotFound):
+		if expectedRev != 0 {
+			return "", 0, fmt.Errorf("%w: expected rev %d but locator is absent", ErrRecoveryConflict, expectedRev)
+		}
+	case prevErr != nil:
+		return "", 0, fmt.Errorf("read current recovery locator for %s: %w", taskID, prevErr)
+	default:
+		prevLoc, decErr := decodeLocator(prevMsg.Data, taskID)
+		if decErr != nil {
+			return "", 0, fmt.Errorf("invalid existing recovery locator for %s: %w", taskID, decErr)
+		}
+		if prevMsg.Sequence != expectedRev {
+			return "", 0, fmt.Errorf("%w: expected rev %d, broker has rev %d", ErrRecoveryConflict, expectedRev, prevMsg.Sequence)
+		}
+		if prevLoc.Retiring {
+			return "", 0, fmt.Errorf("%w: locator rev %d is already retiring", ErrRecoveryConflict, prevMsg.Sequence)
+		}
+		// Finish any existing predecessor purge before replacing so the
+		// single PredecessorVersion slot never drops a pending cleanup.
+		if prevLoc.PredecessorVersion != "" {
+			curRev, prevLoc, err = s.drainPredecessor(ctx, js, obs, taskID, curRev, prevLoc)
+			if err != nil {
+				return "", 0, err
+			}
+		}
+		prevVersion = prevLoc.Version
+	}
+
+	newVersion := newVersionNonce()
+	newBody := recoveryBodyName(taskID, newVersion)
+	if _, err := obs.PutBytes(ctx, newBody, data); err != nil {
+		return "", 0, fmt.Errorf("put recovery body %q for %s: %w", newBody, taskID, err)
+	}
+
+	if s.beforeSavePublish != nil {
+		if hookErr := s.beforeSavePublish(); hookErr != nil {
+			_ = s.deleteImmutableBody(ctx, js, obs, newBody)
+			return "", 0, hookErr
 		}
 	}
 
-	loc := recoveryLocator{Body: bodyName, Version: versionID}
-	locBytes, err := json.Marshal(loc)
-	if err != nil {
-		_ = s.deleteImmutableBody(ctx, js, obs, bodyName)
-		return "", fmt.Errorf("marshal recovery locator for %s: %w", taskID, err)
+	newLoc := recoveryLocator{
+		TaskID:             taskID,
+		Version:            newVersion,
+		PredecessorVersion: prevVersion,
 	}
-	ack, err := js.Publish(ctx, subj, locBytes)
+	locBytes, err := json.Marshal(newLoc)
 	if err != nil {
-		_ = s.deleteImmutableBody(ctx, js, obs, bodyName)
-		return "", fmt.Errorf("put recovery locator for %s: %w", taskID, err)
+		_ = s.deleteImmutableBody(ctx, js, obs, newBody)
+		return "", 0, fmt.Errorf("marshal recovery locator for %s: %w", taskID, err)
 	}
-	if supersededBody != "" {
-		if cleanErr := s.deleteImmutableBody(ctx, js, obs, supersededBody); cleanErr != nil {
-			return formatVersionToken(ack.Sequence, loc), fmt.Errorf("reclaim superseded recovery body %q: %w", supersededBody, cleanErr)
+
+	ack, pubErr := js.Publish(ctx, subj, locBytes, jetstream.WithExpectLastSequencePerSubject(curRev))
+	if pubErr != nil {
+		return s.reconcileFailedSave(ctx, js, idxStream, obs, taskID, subj, newVersion, newBody, newLoc, pubErr)
+	}
+
+	savedRev := ack.Sequence
+	if newLoc.PredecessorVersion != "" {
+		savedRev, newLoc, err = s.drainPredecessor(ctx, js, obs, taskID, savedRev, newLoc)
+		if err != nil {
+			return formatVersionToken(savedRev, newLoc), savedRev, err
 		}
 	}
-	return formatVersionToken(ack.Sequence, loc), nil
+	return formatVersionToken(savedRev, newLoc), savedRev, nil
+}
+
+func (s *objectRecoveryStore) reconcileFailedSave(
+	ctx context.Context,
+	js jetstream.JetStream,
+	idxStream jetstream.Stream,
+	obs jetstream.ObjectStore,
+	taskID, subj, newVersion, newBody string,
+	newLoc recoveryLocator,
+	pubErr error,
+) (string, uint64, error) {
+	if isCASMismatch(pubErr) {
+		if cleanErr := s.deleteImmutableBody(ctx, js, obs, newBody); cleanErr != nil {
+			return "", 0, fmt.Errorf("%w (cleanup staged body %q: %w)", ErrRecoveryConflict, newBody, cleanErr)
+		}
+		return "", 0, fmt.Errorf("%w: %v", ErrRecoveryConflict, pubErr)
+	}
+
+	// Reconcile ambiguous publish errors (such as timeout) against broker state
+	// before deciding whether newBody is unreferenced and safe to delete.
+	checkMsg, checkErr := idxStream.GetLastMsgForSubject(ctx, subj)
+	if checkErr == nil {
+		if checkLoc, decErr := decodeLocator(checkMsg.Data, taskID); decErr == nil && checkLoc.Version == newVersion {
+			savedRev := checkMsg.Sequence
+			if checkLoc.PredecessorVersion != "" {
+				var drainErr error
+				savedRev, checkLoc, drainErr = s.drainPredecessor(ctx, js, obs, taskID, savedRev, checkLoc)
+				if drainErr != nil {
+					return formatVersionToken(savedRev, checkLoc), savedRev, drainErr
+				}
+			}
+			return formatVersionToken(savedRev, checkLoc), savedRev, nil
+		}
+		// Broker holds a different version; our staged body is unreferenced.
+		_ = s.deleteImmutableBody(ctx, js, obs, newBody)
+		return "", 0, fmt.Errorf("put recovery locator for %s: %w", taskID, pubErr)
+	}
+	if errors.Is(checkErr, jetstream.ErrMsgNotFound) {
+		_ = s.deleteImmutableBody(ctx, js, obs, newBody)
+		return "", 0, fmt.Errorf("put recovery locator for %s: %w", taskID, pubErr)
+	}
+	// Broker state is unreadable; leave staged body intact rather than risking
+	// deleting a committed version.
+	_ = newLoc
+	return "", 0, fmt.Errorf("put recovery locator for %s (reconcile failed: %v): %w", taskID, checkErr, pubErr)
+}
+
+func (s *objectRecoveryStore) drainPredecessor(
+	ctx context.Context,
+	js jetstream.JetStream,
+	obs jetstream.ObjectStore,
+	taskID string,
+	curRev uint64,
+	loc recoveryLocator,
+) (uint64, recoveryLocator, error) {
+	predBody := recoveryBodyName(taskID, loc.PredecessorVersion)
+	if err := s.deleteImmutableBody(ctx, js, obs, predBody); err != nil {
+		return curRev, loc, fmt.Errorf("reclaim predecessor recovery body %q: %w", predBody, err)
+	}
+	cleared := recoveryLocator{
+		TaskID:   loc.TaskID,
+		Version:  loc.Version,
+		Retiring: loc.Retiring,
+	}
+	clearedBytes, err := json.Marshal(cleared)
+	if err != nil {
+		return curRev, loc, fmt.Errorf("marshal cleared recovery locator for %s: %w", taskID, err)
+	}
+	ack, err := js.Publish(ctx, recoveryIndexSubject(taskID), clearedBytes, jetstream.WithExpectLastSequencePerSubject(curRev))
+	if err != nil {
+		if isCASMismatch(err) {
+			return curRev, loc, fmt.Errorf("%w: locator changed while clearing predecessor", ErrRecoveryConflict)
+		}
+		return curRev, loc, fmt.Errorf("clear predecessor on recovery locator for %s: %w", taskID, err)
+	}
+	return ack.Sequence, cleared, nil
 }
 
 func (s *objectRecoveryStore) Retire(ctx context.Context, taskID, expectedVersion string) error {
@@ -281,6 +453,8 @@ func (s *objectRecoveryStore) Retire(ctx context.Context, taskID, expectedVersio
 	if err != nil {
 		return err
 	}
+	loc.TaskID = taskID
+
 	js, err := s.client.JetStream()
 	if err != nil {
 		return fmt.Errorf("open jetstream for recovery retire: %w", err)
@@ -297,16 +471,20 @@ func (s *objectRecoveryStore) Retire(ctx context.Context, taskID, expectedVersio
 	retiringRev := expectedRev
 
 	// Phase 1: Broker-enforced CAS transition of the locator from active to
-	// retiring. If a newer replacement Save updated the subject, JetStream
-	// atomically rejects this publish with wrong-last-sequence and leaves the
-	// replacement intact.
+	// retiring. Only invoked after a terminal outcome (terminal tool StopLoop
+	// or confirmed LoopFailedEvent publication).
 	if !loc.Retiring {
 		if s.beforeLocatorCAS != nil {
 			if hookErr := s.beforeLocatorCAS(); hookErr != nil {
 				return hookErr
 			}
 		}
-		retiringLoc := recoveryLocator{Body: loc.Body, Version: loc.Version, Retiring: true}
+		retiringLoc := recoveryLocator{
+			TaskID:             taskID,
+			Version:            loc.Version,
+			PredecessorVersion: loc.PredecessorVersion,
+			Retiring:           true,
+		}
 		retiringBytes, err := json.Marshal(retiringLoc)
 		if err != nil {
 			return fmt.Errorf("marshal retiring locator for %s: %w", taskID, err)
@@ -315,11 +493,11 @@ func (s *objectRecoveryStore) Retire(ctx context.Context, taskID, expectedVersio
 		if err != nil {
 			if isCASMismatch(err) {
 				// Superseded by a newer replacement Save: leave the replacement
-				// locator and its body untouched, and reclaim only our own
-				// superseded immutable body.
+				// locator and its body untouched; reclaim only our own derived
+				// immutable version body.
 				if obs, obsErr := js.ObjectStore(ctx, s.bucket); obsErr == nil {
-					if cleanErr := s.deleteImmutableBody(ctx, js, obs, loc.Body); cleanErr != nil {
-						return fmt.Errorf("reclaim superseded recovery body %q: %w", loc.Body, cleanErr)
+					if cleanErr := s.deleteImmutableBody(ctx, js, obs, recoveryBodyName(taskID, loc.Version)); cleanErr != nil {
+						return fmt.Errorf("reclaim superseded recovery version %q: %w", loc.Version, cleanErr)
 					}
 				} else if !errors.Is(obsErr, jetstream.ErrBucketNotFound) {
 					return fmt.Errorf("open recovery object store %s for superseded cleanup: %w", s.bucket, obsErr)
@@ -331,20 +509,26 @@ func (s *objectRecoveryStore) Retire(ctx context.Context, taskID, expectedVersio
 		retiringRev = ack.Sequence
 	}
 
-	// Phase 2: Delete the immutable version-specific ObjectStore body and purge
-	// ONLY that immutable version's metadata subject. Because loc.Body carries a
-	// unique version nonce, no replacement Save can ever collide with it.
+	// Phase 2: Delete any predecessor body and this retiring version's body,
+	// always deriving object and purge targets from (taskID, validated nonce).
 	if obs, err := js.ObjectStore(ctx, s.bucket); err == nil {
-		if err := s.deleteImmutableBody(ctx, js, obs, loc.Body); err != nil {
-			return fmt.Errorf("cleanup retired recovery body %q: %w", loc.Body, err)
+		if loc.PredecessorVersion != "" {
+			predBody := recoveryBodyName(taskID, loc.PredecessorVersion)
+			if err := s.deleteImmutableBody(ctx, js, obs, predBody); err != nil {
+				return fmt.Errorf("cleanup retired predecessor body %q: %w", predBody, err)
+			}
+		}
+		bodyName := recoveryBodyName(taskID, loc.Version)
+		if err := s.deleteImmutableBody(ctx, js, obs, bodyName); err != nil {
+			return fmt.Errorf("cleanup retired recovery body %q: %w", bodyName, err)
 		}
 	} else if !errors.Is(err, jetstream.ErrBucketNotFound) {
 		return fmt.Errorf("open recovery object store %s for cleanup: %w", s.bucket, err)
 	}
 
 	// Phase 3: Broker-enforced sequence-specific delete of ONLY retiringRev from
-	// the locator stream. Never touches any higher-sequence replacement Save and
-	// leaves zero delete markers.
+	// the locator stream. Leaves zero delete markers and never touches any
+	// higher-sequence replacement.
 	if s.beforeMarkerCleanup != nil {
 		if hookErr := s.beforeMarkerCleanup(); hookErr != nil {
 			return hookErr
@@ -354,16 +538,6 @@ func (s *objectRecoveryStore) Retire(ctx context.Context, taskID, expectedVersio
 		return fmt.Errorf("delete retired recovery locator seq %d: %w", retiringRev, err)
 	}
 	return nil
-}
-
-func isMsgAlreadyGone(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, jetstream.ErrMsgNotFound) {
-		return true
-	}
-	return strings.Contains(err.Error(), "no message found")
 }
 
 func (s *objectRecoveryStore) deleteImmutableBody(
@@ -398,12 +572,21 @@ func isCASMismatch(err error) bool {
 	if errors.Is(err, jetstream.ErrKeyExists) || errors.Is(err, jetstream.ErrKeyNotFound) {
 		return true
 	}
-	// JetStream KV Update returns API error 10071 ("wrong last sequence") on CAS mismatch.
 	var apiErr *jetstream.APIError
 	if errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence {
 		return true
 	}
 	return strings.Contains(err.Error(), "wrong last sequence")
+}
+
+func isMsgAlreadyGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		return true
+	}
+	return strings.Contains(err.Error(), "no message found")
 }
 
 func decodeAndValidateRecovery(

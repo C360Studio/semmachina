@@ -151,6 +151,32 @@ func TestDecodeAndValidateRecovery_RejectsCorruptIncompleteAndMismatchedRecords(
 	}
 }
 
+// spec: runtime-composition / Owned bounded persona runner
+func TestDecodeLocator_RejectsCrossTaskUnknownBodyAndInvalidNonce(t *testing.T) {
+	validNonceA := "0123456789abcdef"
+	validNonceB := "fedcba9876543210"
+	if _, err := decodeLocator([]byte(`{"task_id":"task-a","version":"`+validNonceA+`","predecessor_version":"`+validNonceB+`"}`), "task-a"); err != nil {
+		t.Fatalf("valid locator rejected: %v", err)
+	}
+	badCases := []struct {
+		name string
+		raw  string
+	}{
+		{"cross-task substitution", `{"task_id":"task-b","version":"` + validNonceA + `"}`},
+		{"untrusted body path field", `{"task_id":"task-a","version":"` + validNonceA + `","body":"recovery/other/0123456789abcdef"}`},
+		{"non-hex version nonce", `{"task_id":"task-a","version":"not-a-hex-nonce!"}`},
+		{"predecessor equals version", `{"task_id":"task-a","version":"` + validNonceA + `","predecessor_version":"` + validNonceA + `"}`},
+		{"invalid predecessor nonce", `{"task_id":"task-a","version":"` + validNonceA + `","predecessor_version":"short"}`},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := decodeLocator([]byte(tc.raw), "task-a"); err == nil {
+				t.Fatalf("expected decodeLocator to reject %s", tc.name)
+			}
+		})
+	}
+}
+
 func encodeBase64ForTest(b []byte) string {
 	const enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 	var out strings.Builder
