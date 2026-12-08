@@ -9,9 +9,6 @@ import (
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
-	"github.com/c360studio/semstreams/agentic"
-	// shortcut: semstreams/agentic TaskMessage implements semstreams/message.Payload; remove in #6 when agentic migrates off semstreams
-	legacymsg "github.com/c360studio/semstreams/message"
 
 	"github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/content"
@@ -347,8 +344,8 @@ func (s *CompanionStage) persistTrigger(ctx context.Context, turnEntityID string
 	return err
 }
 
-func (s *CompanionStage) publish(ctx context.Context, task agentic.TaskMessage) error {
-	envelope := legacymsg.NewBaseMessage(task.Schema(), &task, TaskSource)
+func (s *CompanionStage) publish(ctx context.Context, task payload.TaskMessage) error {
+	envelope := message.NewBaseMessage(task.Schema(), &task, TaskSource)
 	data, err := json.Marshal(envelope)
 	if err != nil {
 		return err

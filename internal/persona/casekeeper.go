@@ -6,8 +6,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
-
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -45,8 +43,8 @@ func NewCaseDecisionExecutor(
 }
 
 // ListTools implements the framework tool-executor contract.
-func (e *CaseDecisionExecutor) ListTools() []agentic.ToolDefinition {
-	return []agentic.ToolDefinition{caseDecisionToolDefinition()}
+func (e *CaseDecisionExecutor) ListTools() []payload.ToolDefinition {
+	return []payload.ToolDefinition{caseDecisionToolDefinition()}
 }
 
 type caseDecisionArgs struct {
@@ -60,8 +58,8 @@ type caseDecisionArgs struct {
 
 // Execute injects engine identity, validates, stores, and projects one decision.
 func (e *CaseDecisionExecutor) Execute(
-	ctx context.Context, call agentic.ToolCall,
-) (agentic.ToolResult, error) {
+	ctx context.Context, call ToolCall,
+) (ToolResult, error) {
 	if call.Name != CaseDecisionToolName {
 		return notFound(call, CaseDecisionToolName)
 	}
@@ -107,7 +105,7 @@ func (e *CaseDecisionExecutor) Execute(
 	if err != nil {
 		return internalFailure(call, "encode the case decision result", err)
 	}
-	return agentic.ToolResult{
+	return ToolResult{
 		CallID: call.ID, Name: call.Name, Content: string(body), StopLoop: true,
 		Metadata: map[string]any{
 			"turn_id": identity.TurnID, "case_decision_ref": ref.String(), "kind": string(decision.Kind),

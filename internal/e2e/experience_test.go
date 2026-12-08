@@ -13,13 +13,14 @@ import (
 
 	upstreamgraph "github.com/c360studio/semstreams/graph"
 	"github.com/c360studio/semstreams/graph/readiness"
-	"github.com/c360studio/semstreams/model/wire"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/boot"
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/content"
+	wire "github.com/c360studio/semmachina/internal/modelwire"
 	"github.com/c360studio/semmachina/internal/payload"
+	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/rulepack"
 	"github.com/c360studio/semmachina/internal/stage"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -110,8 +111,12 @@ func TestE2E_StarterExperienceSelectionIsIsolatedSealedAndRestartSafe(t *testing
 
 	// A different pair is refused by World before Persona or Rules can mutate
 	// their shared stores. Revisions make the ordering claim observable.
+	personaBucket, err := persona.BucketName(w.ns)
+	if err != nil {
+		t.Fatalf("persona bucket name: %v", err)
+	}
 	beforeMismatchEntities := entityRevisions(t, tracked...)
-	personaBefore := kvRevision(t, "PERSONAS", starterNarratorPersonaKey)
+	personaBefore := kvRevision(t, personaBucket, starterNarratorPersonaKey)
 	ruleBefore := kvRevision(t, readiness.BucketGraphStatus, readiness.KeyRule)
 	mismatch := newWorldUnstarted(t, w.ns, experienceScenario, withExperience("default", "default"))
 	engine, err := boot.New(mismatch.cfg)
@@ -128,7 +133,7 @@ func TestE2E_StarterExperienceSelectionIsIsolatedSealedAndRestartSafe(t *testing
 			t.Errorf("mismatch error %q does not name pack %q", err, want)
 		}
 	}
-	if after := kvRevision(t, "PERSONAS", starterNarratorPersonaKey); after != personaBefore {
+	if after := kvRevision(t, personaBucket, starterNarratorPersonaKey); after != personaBefore {
 		t.Errorf("mismatched boot changed narrator revision from %d to %d before World refused it", personaBefore, after)
 	}
 	if after := kvRevision(t, readiness.BucketGraphStatus, readiness.KeyRule); after != ruleBefore {

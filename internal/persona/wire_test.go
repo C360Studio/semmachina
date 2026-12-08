@@ -2,16 +2,16 @@ package persona_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/model"
-	agenticmodel "github.com/c360studio/semstreams/processor/agentic-model"
+	"github.com/c360studio/semengine/model"
 
 	"github.com/c360studio/semmachina/internal/mockmodel"
+	"github.com/c360studio/semmachina/internal/modelwire"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -74,7 +74,7 @@ func serveScenario(t *testing.T, scenario string) *stub {
 
 // ask spawns one persona against the stub and returns what the production model
 // client decoded.
-func (s *stub) ask(t *testing.T, spec persona.Spec, band vocabulary.OutcomeBand) agentic.AgentResponse {
+func (s *stub) ask(t *testing.T, spec persona.Spec, band vocabulary.OutcomeBand) *modelwire.ChatCompletionResponse {
 	t.Helper()
 	task, err := spec.Task(persona.TaskRequest{
 		Identity: testIdentity(),
@@ -88,18 +88,35 @@ func (s *stub) ask(t *testing.T, spec persona.Spec, band vocabulary.OutcomeBand)
 	if err != nil {
 		t.Fatalf("resolve %q: %v", spec.Capability, err)
 	}
-	client, err := agenticmodel.NewClient(endpoint)
+	client, err := modelwire.NewClient(resolved, endpoint, modelwire.WithRetryBaseDelay(time.Millisecond))
 	if err != nil {
 		t.Fatalf("build the production model client: %v", err)
 	}
-	response, err := client.ChatCompletion(t.Context(), agentic.AgentRequest{
-		RequestID:  "req-" + task.TaskID,
-		LoopID:     "loop-1",
-		Role:       task.Role,
+	wireTools := make([]modelwire.Tool, 0, len(task.Tools))
+	for _, tool := range task.Tools {
+		params, mErr := json.Marshal(tool.Parameters)
+		if mErr != nil {
+			t.Fatalf("marshal tool params: %v", mErr)
+		}
+		wireTools = append(wireTools, modelwire.Tool{
+			Type: "function",
+			Function: modelwire.FunctionDefinition{
+				Name:        tool.Name,
+				Description: tool.Description,
+				Parameters:  params,
+				Strict:      tool.Strict,
+			},
+		})
+	}
+	var toolChoice any
+	if task.ToolChoice != nil {
+		toolChoice = task.ToolChoice.Mode
+	}
+	response, err := client.ChatCompletion(t.Context(), modelwire.ChatCompletionRequest{
 		Model:      resolved.Model,
-		Messages:   []agentic.ChatMessage{{Role: "user", Content: task.Prompt}},
-		Tools:      task.Tools,
-		ToolChoice: task.ToolChoice,
+		Messages:   []modelwire.Message{modelwire.TextMessage("user", task.Prompt)},
+		Tools:      wireTools,
+		ToolChoice: toolChoice,
 	})
 	if err != nil {
 		t.Fatalf("the production client could not reach the stub: %v", err)
@@ -107,25 +124,31 @@ func (s *stub) ask(t *testing.T, spec persona.Spec, band vocabulary.OutcomeBand)
 	return response
 }
 
-// dispatch hands a decoded tool call to an executor exactly as the agentic loop
-// does: the model's arguments, the engine's metadata.
+// dispatch hands a decoded tool call to an executor exactly as the runner does:
+// the model's arguments, the engine's metadata.
 func dispatch(
 	t *testing.T,
 	executor interface {
-		Execute(context.Context, agentic.ToolCall) (agentic.ToolResult, error)
+		Execute(context.Context, persona.ToolCall) (persona.ToolResult, error)
 	},
 	spec persona.Spec,
 	band vocabulary.OutcomeBand,
-	response agentic.AgentResponse,
-) (agentic.ToolResult, error) {
+	response *modelwire.ChatCompletionResponse,
+) (persona.ToolResult, error) {
 	t.Helper()
-	if len(response.Message.ToolCalls) != 1 {
-		t.Fatalf("the model answered with %d tool calls (status %q), want one exit",
-			len(response.Message.ToolCalls), response.Status)
+	choice := response.Choices[0]
+	if len(choice.Message.ToolCalls) != 1 {
+		t.Fatalf("the model answered with %d tool calls (finish_reason %q), want one exit",
+			len(choice.Message.ToolCalls), choice.FinishReason)
 	}
-	toolCall := response.Message.ToolCalls[0]
-	toolCall.Metadata = injected(t, spec, band)
-	toolCall.LoopID = "loop-1"
+	wireCall := choice.Message.ToolCalls[0]
+	toolCall := persona.ToolCall{
+		ID:        wireCall.ID,
+		Name:      wireCall.Function.Name,
+		Arguments: modelwire.ParseToolArguments(wireCall.Function.Arguments),
+		Metadata:  injected(t, spec, band),
+		LoopID:    "loop-1",
+	}
 	return executor.Execute(context.Background(), toolCall)
 }
 
@@ -201,7 +224,7 @@ func TestWire_AMalformedExitIsRefusedWithACorrectionTheModelThenSatisfies(t *tes
 	if err != nil {
 		t.Fatalf("the first exit returned a Go error rather than a correction: %v", err)
 	}
-	if first.ErrorKind != agentic.ToolErrorInvalidArgs {
+	if first.ErrorKind != persona.ToolErrorInvalidArgs {
 		t.Fatalf("the incoherent exit was answered with %q (%s)", first.ErrorKind, first.Error)
 	}
 	if h.graph.merges != 0 {
@@ -248,7 +271,7 @@ func TestWire_AnOutOfVocabularyEffectIsRefusedAtTheExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if result.ErrorKind != agentic.ToolErrorInvalidArgs {
+	if result.ErrorKind != persona.ToolErrorInvalidArgs {
 		t.Fatalf("an out-of-vocabulary effect type was accepted: %q", result.ErrorKind)
 	}
 	if h.artifacts.verdictPuts != 0 || h.graph.merges != 0 {
@@ -265,41 +288,41 @@ func TestWire_AnOutOfVocabularyEffectIsRefusedAtTheExit(t *testing.T) {
 // nothing for an executor to reject, which is exactly why this is a scenario:
 // the engine's answer is the iteration budget and the explicit failure at the
 // end of it, not a validator.
+// spec: runtime-composition / Owned bounded persona runner
 func TestWire_AProseAnswerProducesNoExitForTheExecutorToJudge(t *testing.T) {
 	stub := serveScenario(t, "prose-instead-of-exit")
 	spec := persona.Adjudicator()
 
 	response := stub.ask(t, spec, "")
-	if len(response.Message.ToolCalls) != 0 {
-		t.Fatalf("a text-only completion produced %d tool calls", len(response.Message.ToolCalls))
+	choice := response.Choices[0]
+	if len(choice.Message.ToolCalls) != 0 {
+		t.Fatalf("a text-only completion produced %d tool calls", len(choice.Message.ToolCalls))
 	}
-	if response.Status != agentic.StatusComplete {
-		t.Fatalf("the response status is %q", response.Status)
+	if choice.FinishReason != "stop" {
+		t.Fatalf("the response finish_reason is %q", choice.FinishReason)
 	}
-	if response.Message.Content == "" {
+	content, _ := choice.Message.ContentString()
+	if content == "" {
 		t.Fatal("the scripted prose did not survive the wire")
 	}
 }
 
-// The mock's repeating step answers forever, which is the only way to tell a cap
-// that works from a cap that was never reached: the persona reaches for context
-// it will never get and never exits. The loop's enforcement is upstream's; what
-// this proves is that the budget we hand it is the ONLY thing standing between
-// this persona and an unbounded bill.
+// spec: runtime-composition / Owned bounded persona runner
 func TestWire_APersonaThatNeverTerminatesIsStoppedOnlyByItsBudget(t *testing.T) {
 	stub := serveScenario(t, "never-terminates")
 	spec := persona.Adjudicator()
 
 	for iteration := range spec.MaxIterations {
 		response := stub.ask(t, spec, "")
-		if response.Status != agentic.StatusToolCall {
+		choice := response.Choices[0]
+		if choice.FinishReason != "tool_calls" {
 			t.Fatalf("iteration %d answered with %q; the scenario is supposed to keep going forever",
-				iteration, response.Status)
+				iteration, choice.FinishReason)
 		}
-		if len(response.Message.ToolCalls) != 1 {
-			t.Fatalf("iteration %d produced %d tool calls", iteration, len(response.Message.ToolCalls))
+		if len(choice.Message.ToolCalls) != 1 {
+			t.Fatalf("iteration %d produced %d tool calls", iteration, len(choice.Message.ToolCalls))
 		}
-		if name := response.Message.ToolCalls[0].Name; name == spec.Tool.Name {
+		if name := choice.Message.ToolCalls[0].Function.Name; name == spec.Tool.Name {
 			t.Fatalf("iteration %d called the terminal tool %q; this scenario must never terminate",
 				iteration, name)
 		}
@@ -324,29 +347,26 @@ func TestWire_APersonaThatNeverTerminatesIsStoppedOnlyByItsBudget(t *testing.T) 
 
 // ------------------------------------------------- provider-shaped damage
 
-// F18: the framework client substitutes an EMPTY argument map for arguments it
-// cannot parse. So a truncated or malformed exit does not reach the executor as
-// broken text — it reaches it as a call with nothing in it, and the correction
-// has to make sense for that.
+// spec: fiction-adjudication / Injected verdict contract and cache-stable tool schema
 func TestWire_ArgumentsNoEncoderWouldProduceArriveEmptyAndAreRefused(t *testing.T) {
 	stub := serveLocal(t, damagedFixture(t), "malformed-arguments")
 	spec := persona.Adjudicator()
 	h := newVerdictHarness(t)
 
 	response := stub.ask(t, spec, "")
-	if len(response.Message.ToolCalls) != 1 {
-		t.Fatalf("the damaged call produced %d tool calls", len(response.Message.ToolCalls))
+	choice := response.Choices[0]
+	if len(choice.Message.ToolCalls) != 1 {
+		t.Fatalf("the damaged call produced %d tool calls", len(choice.Message.ToolCalls))
 	}
-	if got := len(response.Message.ToolCalls[0].Arguments); got != 0 {
-		t.Fatalf("the client passed %d arguments through; it is documented to substitute an empty map, and "+
-			"the executor's correction depends on that", got)
+	if got := len(modelwire.ParseToolArguments(choice.Message.ToolCalls[0].Function.Arguments)); got != 0 {
+		t.Fatalf("the client passed %d arguments through; malformed JSON must decode to an empty map", got)
 	}
 
 	result, err := dispatch(t, h.executor, spec, "", response)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if result.ErrorKind != agentic.ToolErrorInvalidArgs {
+	if result.ErrorKind != persona.ToolErrorInvalidArgs {
 		t.Fatalf("an empty argument map was answered with %q", result.ErrorKind)
 	}
 	if !strings.Contains(result.Error, "cut off") {
@@ -358,19 +378,13 @@ func TestWire_ArgumentsNoEncoderWouldProduceArriveEmptyAndAreRefused(t *testing.
 	}
 }
 
-// A truncated response loses its tool calls entirely — the client drops them
-// rather than trusting half-written arguments — so a persona whose exit was cut
-// off looks identical to one that never exited, and the iteration budget is
-// again the thing that ends it.
-func TestWire_ATruncatedExitArrivesWithNoToolCallAtAll(t *testing.T) {
+// spec: runtime-composition / Owned bounded persona runner
+func TestWire_ATruncatedExitReportsLengthFinishReason(t *testing.T) {
 	stub := serveLocal(t, damagedFixture(t), "truncated-exit")
 	response := stub.ask(t, persona.Adjudicator(), "")
 
-	if response.Status != agentic.StatusLengthTruncated {
-		t.Fatalf("the response status is %q, want %q", response.Status, agentic.StatusLengthTruncated)
-	}
-	if len(response.Message.ToolCalls) != 0 {
-		t.Fatalf("a truncated response kept %d tool calls", len(response.Message.ToolCalls))
+	if response.Choices[0].FinishReason != "length" {
+		t.Fatalf("the response finish_reason is %q, want length", response.Choices[0].FinishReason)
 	}
 }
 

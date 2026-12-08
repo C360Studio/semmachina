@@ -11,7 +11,6 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
-	"github.com/c360studio/semstreams/agentic"
 	"github.com/nats-io/nats.go"
 
 	"github.com/c360studio/semmachina/internal/content"
@@ -487,7 +486,7 @@ func TestSpawner_UsesThePersistedResumeAttemptAsTaskGeneration(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	var envelope struct {
-		Payload agentic.TaskMessage `json:"payload"`
+		Payload payload.TaskMessage `json:"payload"`
 	}
 	if err := json.Unmarshal(fixture.publisher.payloads[0], &envelope); err != nil {
 		t.Fatalf("decode task: %v", err)
@@ -549,7 +548,7 @@ func TestSpawner_PublishesATaskCarryingTheInjectedIdentity(t *testing.T) {
 	}
 
 	var envelope struct {
-		Payload agentic.TaskMessage `json:"payload"`
+		Payload payload.TaskMessage `json:"payload"`
 	}
 	if err := json.Unmarshal(fixture.publisher.payloads[0], &envelope); err != nil {
 		t.Fatalf("the published task is not a BaseMessage envelope the agentic loop can decode: %v", err)

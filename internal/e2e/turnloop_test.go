@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/model/wire"
+	wire "github.com/c360studio/semmachina/internal/modelwire"
 
 	"github.com/c360studio/semmachina/internal/mockmodel"
 	"github.com/c360studio/semmachina/internal/payload"

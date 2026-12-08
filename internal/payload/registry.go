@@ -9,7 +9,6 @@ import (
 	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semengine/storage/objectstore"
 	// shortcut: mirror core payload registrations into semstreams/payloadregistry for live semstreams processors in boot/testinfra/cmd; remove in #7-#8
-	"github.com/c360studio/semstreams/agentic"
 	legacymsg "github.com/c360studio/semstreams/message"
 	legacypayloadregistry "github.com/c360studio/semstreams/payloadregistry"
 	legacyobj "github.com/c360studio/semstreams/storage/objectstore"
@@ -75,6 +74,21 @@ func payloadSpecs() []payloadSpec {
 			description: "Canonical terminal turn result for the public player protocol",
 			factory:     func() any { return &TurnResult{} },
 		},
+		{
+			domain: Domain, category: CategoryPersonaTask, version: SchemaVersion,
+			description: "Bounded persona task request on the AGENT stream",
+			factory:     func() any { return &TaskMessage{} },
+		},
+		{
+			domain: Domain, category: CategoryLoopFailed, version: SchemaVersion,
+			description: "Terminal persona loop failure or iteration-cap exhaustion event",
+			factory:     func() any { return &LoopFailedEvent{} },
+		},
+		{
+			domain: Domain, category: CategoryModelCall, version: SchemaVersion,
+			description: "Attributable per-call LLM spend event",
+			factory:     func() any { return &ModelCallEvent{} },
+		},
 	}
 }
 
@@ -115,7 +129,6 @@ func RegisterAllPayloads(reg *payloadregistry.Registry) error {
 func RegisterLegacyPayloads(reg *legacypayloadregistry.Registry) error {
 	errs := []error{
 		legacymsg.RegisterPayloads(reg),
-		agentic.RegisterPayloads(reg),
 		legacyobj.RegisterPayloads(reg),
 	}
 	for _, s := range payloadSpecs() {

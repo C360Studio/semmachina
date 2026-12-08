@@ -10,12 +10,9 @@ import (
 
 	semessage "github.com/c360studio/semengine/message"
 	senats "github.com/c360studio/semengine/natsclient"
-	"github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/natsclient"
 	legacypayloadregistry "github.com/c360studio/semstreams/payloadregistry"
-	sspersona "github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/pkg/lifecycle"
-	agentictools "github.com/c360studio/semstreams/processor/agentic-tools"
 	"github.com/c360studio/semstreams/service"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -129,14 +126,17 @@ type Engine struct {
 
 	pkg       *world.Package
 	plan      *world.Plan
-	personas  []sspersona.Persona
+	personas  []persona.Record
 	mechanics []selectedMechanicsDefinition
 	sceneID   string
 	playerID  string
 
 	instantiation campaign.Instantiation
 
-	tools            *agentictools.ExecutorRegistry
+	verdictContract  persona.VerdictContract
+	personaStore     *persona.Store
+	personaRunner    *persona.Runner
+	tools            *persona.ToolRegistry
 	companionExhaust *companion.Executor
 	gatewaySv        *gateway.Gateway
 	listener         net.Listener
@@ -302,6 +302,10 @@ func (e *Engine) Start(ctx context.Context) error {
 // it. Nothing in cmd calls it. A half-run sequence still needs Stop.
 func (e *Engine) StartThrough(ctx context.Context, last StepID) error {
 	if err := e.seq.RunThrough(ctx, last); err != nil {
+		if e.personaRunner != nil {
+			e.personaRunner.Stop()
+			e.personaRunner = nil
+		}
 		e.stopComponents()
 		return err
 	}
@@ -335,6 +339,10 @@ func (e *Engine) Stop() {
 	if e.listener != nil {
 		_ = e.listener.Close()
 		e.listener = nil
+	}
+	if e.personaRunner != nil {
+		e.personaRunner.Stop()
+		e.personaRunner = nil
 	}
 	e.stopComponents()
 	if e.seDurable != nil {
@@ -547,6 +555,12 @@ func (e *Engine) connect(ctx context.Context) error {
 	e.seClient = seClient
 	e.seDurable = graphio.NewDurableConsumer(seClient)
 
+	personaStore, err := persona.NewStore(seClient, e.cfg.WorldNS)
+	if err != nil {
+		return fmt.Errorf("build the world-scoped persona store: %w", err)
+	}
+	e.personaStore = personaStore
+
 	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		return err
@@ -711,7 +725,26 @@ func (e *Engine) ensureActionStream(ctx context.Context) error {
 // off by default and nothing here turns it on; the mode is stated explicitly so
 // enabling it is an edit somebody makes on purpose, next to the reason not to.
 func (e *Engine) startAgenticLoop(ctx context.Context) error {
-	return e.startManager(ctx, "agentic", e.agenticManager)
+	if err := e.startManager(ctx, "agentic", e.agenticManager); err != nil {
+		return err
+	}
+	runner, err := persona.NewRunner(persona.RunnerConfig{
+		Client:        e.seClient,
+		Models:        e.cfg.Models,
+		Decoder:       semessage.NewDecoder(e.cfg.Registry),
+		Tools:         e.tools,
+		Store:         e.personaStore,
+		MaxIterations: maxPersonaIterations(),
+		Logger:        e.log(),
+	})
+	if err != nil {
+		return fmt.Errorf("build persona runner: %w", err)
+	}
+	if err := runner.Start(ctx); err != nil {
+		return fmt.Errorf("start persona runner: %w", err)
+	}
+	e.personaRunner = runner
+	return nil
 }
 
 // maxPersonaIterations is the widest budget any persona declares.
@@ -723,18 +756,6 @@ func maxPersonaIterations() int {
 		}
 	}
 	return widest
-}
-
-// maxPersonaTimeout is the longest per-call timeout any persona declares, plus
-// room for the loop's own bookkeeping around it.
-func maxPersonaTimeout() time.Duration {
-	longest := time.Minute
-	for _, spec := range persona.Specs() {
-		if spec.Timeout > longest {
-			longest = spec.Timeout
-		}
-	}
-	return longest * time.Duration(maxPersonaIterations()+1)
 }
 
 // startRules loads the fixed engine turn-sequencing pack and the selected world
@@ -932,8 +953,12 @@ func (e *Engine) startStages(ctx context.Context) error {
 		return err
 	}
 
+	adjudicatorSpec, err := persona.AdjudicatorWith(e.verdictContract)
+	if err != nil {
+		return err
+	}
 	adjudicator, err := stage.NewSpawner(
-		persona.Adjudicator(), e.recorder, guard, stageProjector, builder, e.seClient,
+		adjudicatorSpec, e.recorder, guard, stageProjector, builder, e.seClient,
 		stage.WithSpawnerLogger(e.log()))
 	if err != nil {
 		return err
@@ -1036,7 +1061,7 @@ func (e *Engine) epistemicScope() (epistemic.Scope, error) {
 // step makes the ordering relative to stage consumers explicit and testable.
 func (e *Engine) startLoopFailures(ctx context.Context) error {
 	watcher, err := stage.NewLoopFailureWatcher(
-		e.seDurable, e.seClient, message.NewDecoder(e.legacyPayloads), e.recorder, e.content,
+		e.seDurable, e.seClient, semessage.NewDecoder(e.cfg.Registry), e.recorder, e.content,
 		stage.WithLoopFailureLogger(e.log()), stage.WithCompanionExhauster(e.companionExhaust))
 	if err != nil {
 		return err
@@ -1165,6 +1190,6 @@ func (e *Engine) startIngress(ctx context.Context) error {
 // writes `model:` or `max_iterations:` is told immediately that those are
 // deployment configuration and not world content, rather than having them
 // silently dropped.
-func decodePersona(data []byte) (*sspersona.Persona, error) {
+func decodePersona(data []byte) (*persona.Record, error) {
 	return world.DecodePersonaRecord(data)
 }

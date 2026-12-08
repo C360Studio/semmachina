@@ -18,9 +18,7 @@ import (
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
 	semerrs "github.com/c360studio/semengine/pkg/errs"
-	"github.com/c360studio/semstreams/agentic"
 	"github.com/c360studio/semstreams/component"
-	legacymsg "github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/processor/rule"
 	legacyvocab "github.com/c360studio/semstreams/vocabulary"
 	"github.com/nats-io/nats.go/jetstream"
@@ -108,7 +106,7 @@ type loop struct {
 	characterID string
 	playerID    string
 
-	spawned chan agentic.TaskMessage
+	spawned chan payload.TaskMessage
 	runs    *runLog
 
 	// verdict is what the persona bridge scripts the adjudicator's exit as. It
@@ -156,7 +154,7 @@ func startLoopWithAccusationGate(t *testing.T, gate *gatedDecisionStore) *loop {
 		sceneID:     composeID(t, namespace, "scene", "gatehouse"),
 		characterID: composeID(t, namespace, "character", "rook"),
 		playerID:    composeID(t, namespace, "player", "one"),
-		spawned:     make(chan agentic.TaskMessage, 8),
+		spawned:     make(chan payload.TaskMessage, 8),
 		runs:        &runLog{counts: map[vocabulary.TurnPhase]int{}},
 	}
 	world.verdict = world.rollingVerdict
@@ -477,7 +475,7 @@ func (l *loop) startStages(t *testing.T, artifacts *content.Store) {
 // the chain completed while both persona stage deliveries silently nak'd.
 func (l *loop) startPersonaBridge(t *testing.T, artifacts *content.Store) {
 	t.Helper()
-	verdict, err := persona.NewVerdictExecutor(artifacts, l.graph)
+	verdict, err := persona.NewVerdictExecutor(persona.DefaultVerdictContract(), artifacts, l.graph)
 	if err != nil {
 		t.Fatalf("NewVerdictExecutor: %v", err)
 	}
@@ -527,7 +525,7 @@ func (l *loop) startPersonaBridge(t *testing.T, artifacts *content.Store) {
 			// genuinely stranded.
 			return nil
 		}
-		call := agentic.ToolCall{ID: task.TaskID, Name: task.Tools[0].Name, Metadata: task.Metadata}
+		call := persona.ToolCall{ID: task.TaskID, Name: task.Tools[0].Name, Metadata: task.Metadata}
 		switch task.Role {
 		case string(persona.RoleAdjudicator):
 			call.Arguments = l.verdict()
@@ -593,12 +591,12 @@ var (
 	heldRoles    atomic.Value
 )
 
-func (l *loop) dropped(task agentic.TaskMessage) bool {
+func (l *loop) dropped(task payload.TaskMessage) bool {
 	roles, _ := droppedRoles.Load().(map[string]bool)
 	return roles[task.Role]
 }
 
-func (l *loop) held(task agentic.TaskMessage) bool {
+func (l *loop) held(task payload.TaskMessage) bool {
 	roles, _ := heldRoles.Load().(map[string]bool)
 	return roles[task.Role]
 }
@@ -633,15 +631,15 @@ func undrop(t *testing.T) {
 	droppedRoles.Store(map[string]bool{})
 }
 
-func decodeTask(data []byte) (agentic.TaskMessage, bool) {
+func decodeTask(data []byte) (payload.TaskMessage, bool) {
 	var envelope struct {
-		Payload agentic.TaskMessage `json:"payload"`
+		Payload payload.TaskMessage `json:"payload"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return agentic.TaskMessage{}, false
+		return payload.TaskMessage{}, false
 	}
 	if len(envelope.Payload.Tools) == 0 {
-		return agentic.TaskMessage{}, false
+		return payload.TaskMessage{}, false
 	}
 	return envelope.Payload, true
 }
@@ -1385,7 +1383,7 @@ func TestTurnLoop_AFailedPersonaLoopEndsTheTurnRatherThanStalling(t *testing.T) 
 
 			_, entityID := world.submit(t, tc.action, "I argue with the door for an hour.")
 
-			var task agentic.TaskMessage
+			var task payload.TaskMessage
 			select {
 			case task = <-world.spawned:
 			case <-time.After(45 * time.Second):
@@ -1403,24 +1401,23 @@ func TestTurnLoop_AFailedPersonaLoopEndsTheTurnRatherThanStalling(t *testing.T) 
 			// production filter and policy; this pins the behaviour.
 			watcher, err := stage.NewLoopFailureWatcher(
 				world.harness.Durable, world.harness.SEClient,
-				legacymsg.NewDecoder(world.harness.Registry), world.recorder, world.content,
+				message.NewDecoder(world.harness.SERegistry), world.recorder, world.content,
 				stage.WithLoopFailureSubject("agent.failed."+loopID),
 				stage.WithLoopFailureConsumerName("test-loop-failures-"+world.namespace),
 			)
 			if err != nil {
 				t.Fatalf("NewLoopFailureWatcher: %v", err)
 			}
-			failure := &agentic.LoopFailedEvent{
+			failure := &payload.LoopFailedEvent{
 				LoopID:     loopID,
 				TaskID:     task.TaskID,
-				Outcome:    agentic.OutcomeFailed,
 				Reason:     tc.reason,
 				Error:      "the loop stopped without exiting through its terminal tool",
 				Role:       task.Role,
 				Iterations: persona.AdjudicatorMaxIterations,
 				Metadata:   task.Metadata,
 			}
-			data, err := json.Marshal(legacymsg.NewBaseMessage(failure.Schema(), failure, "agentic-loop"))
+			data, err := json.Marshal(message.NewBaseMessage(failure.Schema(), failure, persona.RunnerSource))
 			if err != nil {
 				t.Fatalf("encode loop failure: %v", err)
 			}
@@ -1496,7 +1493,7 @@ func awaitSettledConsumer(t *testing.T, client *natsclient.Client, streamName, c
 		"that ran while the message stayed in flight", last)
 }
 
-func drain(tasks chan agentic.TaskMessage) {
+func drain(tasks chan payload.TaskMessage) {
 	for {
 		select {
 		case <-tasks:

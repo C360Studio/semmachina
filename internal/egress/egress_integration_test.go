@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/c360studio/semengine/message"
-	"github.com/c360studio/semstreams/agentic"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/campaign"
@@ -258,7 +257,7 @@ func isEntityReference(object any) bool {
 func (w *egressWorld) buildStages(t *testing.T, instantiation campaign.Instantiation) {
 	t.Helper()
 	var err error
-	if w.verdictTool, err = persona.NewVerdictExecutor(w.content, w.graph); err != nil {
+	if w.verdictTool, err = persona.NewVerdictExecutor(persona.DefaultVerdictContract(), w.content, w.graph); err != nil {
 		t.Fatalf("NewVerdictExecutor: %v", err)
 	}
 	if w.narrationTool, err = persona.NewNarrationExecutor(w.content, w.graph); err != nil {
@@ -413,7 +412,7 @@ func (w *egressWorld) resolvedTurn(
 
 	w.advance(t, turnID, entityID, vocabulary.PhaseInterpreting)
 	w.advance(t, turnID, entityID, vocabulary.PhaseAdjudicating)
-	w.execute(t, w.verdictTool, agentic.ToolCall{
+	w.execute(t, w.verdictTool, persona.ToolCall{
 		ID: "call-" + actionID, Name: persona.VerdictToolName,
 		Arguments: verdict, Metadata: w.metadata(turnID, entityID, actionID, ""),
 	})
@@ -449,7 +448,7 @@ func (w *egressWorld) resolvedTurn(
 		t.Fatalf("record no-active-bond companion stage: %v", err)
 	}
 	w.advance(t, turnID, entityID, vocabulary.PhaseNarrating)
-	w.execute(t, w.narrationTool, agentic.ToolCall{
+	w.execute(t, w.narrationTool, persona.ToolCall{
 		ID: "call-" + actionID, Name: persona.NarrationToolName,
 		Arguments: map[string]any{"prose": "The hinges scream and the gate gives, " + actionID + "."},
 		Metadata:  w.metadata(turnID, entityID, actionID, w.bandOf(t, entityID, rolls)),
@@ -477,8 +476,8 @@ func (w *egressWorld) metadata(
 }
 
 func (w *egressWorld) execute(t *testing.T, tool interface {
-	Execute(ctx context.Context, call agentic.ToolCall) (agentic.ToolResult, error)
-}, call agentic.ToolCall) {
+	Execute(ctx context.Context, call persona.ToolCall) (persona.ToolResult, error)
+}, call persona.ToolCall) {
 	t.Helper()
 	result, err := tool.Execute(t.Context(), call)
 	if err != nil {

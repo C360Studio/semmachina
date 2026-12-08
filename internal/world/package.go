@@ -11,9 +11,9 @@ import (
 	"strings"
 
 	ssvocab "github.com/c360studio/semengine/vocabulary"
-	"github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/processor/rule"
 
+	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
@@ -309,11 +309,11 @@ func checkPersonaRecord(data []byte) error {
 // persona fragments. It strict-decodes the production upstream type, applies
 // its validator, and refuses role-less fragments because upstream treats them
 // as global prompt text rather than as one selected voice.
-func DecodePersonaRecord(data []byte) (*persona.Persona, error) {
+func DecodePersonaRecord(data []byte) (*persona.Record, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 
-	var record persona.Persona
+	var record persona.Record
 	if err := decoder.Decode(&record); err != nil {
 		return nil, err
 	}
@@ -326,7 +326,7 @@ func DecodePersonaRecord(data []byte) (*persona.Persona, error) {
 // ValidatePersonaRecord applies the semantic half of DecodePersonaRecord to an
 // already-decoded record. Boot uses it to validate every owned cached record
 // before the first persistent write.
-func ValidatePersonaRecord(record *persona.Persona) error {
+func ValidatePersonaRecord(record *persona.Record) error {
 	if record == nil {
 		return errors.New("the persona record is nil")
 	}

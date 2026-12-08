@@ -6,9 +6,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/model"
+	"github.com/c360studio/semengine/model"
 
+	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
@@ -135,7 +135,7 @@ type Spec struct {
 	// stage ENTRY and cannot tell "entered" from "finished", and this can.
 	Artifact vocabulary.Predicate
 	// Tool is the persona's single terminal tool — the only thing it may call.
-	Tool agentic.ToolDefinition
+	Tool payload.ToolDefinition
 	// NeedsBand declares that this persona's task carries the committed outcome
 	// band. Only the narrator does: it is voicing a band, and the adjudicator has
 	// not produced one yet.
@@ -146,8 +146,23 @@ type Spec struct {
 	NeedsCompanion bool
 }
 
-// Adjudicator returns the fiction adjudicator's spec.
+// Adjudicator returns the fiction adjudicator's spec built from the default
+// 2d6-pbta/v1 VerdictContract.
 func Adjudicator() Spec {
+	spec, err := AdjudicatorWith(DefaultVerdictContract())
+	if err != nil {
+		panic(err)
+	}
+	return spec
+}
+
+// AdjudicatorWith builds the fiction adjudicator's spec against an explicitly
+// injected VerdictContract.
+func AdjudicatorWith(contract VerdictContract) (Spec, error) {
+	tool, err := VerdictToolDefinition(contract)
+	if err != nil {
+		return Spec{}, err
+	}
 	return Spec{
 		Role:          RoleAdjudicator,
 		Slot:          SlotMid,
@@ -155,8 +170,8 @@ func Adjudicator() Spec {
 		MaxIterations: AdjudicatorMaxIterations,
 		Timeout:       AdjudicatorTimeout,
 		Artifact:      vocabulary.TurnVerdictRef,
-		Tool:          verdictToolDefinition(),
-	}
+		Tool:          tool,
+	}, nil
 }
 
 // Narrator returns the narrator's spec.
@@ -348,19 +363,19 @@ type TaskRequest struct {
 // validated turn ID; appending a suffix would collide with a different valid
 // turn whose ID already ended in that suffix. A redelivery inside one attempt
 // carries the same ID and deduplicates.
-func (s Spec) Task(request TaskRequest) (agentic.TaskMessage, error) {
+func (s Spec) Task(request TaskRequest) (payload.TaskMessage, error) {
 	if err := s.Validate(); err != nil {
-		return agentic.TaskMessage{}, err
+		return payload.TaskMessage{}, err
 	}
 	if err := request.Identity.Validate(); err != nil {
-		return agentic.TaskMessage{}, err
+		return payload.TaskMessage{}, err
 	}
 	if request.ResumeAttempt < 0 {
-		return agentic.TaskMessage{}, fmt.Errorf(
+		return payload.TaskMessage{}, fmt.Errorf(
 			"persona %q was spawned with negative resume attempt %d", s.Role, request.ResumeAttempt)
 	}
 	if request.Prompt == "" {
-		return agentic.TaskMessage{}, fmt.Errorf(
+		return payload.TaskMessage{}, fmt.Errorf(
 			"persona %q was spawned with an empty prompt; the assembled world and the player's action are the "+
 				"entire input, and a persona handed neither would answer from the system prompt alone", s.Role)
 	}
@@ -368,28 +383,28 @@ func (s Spec) Task(request TaskRequest) (agentic.TaskMessage, error) {
 	metadata := request.Identity.metadata()
 	if s.NeedsCase {
 		if request.Identity.CaseID == "" || request.Identity.ActorID == "" {
-			return agentic.TaskMessage{}, fmt.Errorf("persona %q requires injected case_id and actor_id", s.Role)
+			return payload.TaskMessage{}, fmt.Errorf("persona %q requires injected case_id and actor_id", s.Role)
 		}
 	} else if request.Identity.CaseID != "" || request.Identity.ActorID != "" {
-		return agentic.TaskMessage{}, fmt.Errorf("persona %q must not receive private case identity", s.Role)
+		return payload.TaskMessage{}, fmt.Errorf("persona %q must not receive private case identity", s.Role)
 	}
 	if s.NeedsCompanion {
 		if !request.Identity.hasCompanionIdentity() {
-			return agentic.TaskMessage{}, fmt.Errorf("persona %q requires injected companion identity", s.Role)
+			return payload.TaskMessage{}, fmt.Errorf("persona %q requires injected companion identity", s.Role)
 		}
 	} else if request.Identity.hasAnyCompanionIdentity() {
-		return agentic.TaskMessage{}, fmt.Errorf("persona %q must not receive companion identity", s.Role)
+		return payload.TaskMessage{}, fmt.Errorf("persona %q must not receive companion identity", s.Role)
 	}
 	switch {
 	case s.NeedsBand:
 		band, err := vocabulary.ParseOutcomeBand(string(request.Band))
 		if err != nil {
-			return agentic.TaskMessage{}, fmt.Errorf(
+			return payload.TaskMessage{}, fmt.Errorf(
 				"persona %q voices a committed outcome and must be told which one: %w", s.Role, err)
 		}
 		metadata[MetadataKeyBand] = string(band)
 	case request.Band != "":
-		return agentic.TaskMessage{}, fmt.Errorf(
+		return payload.TaskMessage{}, fmt.Errorf(
 			"persona %q was spawned carrying outcome band %q; it runs before any band exists, and a band in "+
 				"its context would be a number the engine had not chosen yet", s.Role, request.Band)
 	}
@@ -399,19 +414,19 @@ func (s Spec) Task(request TaskRequest) (agentic.TaskMessage, error) {
 	if request.ResumeAttempt > 0 {
 		taskID = fmt.Sprintf("%s/%s/resume/%d", s.Role, request.Identity.TurnID, request.ResumeAttempt)
 	}
-	task := agentic.TaskMessage{
+	task := payload.TaskMessage{
 		TaskID:        taskID,
 		Role:          string(s.Role),
 		Model:         s.Capability,
 		Prompt:        request.Prompt,
-		Tools:         []agentic.ToolDefinition{s.Tool},
-		ToolChoice:    &agentic.ToolChoice{Mode: "required"},
+		Tools:         []payload.ToolDefinition{s.Tool},
+		ToolChoice:    &payload.ToolChoice{Mode: "required"},
 		MaxIterations: &budget,
 		Timeout:       s.Timeout.String(),
 		Metadata:      metadata,
 	}
 	if err := task.Validate(); err != nil {
-		return agentic.TaskMessage{}, fmt.Errorf("persona %q task: %w", s.Role, err)
+		return payload.TaskMessage{}, fmt.Errorf("persona %q task: %w", s.Role, err)
 	}
 	return task, nil
 }

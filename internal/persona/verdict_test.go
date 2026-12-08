@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
-
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -75,7 +73,7 @@ func newVerdictHarness(t *testing.T) *verdictHarness {
 	artifacts := newFakeArtifacts(j)
 	store := newFakeGraph(j)
 	store.seedTurn()
-	executor, err := persona.NewVerdictExecutor(artifacts, store,
+	executor, err := persona.NewVerdictExecutor(persona.DefaultVerdictContract(), artifacts, store,
 		persona.WithClock(func() time.Time { return testTime }))
 	if err != nil {
 		t.Fatalf("NewVerdictExecutor: %v", err)
@@ -89,7 +87,7 @@ func newVerdictHarness(t *testing.T) *verdictHarness {
 	}
 }
 
-func (h *verdictHarness) exit(t *testing.T, literal string) (agentic.ToolResult, error) {
+func (h *verdictHarness) exit(t *testing.T, literal string) (persona.ToolResult, error) {
 	t.Helper()
 	return h.executor.Execute(context.Background(),
 		call(persona.VerdictToolName, arguments(t, literal), h.metadata))
@@ -98,16 +96,16 @@ func (h *verdictHarness) exit(t *testing.T, literal string) (agentic.ToolResult,
 // refuses asserts a rejection the model can act on AND that the world is
 // untouched. The second half is the one that matters: a validator that rejects
 // and still writes is a validator that has already lost.
-func (h *verdictHarness) refuses(t *testing.T, literal string, wants ...string) agentic.ToolResult {
+func (h *verdictHarness) refuses(t *testing.T, literal string, wants ...string) persona.ToolResult {
 	t.Helper()
 	result, err := h.exit(t, literal)
 	if err != nil {
 		t.Fatalf("a correctable refusal returned a Go error (%v); the loop would end the turn instead of "+
 			"handing the model its correction", err)
 	}
-	if result.ErrorKind != agentic.ToolErrorInvalidArgs {
+	if result.ErrorKind != persona.ToolErrorInvalidArgs {
 		t.Fatalf("the exit was answered with %q (%s), want %q so the loop feeds the correction back",
-			result.ErrorKind, result.Error, agentic.ToolErrorInvalidArgs)
+			result.ErrorKind, result.Error, persona.ToolErrorInvalidArgs)
 	}
 	if result.StopLoop {
 		t.Fatal("a rejected exit stopped the loop; the model never gets its correction")
@@ -293,7 +291,7 @@ func TestVerdict_WarnsOnlyWhenTheGateDisagreesWithTheMapping(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newVerdictHarness(t)
 			var logged bytes.Buffer
-			executor, err := persona.NewVerdictExecutor(h.artifacts, h.graph,
+			executor, err := persona.NewVerdictExecutor(persona.DefaultVerdictContract(), h.artifacts, h.graph,
 				persona.WithClock(func() time.Time { return testTime }),
 				persona.WithLogger(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{
 					Level: slog.LevelWarn,
@@ -482,9 +480,9 @@ func TestVerdict_TreatsAMissingInjectedIdentityAsAnEngineFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("a spawn with no injected identity was reported as an ordinary tool outcome")
 	}
-	if result.ErrorKind != agentic.ToolErrorInternal {
+	if result.ErrorKind != persona.ToolErrorInternal {
 		t.Fatalf("the failure is %q, want %q — the model cannot correct a spawn",
-			result.ErrorKind, agentic.ToolErrorInternal)
+			result.ErrorKind, persona.ToolErrorInternal)
 	}
 	if h.artifacts.verdictPuts != 0 || h.graph.merges != 0 {
 		t.Fatal("a verdict with no turn to belong to was written somewhere")
@@ -499,8 +497,8 @@ func TestVerdict_ReportsAStoreFailureAsTransientAndWritesNoReference(t *testing.
 	if err == nil {
 		t.Fatal("a store failure was reported as success")
 	}
-	if result.ErrorKind != agentic.ToolErrorNetwork {
-		t.Fatalf("the failure is %q, want %q", result.ErrorKind, agentic.ToolErrorNetwork)
+	if result.ErrorKind != persona.ToolErrorNetwork {
+		t.Fatalf("the failure is %q, want %q", result.ErrorKind, persona.ToolErrorNetwork)
 	}
 	if h.graph.merges != 0 {
 		t.Fatal("the reference was committed for a verdict that was never stored; that is the correctness " +
@@ -516,8 +514,8 @@ func TestVerdict_ReportsAGraphFailureAsTransientAndLeavesTheArtifactOrphaned(t *
 	if err == nil {
 		t.Fatal("a graph failure was reported as success")
 	}
-	if result.ErrorKind != agentic.ToolErrorNetwork {
-		t.Fatalf("the failure is %q, want %q", result.ErrorKind, agentic.ToolErrorNetwork)
+	if result.ErrorKind != persona.ToolErrorNetwork {
+		t.Fatalf("the failure is %q, want %q", result.ErrorKind, persona.ToolErrorNetwork)
 	}
 	// The survivable half of the ordering: the verdict is stored and nothing
 	// points at it, so a retry re-puts identically and commits the reference.
@@ -536,8 +534,8 @@ func TestVerdict_RefusesAToolThatIsNotItsOwn(t *testing.T) {
 	if err == nil {
 		t.Fatal("a foreign tool name was executed")
 	}
-	if result.ErrorKind != agentic.ToolErrorNotFound {
-		t.Fatalf("the failure is %q, want %q", result.ErrorKind, agentic.ToolErrorNotFound)
+	if result.ErrorKind != persona.ToolErrorNotFound {
+		t.Fatalf("the failure is %q, want %q", result.ErrorKind, persona.ToolErrorNotFound)
 	}
 }
 

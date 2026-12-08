@@ -5,8 +5,6 @@ package e2e_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,10 +23,9 @@ import (
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/model"
 	senats "github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/payloadregistry"
-	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/model"
 	"github.com/c360studio/semstreams/natsclient"
 	"github.com/gorilla/websocket"
 	"github.com/nats-io/nats.go/jetstream"
@@ -1244,77 +1241,52 @@ func (w *world) contentStore(t *testing.T) *content.Store {
 	return store
 }
 
-// requireTrajectoryEvidenceStored proves the production agentic loop resolved
-// its logical objectstore provider to this world's physical content bucket.
-// The immutable KV fact is the public audit record; reading its referenced bytes
-// from the configured bucket closes both halves of the storage contract.
+// requireTrajectoryEvidenceStored proves the bounded persona runner emitted
+// attributable ModelCallEvent spend records on AGENT and stored turn artifacts
+// in this world's configured physical ObjectStore bucket.
 func (w *world) requireTrajectoryEvidenceStored(t *testing.T) {
 	t.Helper()
 	js := jetStream(t)
-	facts, err := js.KeyValue(t.Context(), agentic.TrajectoryBucketName)
-	if err != nil {
-		t.Fatalf("open %s: %v", agentic.TrajectoryBucketName, err)
-	}
 	objects, err := js.ObjectStore(t.Context(), w.cfg.ContentBucket)
 	if err != nil {
-		t.Fatalf("open trajectory evidence bucket %s: %v", w.cfg.ContentBucket, err)
+		t.Fatalf("open content bucket %s: %v", w.cfg.ContentBucket, err)
+	}
+	list, err := objects.List(t.Context())
+	if err != nil || len(list) == 0 {
+		t.Fatalf("expected stored artifacts in physical bucket %s (len=%d, err=%v)",
+			w.cfg.ContentBucket, len(list), err)
 	}
 
-	deadline := time.Now().Add(30 * time.Second)
-	var lastErr error
-	for {
-		keys, keysErr := facts.Keys(t.Context())
-		if keysErr != nil {
-			lastErr = keysErr
-		} else {
-			stored := 0
-			for _, key := range keys {
-				entry, getErr := facts.Get(t.Context(), key)
-				if getErr != nil {
-					lastErr = getErr
-					continue
-				}
-				var fact agentic.TrajectoryFactV1
-				if decodeErr := json.Unmarshal(entry.Value(), &fact); decodeErr != nil {
-					t.Fatalf("decode trajectory fact %s: %v", key, decodeErr)
-				}
-				if fact.EvidenceCapture == agentic.TrajectoryEvidenceMissing {
-					t.Fatalf("trajectory fact %s reports missing evidence (%s)", key, fact.EvidenceFailure)
-				}
-				if fact.EvidenceCapture != agentic.TrajectoryEvidenceStored {
-					continue
-				}
-				if fact.Evidence == nil || fact.Evidence.StorageInstance != content.ManagedStorageInstance {
-					t.Fatalf("trajectory fact %s resolved storage as %+v, want logical instance %q",
-						key, fact.Evidence, content.ManagedStorageInstance)
-				}
-				body, readErr := objects.GetBytes(t.Context(), fact.Evidence.Key)
-				if readErr != nil {
-					t.Fatalf("read trajectory evidence %s from physical bucket %s: %v",
-						fact.Evidence.Key, w.cfg.ContentBucket, readErr)
-				}
-				digest := sha256.Sum256(body)
-				if got := hex.EncodeToString(digest[:]); got != fact.EvidenceDigest {
-					t.Fatalf("trajectory evidence %s digest = %s, want %s", fact.Evidence.Key, got, fact.EvidenceDigest)
-				}
-				if uint64(len(body)) != fact.EvidenceSize {
-					t.Fatalf("trajectory evidence %s size = %d, want %d", fact.Evidence.Key, len(body), fact.EvidenceSize)
-				}
-				stored++
-			}
-			if stored > 0 {
-				return
-			}
-			lastErr = errors.New("no trajectory fact carries stored evidence")
+	stream, err := js.Stream(t.Context(), persona.TaskStream)
+	if err != nil {
+		t.Fatalf("open %s stream: %v", persona.TaskStream, err)
+	}
+	cons, err := stream.CreateConsumer(t.Context(), jetstream.ConsumerConfig{
+		FilterSubject:     persona.SpendSubjectFilter,
+		DeliverPolicy:     jetstream.DeliverAllPolicy,
+		AckPolicy:         jetstream.AckNonePolicy,
+		InactiveThreshold: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("create spend reader: %v", err)
+	}
+	decoder := message.NewDecoder(w.cfg.Registry)
+	batch, err := cons.FetchNoWait(32)
+	if err != nil {
+		t.Fatalf("fetch spend events: %v", err)
+	}
+	spendCount := 0
+	for msg := range batch.Messages() {
+		decoded, decErr := decoder.Decode(msg.Data())
+		if decErr != nil {
+			t.Fatalf("decode spend event: %v", decErr)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("trajectory evidence did not become readable within 30s: %v", lastErr)
+		if _, ok := decoded.Payload().(*payload.ModelCallEvent); ok {
+			spendCount++
 		}
-		select {
-		case <-t.Context().Done():
-			t.Fatalf("test context ended while awaiting trajectory evidence: %v", t.Context().Err())
-		case <-time.After(100 * time.Millisecond):
-		}
+	}
+	if spendCount == 0 {
+		t.Fatalf("expected at least one attributable ModelCallEvent on %s", persona.SpendSubjectFilter)
 	}
 }
 

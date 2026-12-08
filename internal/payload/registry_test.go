@@ -37,6 +37,9 @@ func roundTripCases() []roundTripCase {
 		// A complete turn carries no failure reason; the failed shape has its own
 		// round-trip in turnresult_test.go, where its rules are.
 		{name: "turn_result", payload: validTurnResult(), exempt: []string{"FailureReason"}},
+		{name: "persona_task", payload: validTaskMessage()},
+		{name: "loop_failed", payload: validLoopFailedEvent()},
+		{name: "model_call", payload: validModelCallEvent()},
 	}
 }
 

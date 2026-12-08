@@ -22,12 +22,9 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	senats "github.com/c360studio/semengine/natsclient"
-	"github.com/c360studio/semstreams/agentic"
 	legacygraph "github.com/c360studio/semstreams/graph"
 	"github.com/c360studio/semstreams/graph/readiness"
-	legacymsg "github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/natsclient"
-	sspersona "github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/pkg/lifecycle"
 	"github.com/gorilla/websocket"
 	"github.com/nats-io/nats.go/jetstream"
@@ -633,8 +630,8 @@ func queueRestartProofFailure(
 ) {
 	t.Helper()
 	loopID := "loop-" + taskID
-	failure := &agentic.LoopFailedEvent{
-		LoopID: loopID, TaskID: taskID, Outcome: agentic.OutcomeFailed,
+	failure := &payload.LoopFailedEvent{
+		LoopID: loopID, TaskID: taskID,
 		Reason: "handler_error", Error: "the pre-restart loop stopped",
 		Role: string(persona.RoleAdjudicator), Iterations: 1,
 		Metadata: map[string]any{
@@ -644,7 +641,7 @@ func queueRestartProofFailure(
 			persona.MetadataKeySceneID:      engine.SceneID(),
 		},
 	}
-	failureData, err := json.Marshal(legacymsg.NewBaseMessage(failure.Schema(), failure, "agentic-loop"))
+	failureData, err := json.Marshal(message.NewBaseMessage(failure.Schema(), failure, persona.RunnerSource))
 	if err != nil {
 		t.Fatalf("encode queued loop failure: %v", err)
 	}
@@ -731,7 +728,7 @@ func countStoredTask(
 			t.Fatalf("read AGENT sequence %d: %v", seq, getErr)
 		}
 		var envelope struct {
-			Payload agentic.TaskMessage `json:"payload"`
+			Payload payload.TaskMessage `json:"payload"`
 		}
 		if json.Unmarshal(raw.Data, &envelope) == nil && envelope.Payload.TaskID == taskID {
 			publishedTasks++
@@ -960,17 +957,19 @@ func TestBoot_ExperienceProvenanceFailuresPrecedePersonaSeedingAndRules(t *testi
 				t.Fatalf("boot error = %v, want %v", err, tc.wantError)
 			}
 
-			manager, managerErr := sspersona.NewManager(requireBroker(t).Client)
-			if managerErr != nil {
-				t.Fatalf("open PERSONAS after refused boot: %v", managerErr)
+			pStore, storeErr := persona.NewStore(requireSEClient(t), cfg.WorldNS)
+			if storeErr != nil {
+				t.Fatalf("open world persona store after refused boot: %v", storeErr)
 			}
-			stored, listErr := manager.List(t.Context())
-			if listErr != nil {
-				t.Fatalf("list PERSONAS after refused boot: %v", listErr)
-			}
-			for _, id := range []string{adjudicatorID, narratorID} {
-				if stored[id] != nil {
-					t.Errorf("persona %q was seeded before the world provenance gate passed", id)
+			for _, role := range []persona.Role{persona.RoleAdjudicator, persona.RoleNarrator} {
+				stored, listErr := pStore.ListForRole(t.Context(), role)
+				if listErr != nil {
+					t.Fatalf("list personas after refused boot: %v", listErr)
+				}
+				for _, rec := range stored {
+					if rec.ID == adjudicatorID || rec.ID == narratorID {
+						t.Errorf("persona %q was seeded before the world provenance gate passed", rec.ID)
+					}
 				}
 			}
 			if got := ruleStatusRevision(t); got != ruleRevision {
@@ -1456,9 +1455,9 @@ func TestBoot_ReconcilesTheAgentStreamSubjectsAndRetentionHorizon(t *testing.T) 
 	if err != nil {
 		t.Fatalf("read the repaired AGENT configuration: %v", err)
 	}
-	if !slices.Contains(info.Config.Subjects, persona.ToolExecuteSubjectFilter) {
+	if !slices.Contains(info.Config.Subjects, persona.AgentSubjectFilter) {
 		t.Fatalf("repaired AGENT subjects = %v, still missing %s",
-			info.Config.Subjects, persona.ToolExecuteSubjectFilter)
+			info.Config.Subjects, persona.AgentSubjectFilter)
 	}
 	if info.Config.Duplicates != stage.AgentStreamMaxAge {
 		t.Fatalf("repaired AGENT duplicate window = %v, want retained-task horizon %v",
@@ -1547,109 +1546,14 @@ func noMembershipPackage(t *testing.T) fstest.MapFS {
 // The call is deliberately malformed — this test is about the WIRE, and the
 // terminal tool's own refusal is as good a proof that something executed it as a
 // success would be, without needing a turn or a model.
-func TestBoot_TheToolDispatchLaneAnswers(t *testing.T) {
-	cfg := bootConfig(t)
-	startEngine(t, cfg)
-	client := requireBroker(t)
-	js := jetStream(t)
-
-	stream, err := js.Stream(t.Context(), persona.TaskStream)
-	if err != nil {
-		t.Fatalf("read the %s stream: %v", persona.TaskStream, err)
-	}
-	// Bound BEFORE the publish, and ephemeral so it consumes nothing anybody else
-	// is owed.
-	results, err := stream.CreateConsumer(t.Context(), jetstream.ConsumerConfig{
-		FilterSubject:     "tool.result.*",
-		DeliverPolicy:     jetstream.DeliverNewPolicy,
-		AckPolicy:         jetstream.AckNonePolicy,
-		InactiveThreshold: time.Minute,
-	})
-	if err != nil {
-		t.Fatalf("bind a reader on the tool-result lane: %v", err)
-	}
-
-	call := agentic.ToolCall{
-		ID:        "boot-lane-probe",
-		Name:      persona.VerdictToolName,
-		Arguments: map[string]any{},
-	}
-	body, err := json.Marshal(legacymsg.NewBaseMessage(call.Schema(), &call, "boot-test"))
-	if err != nil {
-		t.Fatalf("encode the tool call: %v", err)
-	}
-	if err := client.Client.PublishToStream(t.Context(), "tool.execute."+persona.VerdictToolName, body); err != nil {
-		t.Fatalf("publish onto the tool-execute lane: %v; the AGENT stream does not capture it", err)
-	}
-
-	batch, err := results.Fetch(1, jetstream.FetchMaxWait(30*time.Second))
-	if err != nil {
-		t.Fatalf("read the tool-result lane: %v", err)
-	}
-	var answer struct {
-		Payload agentic.ToolResult `json:"payload"`
-	}
-	answered := false
-	for msg := range batch.Messages() {
-		answered = true
-		if err := json.Unmarshal(msg.Data(), &answer); err != nil {
-			t.Fatalf("decode the tool result (%s): %v", msg.Data(), err)
-		}
-	}
-	if err := batch.Error(); err != nil {
-		t.Fatalf("read the tool-result lane: %v", err)
-	}
-	if !answered {
-		t.Fatal("nothing answered on tool.result.* within 30s. The agentic loop publishes every tool call onto " +
-			"tool.execute.* rather than executing it, so an unanswered lane means no tool executor is running — " +
-			"and every persona's terminal exit would be published into silence while the loop burned its budget")
-	}
-
-	// An answer alone is not the claim. A tool executor with no shared registry
-	// answers too — with tool-not-found — so the assertion is that THIS engine's
-	// verdict executor is what ran: the error is its own refusal, naming the
-	// identity metadata the engine injects and never asks the model for.
-	if answer.Payload.Name != persona.VerdictToolName {
-		t.Errorf("the lane answered about tool %q, want %q", answer.Payload.Name, persona.VerdictToolName)
-	}
-	if !strings.Contains(answer.Payload.Error, persona.MetadataKeyTurnID) {
-		t.Errorf("the tool result is %q, which is not this engine's verdict executor refusing a call with no "+
-			"injected identity; a registry the components were never handed answers with tool-not-found, and "+
-			"an engine wired that way advertises both terminal tools and can execute neither",
-			answer.Payload.Error)
-	}
-}
-
-// The lane that reaches the MODEL is wired, and a boot without it refuses rather
-// than parking every turn.
-//
-// # The failure this closes, found end to end
-//
-// The agentic loop does not call an endpoint any more than it executes a tool.
-// deps.ModelRegistry is how it RESOLVES which endpoint a capability means; when it
-// needs a completion it publishes an AgentRequest onto `agent.request.>` and waits
-// on `agent.response.>`. The component in between is agentic-model, and this
-// composition did not run it.
-//
-// Nothing said so. The AGENT stream captures `agent.request.>` under `agent.>`
-// whether or not anything consumes it, so every stream-level check this engine
-// makes passed; both personas resolved their endpoints; the boot looked healthy.
-// What happened was that every turn reached `adjudicating`, published a request
-// nobody answered, and sat there until the loop's own timeout ended it — reported
-// as a cap exhaustion, a code that describes the symptom and hides the cause. It
-// was found by the first test that ran a whole turn.
-//
-// So the check is about CONSUMERS rather than subjects, and this test is in two
-// halves for the reason every gate here is: that it passes on a correct boot
-// proves nothing about whether it can refuse.
-func TestBoot_RefusesAModelRequestLaneNobodyConsumes(t *testing.T) {
+// spec: runtime-composition / Owned bounded persona runner
+func TestBoot_RefusesATaskLaneNobodyConsumes(t *testing.T) {
 	cfg := bootConfig(t)
 	engine := startEngine(t, cfg)
 	js := jetStream(t)
 
-	if !consumerExistsOn(t, js, persona.TaskStream, persona.ModelRequestSubjectFilter) {
-		t.Fatalf("no consumer filters %s after boot; the agentic loop would publish every model request into "+
-			"silence and every turn would end as a cap exhaustion", persona.ModelRequestSubjectFilter)
+	if !consumerExistsOn(t, js, persona.TaskStream, persona.TaskSubjectFilter) {
+		t.Fatalf("no consumer filters %s after boot; persona tasks would sit unconsumed", persona.TaskSubjectFilter)
 	}
 
 	var check func(context.Context) error
@@ -1659,32 +1563,25 @@ func TestBoot_RefusesAModelRequestLaneNobodyConsumes(t *testing.T) {
 		}
 	}
 	if check == nil {
-		t.Fatal("the stages step declares no precondition, so nothing stands between a boot and a composition " +
-			"whose personas can never receive an answer")
+		t.Fatal("the stages step declares no precondition")
 	}
 	if err := check(t.Context()); err != nil {
 		t.Fatalf("the stages precondition refused a correctly composed engine: %v", err)
 	}
 
-	// Take the bridge away. Deleting the consumer is what a composition that never
-	// started agentic-model looks like from the stream, which is the only place
-	// this check can look.
-	consumer := consumerNameOn(t, js, persona.TaskStream, persona.ModelRequestSubjectFilter)
 	stream, err := js.Stream(t.Context(), persona.TaskStream)
 	if err != nil {
 		t.Fatalf("read the %s stream: %v", persona.TaskStream, err)
 	}
-	if err := stream.DeleteConsumer(t.Context(), consumer); err != nil {
-		t.Fatalf("delete the model-request consumer: %v", err)
+	if err := stream.DeleteConsumer(t.Context(), persona.RunnerConsumerName); err != nil {
+		t.Fatalf("delete the persona task consumer: %v", err)
 	}
 
 	err = check(t.Context())
 	if err == nil {
-		t.Fatal("the stages precondition passed with nothing consuming the model-request lane; every persona " +
-			"would publish a request nobody answers, and the turn would end on the loop's timeout as a cap " +
-			"exhaustion rather than as the composition error it is")
+		t.Fatal("the stages precondition passed with nothing consuming the persona task lane")
 	}
-	if !strings.Contains(err.Error(), persona.ModelRequestSubjectFilter) {
+	if !strings.Contains(err.Error(), persona.TaskSubjectFilter) {
 		t.Errorf("the refusal does not name the unconsumed lane: %v", err)
 	}
 }
@@ -1721,36 +1618,44 @@ func consumerNameOn(t *testing.T, js jetstream.JetStream, stream, filter string)
 // back to the framework's own defaults when the bucket is empty — silently, and
 // with a perfectly working turn loop that narrates in nobody's voice. Nothing
 // else in this composition would notice.
+func requireSEClient(t *testing.T) *senats.Client {
+	t.Helper()
+	seClient, err := senats.NewClient(requireBroker(t).URL)
+	if err != nil {
+		t.Fatalf("senats.NewClient: %v", err)
+	}
+	if err := seClient.Connect(t.Context()); err != nil {
+		t.Fatalf("connect SemEngine client: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = seClient.Close(ctx)
+	})
+	return seClient
+}
+
+// spec: runtime-composition / World-scoped persona fragment store
 func TestBoot_SeedsTheWorldsPersonaFragments(t *testing.T) {
 	cfg := bootConfig(t)
 	startEngine(t, cfg)
 
-	manager, err := sspersona.NewManager(requireBroker(t).Client)
+	pStore, err := persona.NewStore(requireSEClient(t), cfg.WorldNS)
 	if err != nil {
-		t.Fatalf("open the persona bucket: %v", err)
+		t.Fatalf("open the world-scoped persona store: %v", err)
 	}
-	stored, err := manager.List(t.Context())
-	if err != nil {
-		t.Fatalf("list personas: %v", err)
-	}
-
-	// The starter world ships one fragment per role, and the ROLE is what the
-	// loop filters by: a fragment whose role does not match the spawned persona's
-	// is text the model never sees.
 	for _, role := range []persona.Role{persona.RoleAdjudicator, persona.RoleNarrator} {
-		found := false
-		for _, record := range stored {
-			if slices.Contains(record.Roles, string(role)) && record.Content != "" {
-				found = true
-			}
+		prompt, listErr := pStore.AssembleSystemPrompt(t.Context(), role)
+		if listErr != nil {
+			t.Fatalf("assemble prompt for %s: %v", role, listErr)
 		}
-		if !found {
-			t.Errorf("the PERSONAS bucket holds no fragment for role %q after boot; the loop would assemble its "+
-				"system prompt from the framework's defaults and this world would have no voice", role)
+		if prompt == "" {
+			t.Errorf("world-scoped bucket %s holds no fragment for role %q after boot", pStore.BucketName(), role)
 		}
 	}
 }
 
+// spec: runtime-composition / World-scoped persona fragment store
 func TestBoot_SeedsOnlySelectedPersonaFragments(t *testing.T) {
 	cfg := bootConfig(t)
 	selectedAdjudicator := "selection-" + cfg.WorldNS + "-adjudicator"
@@ -1767,23 +1672,29 @@ func TestBoot_SeedsOnlySelectedPersonaFragments(t *testing.T) {
 		t.Fatalf("boot through %s: %v", boot.StepPersonas, err)
 	}
 
-	manager, err := sspersona.NewManager(requireBroker(t).Client)
+	pStore, err := persona.NewStore(requireSEClient(t), cfg.WorldNS)
 	if err != nil {
-		t.Fatalf("open the persona bucket: %v", err)
+		t.Fatalf("open the world-scoped persona store: %v", err)
 	}
-	stored, err := manager.List(t.Context())
-	if err != nil {
-		t.Fatalf("list personas: %v", err)
+	stored := map[string]bool{}
+	for _, role := range []persona.Role{persona.RoleAdjudicator, persona.RoleNarrator} {
+		records, listErr := pStore.ListForRole(t.Context(), role)
+		if listErr != nil {
+			t.Fatalf("list personas for %s: %v", role, listErr)
+		}
+		for _, rec := range records {
+			stored[rec.ID] = true
+		}
 	}
 	for _, id := range []string{selectedAdjudicator, selectedNarrator} {
-		if stored[id] == nil {
+		if !stored[id] {
 			t.Errorf("selected persona %q was not seeded", id)
 		}
 	}
-	if stored[unselected] != nil {
+	if stored[unselected] {
 		t.Fatalf("unselected persona %q was seeded from the package-wide inventory", unselected)
 	}
-	if stored[mutated] != nil {
+	if stored[mutated] {
 		t.Fatalf("persona %q replaced the construction-bound selected record", mutated)
 	}
 }

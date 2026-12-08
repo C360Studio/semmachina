@@ -8,7 +8,6 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	semerrs "github.com/c360studio/semengine/pkg/errs"
-	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -109,14 +108,14 @@ func newDecisionExecutor(t *testing.T, projection decisionProjector) (*Executor,
 
 func TestExecutor_UnauthorizedEvidenceIsCorrectableAndWritesNothing(t *testing.T) {
 	executor, store, writer, bondID := newDecisionExecutor(t, decisionProjector{})
-	result, err := executor.Execute(t.Context(), agentic.ToolCall{
+	result, err := executor.Execute(t.Context(), persona.ToolCall{
 		ID: "call-1", Name: persona.CompanionDecisionToolName, Metadata: companionMetadata(t, bondID),
 		Arguments: map[string]any{"kind": "recall", "hint_level": "", "evidence_refs": []any{evidenceID}, "target_ref": ""},
 	})
 	if err != nil {
 		t.Fatalf("correctable refusal returned error: %v", err)
 	}
-	if result.ErrorKind != agentic.ToolErrorInvalidArgs || result.StopLoop {
+	if result.ErrorKind != persona.ToolErrorInvalidArgs || result.StopLoop {
 		t.Fatalf("result = %+v", result)
 	}
 	if store.puts != 0 || writer.merges != 0 {
@@ -126,7 +125,7 @@ func TestExecutor_UnauthorizedEvidenceIsCorrectableAndWritesNothing(t *testing.T
 
 func TestExecutor_InjectsIdentityStoresThenWritesReference(t *testing.T) {
 	executor, store, writer, bondID := newDecisionExecutor(t, decisionProjector{evidence: evidenceID})
-	result, err := executor.Execute(t.Context(), agentic.ToolCall{
+	result, err := executor.Execute(t.Context(), persona.ToolCall{
 		ID: "call-1", Name: persona.CompanionDecisionToolName, Metadata: companionMetadata(t, bondID),
 		Arguments: map[string]any{"kind": "warning", "hint_level": "", "evidence_refs": []any{evidenceID}, "target_ref": locationID},
 	})
@@ -145,11 +144,11 @@ func TestExecutor_CorruptBondIsPermanentAndProjectionOrStorageFaultsAreTransient
 	executor, store, writer, bondID := newDecisionExecutor(t, decisionProjector{
 		err: semerrs.WrapTransient(errors.New("projection unavailable"), "test", "Project", "read graph"),
 	})
-	result, err := executor.Execute(t.Context(), agentic.ToolCall{
+	result, err := executor.Execute(t.Context(), persona.ToolCall{
 		ID: "call-1", Name: persona.CompanionDecisionToolName, Metadata: companionMetadata(t, bondID),
 		Arguments: map[string]any{"kind": "silent", "hint_level": "", "evidence_refs": []any{}, "target_ref": ""},
 	})
-	if err == nil || result.ErrorKind != agentic.ToolErrorNetwork {
+	if err == nil || result.ErrorKind != persona.ToolErrorNetwork {
 		t.Fatalf("projection fault result=%+v err=%v", result, err)
 	}
 	if store.puts != 0 || writer.merges != 0 {
@@ -160,11 +159,11 @@ func TestExecutor_CorruptBondIsPermanentAndProjectionOrStorageFaultsAreTransient
 func TestExecutor_ProjectionIntegrityFailureIsPermanent(t *testing.T) {
 	executor, store, writer, bondID := newDecisionExecutor(t,
 		decisionProjector{err: errors.New("projection carries ambiguous companion bond")})
-	result, err := executor.Execute(t.Context(), agentic.ToolCall{
+	result, err := executor.Execute(t.Context(), persona.ToolCall{
 		ID: "call-1", Name: persona.CompanionDecisionToolName, Metadata: companionMetadata(t, bondID),
 		Arguments: map[string]any{"kind": "silent", "hint_level": "", "evidence_refs": []any{}, "target_ref": ""},
 	})
-	if err == nil || result.ErrorKind != agentic.ToolErrorInternal {
+	if err == nil || result.ErrorKind != persona.ToolErrorInternal {
 		t.Fatalf("projection integrity result=%+v err=%v", result, err)
 	}
 	if store.puts != 0 || writer.merges != 0 {
@@ -175,11 +174,11 @@ func TestExecutor_ProjectionIntegrityFailureIsPermanent(t *testing.T) {
 func TestExecutor_ResidentDecisionCorruptionIsPermanent(t *testing.T) {
 	executor, store, writer, bondID := newDecisionExecutor(t, decisionProjector{})
 	store.err = content.ErrArtifactCorrupt
-	result, err := executor.Execute(t.Context(), agentic.ToolCall{
+	result, err := executor.Execute(t.Context(), persona.ToolCall{
 		ID: "call-1", Name: persona.CompanionDecisionToolName, Metadata: companionMetadata(t, bondID),
 		Arguments: map[string]any{"kind": "silent", "hint_level": "", "evidence_refs": []any{}, "target_ref": ""},
 	})
-	if err == nil || result.ErrorKind != agentic.ToolErrorInternal || writer.merges != 0 {
+	if err == nil || result.ErrorKind != persona.ToolErrorInternal || writer.merges != 0 {
 		t.Fatalf("resident corruption result=%+v err=%v merges=%d", result, err, writer.merges)
 	}
 }

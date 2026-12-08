@@ -10,9 +10,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/payloadregistry"
-	"github.com/c360studio/semstreams/model"
-	sspersona "github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/pkg/projection"
 	"github.com/c360studio/semstreams/processor/rule"
 
@@ -495,7 +494,7 @@ func TestValidateCachedPersonas_RejectsEveryRecordBeforePersistence(t *testing.T
 	plan := &world.Plan{Experience: world.ResolvedExperience{
 		PersonaFiles: []string{"personas/valid.json", "personas/invalid.json"},
 	}}
-	records := []sspersona.Persona{
+	records := []enginepersona.Record{
 		{ID: "valid", Roles: []string{"narrator"}, Content: "Narrate."},
 		{ID: "invalid", Content: "Global prompt injection."},
 	}

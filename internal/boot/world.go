@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/c360studio/semengine/graph"
-	sspersona "github.com/c360studio/semstreams/persona"
 
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/graphio"
+	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 	"github.com/c360studio/semmachina/internal/world"
 )
@@ -454,18 +454,23 @@ func (e *Engine) seedPersonas(ctx context.Context) error {
 	if err := validateCachedPersonas(e.plan, e.personas); err != nil {
 		return err
 	}
-	manager, err := sspersona.NewManager(e.client)
-	if err != nil {
-		return fmt.Errorf("open the persona bucket: %w", err)
+	store := e.personaStore
+	if store == nil {
+		var err error
+		store, err = persona.NewStore(e.seClient, e.cfg.WorldNS)
+		if err != nil {
+			return fmt.Errorf("open the world-scoped persona store: %w", err)
+		}
+		e.personaStore = store
 	}
 	for index := range e.personas {
 		record := &e.personas[index]
-		if err := manager.Upsert(ctx, record); err != nil {
+		if err := store.Upsert(ctx, record); err != nil {
 			name := e.plan.Experience.PersonaFiles[index]
 			return fmt.Errorf("seed persona record %s: %w", name, err)
 		}
 		name := e.plan.Experience.PersonaFiles[index]
-		e.log().Info("seeded a world persona fragment", "file", name, "id", record.ID, "roles", record.Roles)
+		e.log().Info("seeded a world persona fragment", "bucket", store.BucketName(), "file", name, "id", record.ID, "roles", record.Roles)
 	}
 	return nil
 }

@@ -11,14 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/component"
-	// shortcut: semstreams/agentic LoopFailedEvent decodes via semstreams/message until #6
+	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/payloadregistry"
-	agenticloop "github.com/c360studio/semstreams/processor/agentic-loop"
-	agentictools "github.com/c360studio/semstreams/processor/agentic-tools"
+	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/content"
@@ -68,7 +63,7 @@ func (f *fakeDetails) PutFailureDetail(
 func capDecoder(t *testing.T) *message.Decoder {
 	t.Helper()
 	registry := payloadregistry.New()
-	if err := payload.RegisterLegacyPayloads(registry); err != nil {
+	if err := payload.RegisterAllPayloads(registry); err != nil {
 		t.Fatalf("register legacy payloads: %v", err)
 	}
 	return message.NewDecoder(registry)
@@ -76,10 +71,9 @@ func capDecoder(t *testing.T) *message.Decoder {
 
 func loopFailure(t *testing.T, reason string, metadata map[string]any) []byte {
 	t.Helper()
-	event := &agentic.LoopFailedEvent{
+	event := &payload.LoopFailedEvent{
 		LoopID:     "loop-1",
 		TaskID:     "adjudicator-" + testTurnID,
-		Outcome:    agentic.OutcomeFailed,
 		Reason:     reason,
 		Error:      "max iterations (3) reached",
 		Role:       string(persona.RoleAdjudicator),
@@ -285,8 +279,8 @@ func TestLoopFailureWatcher_RefusesALoopClaimingARoleThisEngineDoesNotRun(t *tes
 	failer := &fakeFailer{}
 	watcher := newLoopFailureWatcher(t, failer, &fakeDetails{})
 
-	event := &agentic.LoopFailedEvent{
-		LoopID: "loop-1", TaskID: "chronicler-" + testTurnID, Outcome: agentic.OutcomeFailed,
+	event := &payload.LoopFailedEvent{
+		LoopID: "loop-1", TaskID: "chronicler-" + testTurnID,
 		Reason: stage.ReasonMaxIterations, Role: "chronicler", Iterations: 3, Metadata: engineMetadata(),
 	}
 	data, err := json.Marshal(message.NewBaseMessage(event.Schema(), event, "agentic-loop"))
@@ -313,10 +307,12 @@ func TestLoopFailureWatcher_IgnoresAMessageThatIsNotALoopFailure(t *testing.T) {
 	failer := &fakeFailer{}
 	watcher := newLoopFailureWatcher(t, failer, &fakeDetails{})
 
-	created := &agentic.LoopCreatedEvent{
+	other := &payload.ModelCallEvent{
 		LoopID: "loop-1", TaskID: "adjudicator-" + testTurnID, Role: string(persona.RoleAdjudicator),
+		Capability: persona.CapabilityAdjudication, Model: "mock", Iteration: 1, Status: "ok",
+		RecordedAt: time.Now().UTC(),
 	}
-	data, err := json.Marshal(message.NewBaseMessage(created.Schema(), created, "agentic-loop"))
+	data, err := json.Marshal(message.NewBaseMessage(other.Schema(), other, persona.RunnerSource))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -448,45 +444,18 @@ func TestAgentStreamConfig_StatesEveryEvictionLimit(t *testing.T) {
 // It reads BOTH components' own port declarations, in BOTH directions, so
 // upstream adding a lane on this stream fails here rather than at somebody's
 // first live turn.
-func TestAgentStreamConfig_CapturesEveryPortTheAgenticComponentsDeclare(t *testing.T) {
-	declarations := map[string]*component.PortConfig{
-		"agentic-loop":  agenticloop.DefaultConfig().Ports,
-		"agentic-tools": agentictools.DefaultConfig().Ports,
-	}
+// spec: runtime-composition / Owned bounded persona runner
+func TestAgentStreamConfig_CapturesEverySubjectThePersonaRunnerUses(t *testing.T) {
 	subjects := stage.AgentStreamConfig().Subjects
-	checked := 0
-
-	for name, ports := range declarations {
-		if ports == nil {
-			t.Fatalf("%s declares no ports; this test can no longer see what it checks", name)
-		}
-		for _, group := range []struct {
-			direction string
-			ports     []component.PortDefinition
-		}{
-			{"input", ports.Inputs},
-			{"output", ports.Outputs},
-		} {
-			for _, port := range group.ports {
-				stream, ok := port.Config.(component.JetStreamPort)
-				if !ok || stream.StreamName != stage.TaskStream {
-					continue
-				}
-				for _, subject := range stream.Subjects {
-					checked++
-					if streamCaptures(subject, subjects) {
-						continue
-					}
-					t.Errorf("the %s stream's subjects %v do not capture %s's %s port %q (%s); a publish onto an "+
-						"uncaptured subject reaches no consumer and a consumer filtered on one is accepted by the "+
-						"server and never delivered anything — both silent",
-						stage.TaskStream, subjects, name, group.direction, port.Name, subject)
-				}
-			}
-		}
+	required := []string{
+		persona.TaskSubjectFilter,
+		stage.LoopFailedSubject,
+		persona.SpendSubjectFilter,
 	}
-	if checked == 0 {
-		t.Fatalf("no agentic port declares stream %q; this test checked nothing", stage.TaskStream)
+	for _, want := range required {
+		if !streamCaptures(want, subjects) {
+			t.Errorf("the %s stream's subjects %v do not capture %q", stage.TaskStream, subjects, want)
+		}
 	}
 }
 
