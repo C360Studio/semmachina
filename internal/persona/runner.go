@@ -3,7 +3,6 @@ package persona
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,10 +34,6 @@ const (
 	// LoopFailedSubjectPrefix is the subject prefix for terminal loop-failure
 	// events on the AGENT stream (M5).
 	LoopFailedSubjectPrefix = "agent.failed."
-	// RunnerCheckpointBucket is the NATS KV bucket persisting pending spend
-	// events and completed responses across runner restarts so publication
-	// retries never require repeating a paid model call.
-	RunnerCheckpointBucket = "PERSONA_RUNNER_CHECKPOINTS"
 
 	// FailureReasonMaxIterations matches stage.ReasonMaxIterations.
 	FailureReasonMaxIterations = "max_iterations"
@@ -54,29 +49,13 @@ const (
 	defaultRunnerRetryDelay    = 2 * time.Second
 	defaultSpendPublishRetries = 2
 	defaultSpendRetryDelay     = 50 * time.Millisecond
-	checkpointSaveTimeout      = 3 * time.Second
+	recoverySaveTimeout        = 3 * time.Second
 )
-
-type pendingSpend struct {
-	Subject string `json:"subject"`
-	MsgID   string `json:"msg_id"`
-	Data    []byte `json:"data"`
-}
 
 type modelInvocation struct {
 	resp    *modelwire.ChatCompletionResponse
 	spends  []pendingSpend
 	callErr error
-}
-
-type taskCheckpoint struct {
-	Iteration int                               `json:"iteration"`
-	Messages  []modelwire.Message               `json:"messages,omitempty"`
-	Resp      *modelwire.ChatCompletionResponse `json:"resp,omitempty"`
-	CallErr   string                            `json:"call_err,omitempty"`
-	TimedOut  bool                              `json:"timed_out,omitempty"`
-	SpendOnly bool                              `json:"spend_only,omitempty"`
-	Spends    []pendingSpend                    `json:"spends,omitempty"`
 }
 
 // ChatClient is the narrow OpenAI-compatible completion surface the runner
@@ -122,7 +101,9 @@ type Runner struct {
 
 	mu          sync.Mutex
 	handle      interface{ Stop() }
-	checkpoints map[string]*taskCheckpoint
+	recovery    recoveryStore
+	unpersisted map[string]*recoveryRecord
+	beforeSpend func(idx int, msgID string) error
 }
 
 // NewRunner validates cfg and constructs an idle Runner.
@@ -179,7 +160,8 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		logger:        cfg.Logger,
 		now:           cfg.Clock,
 		newClient:     cfg.ModelClientFactory,
-		checkpoints:   make(map[string]*taskCheckpoint),
+		recovery:      &objectRecoveryStore{client: cfg.Client, bucket: RunnerRecoveryBucket},
+		unpersisted:   make(map[string]*recoveryRecord),
 	}, nil
 }
 
@@ -314,6 +296,17 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	}
 	loopID := task.TaskID
 
+	budget := r.effectiveBudget(task)
+	perCallTimeout := parsePerCallTimeout(task.Timeout)
+	spendSubject := SpendSubjectPrefix + sanitizeSubjectToken(task.Role)
+
+	// Non-destructive, fail-closed recovery lookup BEFORE any provider call,
+	// tool execution, or publication.
+	loaded, err := r.loadRecovery(ctx, task, budget)
+	if err != nil {
+		return err
+	}
+
 	systemPrompt, err := r.store.AssembleSystemPrompt(ctx, Role(task.Role))
 	if err != nil {
 		return fmt.Errorf("load persona prompt for %s: %w", task.Role, err)
@@ -321,19 +314,16 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 
 	resolved, epCfg, err := model.ResolveEndpointWithConfig(r.models, task.Model)
 	if err != nil {
-		return r.finishWithFailure(ctx, task, loopID, FailureReasonModelError, 0, err.Error())
+		return r.publishFailure(ctx, task, loopID, FailureReasonModelError, 0, err.Error())
 	}
 	chatClient, err := r.newClient(resolved, epCfg)
 	if err != nil {
-		return r.finishWithFailure(ctx, task, loopID, FailureReasonModelError, 0, err.Error())
+		return r.publishFailure(ctx, task, loopID, FailureReasonModelError, 0, err.Error())
 	}
-
-	budget := r.effectiveBudget(task)
-	perCallTimeout := parsePerCallTimeout(task.Timeout)
 
 	wireTools, allowedTools, err := buildWireTools(task.Tools)
 	if err != nil {
-		return r.finishWithFailure(ctx, task, loopID, FailureReasonToolError, 0, err.Error())
+		return r.publishFailure(ctx, task, loopID, FailureReasonToolError, 0, err.Error())
 	}
 	toolChoice := buildWireToolChoice(task.ToolChoice)
 
@@ -344,16 +334,29 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	messages = append(messages, modelwire.TextMessage("user", task.Prompt))
 
 	startIter := 1
-	var resumed *taskCheckpoint
-	if cp := r.takeCheckpoint(ctx, task.TaskID); cp != nil {
-		if err := r.flushSpends(ctx, &cp.Spends); err != nil {
-			r.saveCheckpoint(ctx, task.TaskID, cp)
+	var activeRecovery *loadedRecovery
+	if loaded != nil {
+		if err := r.flushSpends(ctx, spendSubject, loaded.record.Spends); err != nil {
+			// If this record was retained in memory after an earlier refused write,
+			// retry durable persistence now while keeping it retained on refusal.
+			if loaded.unpersisted {
+				if ver, saveErr := r.persistRecovery(ctx, loaded.record); saveErr == nil {
+					r.clearUnpersisted(task.TaskID)
+					_ = ver
+				} else {
+					return fmt.Errorf("publish pending model spend events: %w; persist recovery record: %w", err, saveErr)
+				}
+			}
 			return fmt.Errorf("publish pending model spend events: %w", err)
 		}
-		if !cp.SpendOnly {
-			startIter = max(cp.Iteration, 1)
-			messages = cp.Messages
-			resumed = cp
+		if loaded.record.SpendOnly {
+			if err := r.retireLoadedRecovery(ctx, task.TaskID, loaded); err != nil {
+				return err
+			}
+		} else {
+			startIter = loaded.record.Iteration
+			messages = cloneMessages(loaded.record.Messages)
+			activeRecovery = loaded
 		}
 	}
 
@@ -367,9 +370,8 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 			resp    *modelwire.ChatCompletionResponse
 			callErr error
 		)
-		if resumed != nil {
-			resp, callErr = resumed.Resp, resumed.reconstructErr()
-			resumed = nil
+		if activeRecovery != nil {
+			resp, callErr = activeRecovery.record.Resp, activeRecovery.record.reconstructErr()
 		} else {
 			inv, buildErr := r.invokeModel(ctx, chatClient, resolved.Model, task, loopID, iteration,
 				perCallTimeout, messages, wireTools, toolChoice)
@@ -377,25 +379,20 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 				return fmt.Errorf("build model spend events: %w", buildErr)
 			}
 			resp, callErr = inv.resp, inv.callErr
-			spends := inv.spends
 			if ctx.Err() != nil {
-				// Parent shutdown/cancellation: persist any observed HTTP attempts
-				// (and completed response if one arrived) before naking so a fresh
-				// runner publishes the spend without repeating a paid request.
-				if len(spends) > 0 {
-					cp := &taskCheckpoint{
-						Iteration: iteration,
-						Messages:  cloneMessages(messages),
-						Resp:      resp,
-						SpendOnly: resp == nil,
-						Spends:    spends,
+				if len(inv.spends) > 0 {
+					rec := newRecoveryRecord(task, iteration, messages, resp, callErr, resp == nil, inv.spends)
+					if err := r.retainRecovery(ctx, rec); err != nil {
+						return fmt.Errorf("%w (persist recovery record: %w)", ctx.Err(), err)
 					}
-					r.saveCheckpoint(ctx, task.TaskID, cp)
 				}
 				return ctx.Err()
 			}
-			if err := r.flushSpends(ctx, &spends); err != nil {
-				r.saveCheckpoint(ctx, task.TaskID, newCheckpoint(iteration, messages, resp, callErr, spends))
+			if err := r.flushSpends(ctx, spendSubject, inv.spends); err != nil {
+				rec := newRecoveryRecord(task, iteration, messages, resp, callErr, false, inv.spends)
+				if saveErr := r.retainRecovery(ctx, rec); saveErr != nil {
+					return fmt.Errorf("publish model spend events: %w; persist recovery record: %w", err, saveErr)
+				}
 				return fmt.Errorf("publish model spend events: %w", err)
 			}
 		}
@@ -406,8 +403,13 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 		if fatalErr != nil {
 			return fatalErr
 		}
+		if activeRecovery != nil {
+			if err := r.retireLoadedRecovery(ctx, task.TaskID, activeRecovery); err != nil {
+				return err
+			}
+			activeRecovery = nil
+		}
 		if done {
-			r.clearCheckpoint(ctx, task.TaskID)
 			return nil
 		}
 		if errMsg != "" {
@@ -419,7 +421,7 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 		lastErr = fmt.Sprintf("persona %s exhausted %d iteration(s) without a valid terminal tool exit",
 			task.Role, budget)
 	}
-	return r.finishWithFailure(ctx, task, loopID, FailureReasonMaxIterations, budget, lastErr)
+	return r.publishFailure(ctx, task, loopID, FailureReasonMaxIterations, budget, lastErr)
 }
 
 func (r *Runner) effectiveBudget(task *payload.TaskMessage) int {
@@ -507,7 +509,7 @@ func (r *Runner) handleIterationOutcome(
 		if errors.Is(callErr, context.DeadlineExceeded) {
 			reason = FailureReasonTimeout
 		}
-		if err := r.finishWithFailure(ctx, task, loopID, reason, iteration, callErr.Error()); err != nil {
+		if err := r.publishFailure(ctx, task, loopID, reason, iteration, callErr.Error()); err != nil {
 			return false, "", err
 		}
 		return true, "", nil
@@ -586,7 +588,7 @@ func (r *Runner) dispatchToolCalls(
 		if errText == "" && execErr != nil {
 			errText = execErr.Error()
 		}
-		if err := r.finishWithFailure(ctx, task, loopID, FailureReasonToolError, iteration, errText); err != nil {
+		if err := r.publishFailure(ctx, task, loopID, FailureReasonToolError, iteration, errText); err != nil {
 			return false, "", err
 		}
 		return true, "", nil
@@ -600,7 +602,6 @@ func (r *Runner) buildSpendEvents(
 	iteration int,
 	attempts []modelwire.AttemptRecord,
 ) ([]pendingSpend, error) {
-	subject := SpendSubjectPrefix + sanitizeSubjectToken(task.Role)
 	out := make([]pendingSpend, 0, len(attempts))
 	for i, att := range attempts {
 		attemptNum := att.Attempt
@@ -632,9 +633,8 @@ func (r *Runner) buildSpendEvents(
 				task.TaskID, iteration, attemptNum, err)
 		}
 		out = append(out, pendingSpend{
-			Subject: subject,
-			MsgID:   newSpendMsgID(loopID, iteration, attemptNum),
-			Data:    data,
+			MsgID: newSpendMsgID(loopID, iteration, attemptNum),
+			Data:  data,
 		})
 	}
 	return out, nil
@@ -669,18 +669,21 @@ func newSpendMsgID(loopID string, iteration, attempt int) string {
 	return fmt.Sprintf("spend/%s/iter-%d/attempt-%d/%s", loopID, iteration, attempt, hex.EncodeToString(nonce[:]))
 }
 
-func (r *Runner) flushSpends(ctx context.Context, spends *[]pendingSpend) error {
-	for len(*spends) > 0 {
-		sp := (*spends)[0]
-		if err := r.publishSpendWithRetry(ctx, sp); err != nil {
+func (r *Runner) flushSpends(ctx context.Context, subject string, spends []pendingSpend) error {
+	for i, sp := range spends {
+		if r.beforeSpend != nil {
+			if err := r.beforeSpend(i, sp.MsgID); err != nil {
+				return err
+			}
+		}
+		if err := r.publishSpendWithRetry(ctx, subject, sp); err != nil {
 			return err
 		}
-		*spends = (*spends)[1:]
 	}
 	return nil
 }
 
-func (r *Runner) publishSpendWithRetry(ctx context.Context, sp pendingSpend) error {
+func (r *Runner) publishSpendWithRetry(ctx context.Context, subject string, sp pendingSpend) error {
 	var lastErr error
 	for attempt := 0; attempt <= defaultSpendPublishRetries; attempt++ {
 		if attempt > 0 {
@@ -692,7 +695,7 @@ func (r *Runner) publishSpendWithRetry(ctx context.Context, sp pendingSpend) err
 			case <-timer.C:
 			}
 		}
-		err := r.client.PublishToStreamWithMsgID(ctx, sp.Subject, sp.Data, sp.MsgID)
+		err := r.client.PublishToStreamWithMsgID(ctx, subject, sp.Data, sp.MsgID)
 		if err == nil {
 			return nil
 		}
@@ -701,128 +704,77 @@ func (r *Runner) publishSpendWithRetry(ctx context.Context, sp pendingSpend) err
 	return lastErr
 }
 
-func newCheckpoint(
-	iteration int,
-	messages []modelwire.Message,
-	resp *modelwire.ChatCompletionResponse,
-	callErr error,
-	spends []pendingSpend,
-) *taskCheckpoint {
-	cp := &taskCheckpoint{
-		Iteration: iteration,
-		Messages:  cloneMessages(messages),
-		Resp:      resp,
-		Spends:    spends,
+func (r *Runner) loadRecovery(ctx context.Context, task *payload.TaskMessage, budget int) (*loadedRecovery, error) {
+	r.mu.Lock()
+	mem := r.unpersisted[task.TaskID]
+	r.mu.Unlock()
+	if mem != nil {
+		if err := validateRecoveryRecord(mem, task, budget, r.decoder); err != nil {
+			return nil, fmt.Errorf("validate retained recovery record for %s: %w", task.TaskID, err)
+		}
+		return &loadedRecovery{record: mem, unpersisted: true}, nil
 	}
-	if callErr != nil {
-		cp.CallErr = callErr.Error()
-		cp.TimedOut = errors.Is(callErr, context.DeadlineExceeded)
+
+	data, version, found, err := r.recovery.Load(ctx, task.TaskID)
+	if err != nil {
+		return nil, err
 	}
-	return cp
+	if !found {
+		return nil, nil
+	}
+	rec, err := decodeAndValidateRecovery(data, task, budget, r.decoder)
+	if err != nil {
+		return nil, fmt.Errorf("invalid recovery record for %s (preserved intact): %w", task.TaskID, err)
+	}
+	return &loadedRecovery{record: rec, version: version}, nil
 }
 
-func (cp *taskCheckpoint) reconstructErr() error {
-	if cp.CallErr == "" {
+func (r *Runner) persistRecovery(ctx context.Context, rec *recoveryRecord) (string, error) {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return "", fmt.Errorf("marshal recovery record for %s: %w", rec.TaskID, err)
+	}
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoverySaveTimeout)
+	defer cancel()
+	return r.recovery.Save(saveCtx, rec.TaskID, data)
+}
+
+func (r *Runner) retainRecovery(ctx context.Context, rec *recoveryRecord) error {
+	if _, err := r.persistRecovery(ctx, rec); err != nil {
+		// Retain in memory until durable storage confirms persistence or
+		// spend publication succeeds on retry.
+		r.mu.Lock()
+		r.unpersisted[rec.TaskID] = rec
+		r.mu.Unlock()
+		return err
+	}
+	r.clearUnpersisted(rec.TaskID)
+	return nil
+}
+
+func (r *Runner) clearUnpersisted(taskID string) {
+	r.mu.Lock()
+	delete(r.unpersisted, taskID)
+	r.mu.Unlock()
+}
+
+func (r *Runner) retireLoadedRecovery(ctx context.Context, taskID string, loaded *loadedRecovery) error {
+	if loaded == nil {
 		return nil
 	}
-	if cp.TimedOut {
-		return fmt.Errorf("%s: %w", cp.CallErr, context.DeadlineExceeded)
-	}
-	return errors.New(cp.CallErr)
-}
-
-func checkpointKey(taskID string) string {
-	sum := sha256.Sum256([]byte(taskID))
-	return hex.EncodeToString(sum[:])
-}
-
-func (r *Runner) openCheckpointBucket(ctx context.Context) (jetstream.KeyValue, error) {
-	return r.client.CreateKeyValueBucket(ctx, jetstream.KeyValueConfig{
-		Bucket:      RunnerCheckpointBucket,
-		Description: "Pending persona runner spend and response checkpoints",
-		History:     1,
-	})
-}
-
-func (r *Runner) saveCheckpoint(ctx context.Context, taskID string, cp *taskCheckpoint) {
-	r.mu.Lock()
-	r.checkpoints[taskID] = cp
-	r.mu.Unlock()
-
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkpointSaveTimeout)
-	defer cancel()
-	bucket, err := r.openCheckpointBucket(saveCtx)
-	if err != nil {
-		r.logger.Warn("open persona checkpoint bucket failed", "task_id", taskID, "error", err)
-		return
-	}
-	data, err := json.Marshal(cp)
-	if err != nil {
-		r.logger.Warn("marshal persona checkpoint failed", "task_id", taskID, "error", err)
-		return
-	}
-	if _, err := bucket.Put(saveCtx, checkpointKey(taskID), data); err != nil {
-		r.logger.Warn("persist persona checkpoint failed", "task_id", taskID, "error", err)
-	}
-}
-
-func (r *Runner) takeCheckpoint(ctx context.Context, taskID string) *taskCheckpoint {
-	r.mu.Lock()
-	cp := r.checkpoints[taskID]
-	delete(r.checkpoints, taskID)
-	r.mu.Unlock()
-
-	bucket, err := r.client.GetKeyValueBucket(ctx, RunnerCheckpointBucket)
-	if err != nil {
-		return cp
-	}
-	key := checkpointKey(taskID)
-	entry, err := bucket.Get(ctx, key)
-	if err != nil {
-		return cp
-	}
-	_ = bucket.Delete(ctx, key)
-	if cp != nil {
-		return cp
-	}
-	var loaded taskCheckpoint
-	if err := json.Unmarshal(entry.Value(), &loaded); err != nil {
-		r.logger.Warn("decode persona checkpoint failed", "task_id", taskID, "error", err)
+	if loaded.unpersisted {
+		r.clearUnpersisted(taskID)
 		return nil
 	}
-	return &loaded
-}
-
-func (r *Runner) clearCheckpoint(ctx context.Context, taskID string) {
-	r.mu.Lock()
-	delete(r.checkpoints, taskID)
-	r.mu.Unlock()
-
-	clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkpointSaveTimeout)
+	retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoverySaveTimeout)
 	defer cancel()
-	if bucket, err := r.client.GetKeyValueBucket(clearCtx, RunnerCheckpointBucket); err == nil {
-		_ = bucket.Delete(clearCtx, checkpointKey(taskID))
-	}
+	return r.recovery.Retire(retireCtx, taskID, loaded.version)
 }
 
 func cloneMessages(in []modelwire.Message) []modelwire.Message {
 	out := make([]modelwire.Message, len(in))
 	copy(out, in)
 	return out
-}
-
-func (r *Runner) finishWithFailure(
-	ctx context.Context,
-	task *payload.TaskMessage,
-	loopID, reason string,
-	iterations int,
-	errText string,
-) error {
-	if err := r.publishFailure(ctx, task, loopID, reason, iterations, errText); err != nil {
-		return err
-	}
-	r.clearCheckpoint(ctx, task.TaskID)
-	return nil
 }
 
 func (r *Runner) publishFailure(

@@ -6,6 +6,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/payloadregistry"
+
 	"github.com/c360studio/semmachina/internal/modelwire"
 	"github.com/c360studio/semmachina/internal/payload"
 )
@@ -74,4 +77,85 @@ func TestSpendEventSanitizationAndUniqueMsgID(t *testing.T) {
 	if ev.Status != "usage_invalid" || ev.Error == "" || ev.TotalTokens != 0 {
 		t.Fatalf("sanitized event = %+v, want status=usage_invalid with zeroed tokens and non-empty error", ev)
 	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestDecodeAndValidateRecovery_RejectsCorruptIncompleteAndMismatchedRecords(t *testing.T) {
+	reg := payloadregistry.New()
+	if err := payload.RegisterAllPayloads(reg); err != nil {
+		t.Fatalf("RegisterAllPayloads: %v", err)
+	}
+	decoder := message.NewDecoder(reg)
+
+	budget := 3
+	task := &payload.TaskMessage{
+		TaskID:        "adjudicator-turn-1",
+		Role:          string(RoleAdjudicator),
+		Model:         CapabilityAdjudication,
+		Prompt:        "Rook acts.",
+		Tools:         []payload.ToolDefinition{Adjudicator().Tool},
+		MaxIterations: &budget,
+	}
+
+	validSpend := &payload.ModelCallEvent{
+		LoopID: task.TaskID, TaskID: task.TaskID, Role: task.Role,
+		Capability: task.Model, Model: "m", Iteration: 1, Attempt: 1,
+		Status: "ok", RecordedAt: time.Now().UTC(),
+	}
+	spendJSON, err := validSpend.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal spend: %v", err)
+	}
+	_ = spendJSON
+	baseSpend, err := message.NewBaseMessage(validSpend.Schema(), validSpend, RunnerSource).MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal base spend: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"malformed json", `{not-json`},
+		{"unknown field", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"spends":[],"extra":true}`},
+		{"empty choices on completion", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"resp":{"choices":[]},"spends":[{"msg_id":"m1","data":"` + encodeBase64ForTest(baseSpend) + `"}]}`},
+		{"mismatched role", `{"task_id":"adjudicator-turn-1","role":"narrator","iteration":1,"spend_only":true,"spends":[{"msg_id":"m1","data":"` + encodeBase64ForTest(baseSpend) + `"}]}`},
+		{"zero spends", `{"task_id":"adjudicator-turn-1","role":"adjudicator","iteration":1,"spend_only":true,"spends":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := decodeAndValidateRecovery([]byte(tc.raw), task, budget, decoder); err == nil {
+				t.Fatalf("expected decodeAndValidateRecovery to reject %s", tc.name)
+			}
+		})
+	}
+}
+
+func encodeBase64ForTest(b []byte) string {
+	const enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	var out strings.Builder
+	for i := 0; i < len(b); i += 3 {
+		var n uint32
+		rem := len(b) - i
+		n |= uint32(b[i]) << 16
+		if rem > 1 {
+			n |= uint32(b[i+1]) << 8
+		}
+		if rem > 2 {
+			n |= uint32(b[i+2])
+		}
+		out.WriteByte(enc[(n>>18)&63])
+		out.WriteByte(enc[(n>>12)&63])
+		if rem > 1 {
+			out.WriteByte(enc[(n>>6)&63])
+		} else {
+			out.WriteByte('=')
+		}
+		if rem > 2 {
+			out.WriteByte(enc[n&63])
+		} else {
+			out.WriteByte('=')
+		}
+	}
+	return out.String()
 }
