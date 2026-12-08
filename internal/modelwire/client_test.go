@@ -293,3 +293,105 @@ func TestClient_AppliesConfiguredEndpointGenerationSettings(t *testing.T) {
 		t.Fatalf("override max_tokens = %v, want 512", captured[1]["max_tokens"])
 	}
 }
+
+// spec: runtime-composition / Owned model wire client
+func TestClient_DecodesUsageIndependentlyOfChoices(t *testing.T) {
+	cases := []struct {
+		name         string
+		body         string
+		wantDecode   bool
+		wantUsageErr bool
+		wantUsage    *modelwire.Usage
+	}{
+		{
+			name:         "string counter preserves choices and flags usage error",
+			body:         `{"id":"str","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":"bad"}}`,
+			wantUsageErr: true,
+		},
+		{
+			name:         "null counter field preserves choices and flags usage error",
+			body:         `{"id":"null-field","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":null}}`,
+			wantUsageErr: true,
+		},
+		{
+			name:         "negative counter preserves choices and flags usage error",
+			body:         `{"id":"neg","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":-1}}`,
+			wantUsageErr: true,
+		},
+		{
+			name:         "inconsistent total preserves choices and flags usage error",
+			body:         `{"id":"inconsistent","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":50}}`,
+			wantUsageErr: true,
+		},
+		{
+			name: "omitted usage stays clean",
+			body: `{"id":"omitted","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`,
+		},
+		{
+			name: "top-level null usage stays clean",
+			body: `{"id":"top-null","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":null}`,
+		},
+		{
+			name:      "valid counts decode cleanly",
+			body:      `{"id":"valid","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}`,
+			wantUsage: &modelwire.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120},
+		},
+		{
+			name:       "malformed choices still returns DecodeError",
+			body:       `{"id":"bad-choices","choices":"not-an-array","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`,
+			wantDecode: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			client, err := modelwire.NewClient(
+				&model.ResolvedEndpoint{URL: srv.URL + "/v1", Model: "m"},
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			resp, err := client.ChatCompletion(t.Context(), modelwire.ChatCompletionRequest{
+				Messages: []modelwire.Message{modelwire.TextMessage("user", "hi")},
+			})
+			if tc.wantDecode {
+				var decErr *modelwire.DecodeError
+				if !errors.As(err, &decErr) {
+					t.Fatalf("err = %v, want *modelwire.DecodeError", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(resp.Choices) != 1 || resp.Choices[0].Message == nil {
+				t.Fatalf("choices not preserved: %+v", resp.Choices)
+			}
+			if tc.wantUsageErr {
+				if resp.UsageError == "" || resp.Usage != nil {
+					t.Fatalf("got Usage=%+v UsageError=%q, want nil Usage and non-empty UsageError", resp.Usage, resp.UsageError)
+				}
+				return
+			}
+			if resp.UsageError != "" {
+				t.Fatalf("unexpected UsageError: %q", resp.UsageError)
+			}
+			if tc.wantUsage == nil {
+				if resp.Usage != nil {
+					t.Fatalf("got Usage=%+v, want nil", resp.Usage)
+				}
+				return
+			}
+			if resp.Usage == nil || *resp.Usage != *tc.wantUsage {
+				t.Fatalf("got Usage=%+v, want %+v", resp.Usage, tc.wantUsage)
+			}
+		})
+	}
+}

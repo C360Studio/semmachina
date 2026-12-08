@@ -96,12 +96,13 @@ type Function struct {
 
 // ChatCompletionResponse is an OpenAI-compatible /v1/chat/completions response.
 type ChatCompletionResponse struct {
-	ID      string   `json:"id,omitempty"`
-	Object  string   `json:"object,omitempty"`
-	Created int64    `json:"created,omitempty"`
-	Model   string   `json:"model,omitempty"`
-	Choices []Choice `json:"choices"`
-	Usage   *Usage   `json:"usage,omitempty"`
+	ID         string   `json:"id,omitempty"`
+	Object     string   `json:"object,omitempty"`
+	Created    int64    `json:"created,omitempty"`
+	Model      string   `json:"model,omitempty"`
+	Choices    []Choice `json:"choices"`
+	Usage      *Usage   `json:"usage,omitempty"`
+	UsageError string   `json:"-"`
 }
 
 // Choice is one completion candidate in a ChatCompletionResponse.

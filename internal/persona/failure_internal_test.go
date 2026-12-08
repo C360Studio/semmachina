@@ -1,10 +1,14 @@
 package persona
 
 import (
+	"crypto/sha256"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/c360studio/semengine/natsclient"
 
 	"github.com/c360studio/semmachina/internal/modelwire"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -77,21 +81,51 @@ func TestSpendEventSanitizationAndUniqueMsgID(t *testing.T) {
 }
 
 // spec: runtime-composition / Owned bounded persona runner
-func TestBufferedTurnLifecycle_ClearsSpendsThenEntryOnTerminalCompletion(t *testing.T) {
-	r := &Runner{pending: make(map[string]*bufferedTurn)}
+func TestBufferedTurnLifecycle_AdmissionCapDigestBindingAndCleanup(t *testing.T) {
+	r := &Runner{maxPending: 1, pending: make(map[string]*pendingSlot)}
 	taskID := "task-buffer-lifecycle"
+	digestA := sha256.Sum256([]byte("envelope-A"))
+	digestB := sha256.Sum256([]byte("envelope-B"))
+
+	// Unused reservation unwinds cleanly on releaseSlot.
+	if buf, err := r.reserveOrLoadSlot(taskID, digestA); err != nil || buf != nil {
+		t.Fatalf("initial reserve = (%+v, %v), want (nil, nil)", buf, err)
+	}
+	r.releaseSlot(taskID)
+	if len(r.pending) != 0 {
+		t.Fatalf("pending map len after unused reservation release = %d, want 0", len(r.pending))
+	}
+
+	// Retain a turn at capacity: new distinct task is refused; conflicting digest is Term'd;
+	// matching task still drains at capacity and clears the slot on terminal completion.
+	if _, err := r.reserveOrLoadSlot(taskID, digestA); err != nil {
+		t.Fatalf("re-reserve: %v", err)
+	}
 	r.setBufferedTurn(taskID, &bufferedTurn{
 		iteration: 1,
 		spends:    []pendingSpend{{MsgID: "spend/1", Data: []byte(`{}`)}},
 	})
-	if got := r.getBufferedTurn(taskID); got == nil || len(got.spends) != 1 {
-		t.Fatalf("buffered turn after set = %+v, want 1 pending spend", got)
+	r.releaseSlot(taskID)
+
+	if _, err := r.reserveOrLoadSlot("other-task", digestB); !errors.Is(err, ErrPendingCapacityFull) {
+		t.Fatalf("admission at capacity err = %v, want ErrPendingCapacityFull", err)
+	}
+	_, conflictErr := r.reserveOrLoadSlot(taskID, digestB)
+	var permErr *natsclient.PermanentDeliveryError
+	if !errors.As(conflictErr, &permErr) {
+		t.Fatalf("conflicting digest err = %v, want PermanentDeliveryError", conflictErr)
+	}
+
+	buf, err := r.reserveOrLoadSlot(taskID, digestA)
+	if err != nil || buf == nil || len(buf.spends) != 1 {
+		t.Fatalf("matching redelivery at capacity = (%+v, %v), want 1 pending spend", buf, err)
 	}
 	r.clearBufferedSpends(taskID)
-	if got := r.getBufferedTurn(taskID); got == nil || len(got.spends) != 0 {
-		t.Fatalf("buffered turn after spend flush = %+v, want retained entry with 0 pending spends", got)
+	if len(r.pending[taskID].turn.spends) != 0 {
+		t.Fatalf("spends after clearBufferedSpends = %d, want 0", len(r.pending[taskID].turn.spends))
 	}
 	r.clearBufferedTurn(taskID)
+	r.releaseSlot(taskID)
 	if len(r.pending) != 0 {
 		t.Fatalf("pending map len after terminal clear = %d, want 0", len(r.pending))
 	}

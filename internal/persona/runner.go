@@ -3,6 +3,7 @@ package persona
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,7 +51,13 @@ const (
 	defaultSpendPublishRetries = 2
 	defaultSpendRetryDelay     = 50 * time.Millisecond
 	spendCancelFlushTimeout    = 3 * time.Second
+	defaultMaxPendingTurns     = 64
 )
+
+// ErrPendingCapacityFull reports that the runner's in-process pending-turn
+// admission limit is full and the delivery should be retried (Nak) once an
+// existing buffered task drains.
+var ErrPendingCapacityFull = errors.New("persona runner pending capacity full")
 
 type pendingSpend struct {
 	MsgID string
@@ -58,6 +65,12 @@ type pendingSpend struct {
 }
 
 // shortcut: in-process pending-spend retry only, upgrade to durable cross-restart dispatch/spend fencing in openspec/changes/mystery-companion-hardening §3
+type pendingSlot struct {
+	taskDigest [sha256.Size]byte
+	inFlight   bool
+	turn       *bufferedTurn
+}
+
 type bufferedTurn struct {
 	iteration int
 	messages  []modelwire.Message
@@ -88,6 +101,7 @@ type RunnerConfig struct {
 	Store              PromptStore
 	ConsumerName       string
 	MaxIterations      int
+	MaxPendingTurns    int
 	AckWait            time.Duration
 	Heartbeat          time.Duration
 	RetryDelay         time.Duration
@@ -107,6 +121,7 @@ type Runner struct {
 	store         PromptStore
 	consumerName  string
 	maxIterations int
+	maxPending    int
 	ackWait       time.Duration
 	heartbeat     time.Duration
 	retryDelay    time.Duration
@@ -116,7 +131,7 @@ type Runner struct {
 
 	mu      sync.Mutex
 	handle  interface{ Stop() }
-	pending map[string]*bufferedTurn
+	pending map[string]*pendingSlot
 }
 
 // NewRunner validates cfg and constructs an idle Runner.
@@ -138,6 +153,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if cfg.MaxIterations <= 0 {
 		cfg.MaxIterations = defaultRunnerCeiling()
+	}
+	if cfg.MaxPendingTurns <= 0 {
+		cfg.MaxPendingTurns = defaultMaxPendingTurns
 	}
 	if cfg.AckWait <= 0 {
 		cfg.AckWait = defaultRunnerAckWait
@@ -167,13 +185,14 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		store:         cfg.Store,
 		consumerName:  cfg.ConsumerName,
 		maxIterations: cfg.MaxIterations,
+		maxPending:    cfg.MaxPendingTurns,
 		ackWait:       cfg.AckWait,
 		heartbeat:     cfg.Heartbeat,
 		retryDelay:    cfg.RetryDelay,
 		logger:        cfg.Logger,
 		now:           cfg.Clock,
 		newClient:     cfg.ModelClientFactory,
-		pending:       make(map[string]*bufferedTurn),
+		pending:       make(map[string]*pendingSlot),
 	}, nil
 }
 
@@ -312,9 +331,19 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	perCallTimeout := parsePerCallTimeout(task.Timeout)
 	spendSubject := SpendSubjectPrefix + sanitizeSubjectToken(task.Role)
 
-	// Flush any buffered in-process pending spend BEFORE any provider setup,
-	// provider call, tool execution, or LoopFailedEvent publication.
-	buf := r.getBufferedTurn(task.TaskID)
+	digest, err := taskMessageDigest(task)
+	if err != nil {
+		return natsclient.TerminateDelivery(err)
+	}
+	// Atomically check TaskMessage digest binding and reserve bounded pending
+	// capacity BEFORE any buffered spend flush, provider call, tool dispatch,
+	// or LoopFailedEvent publication.
+	buf, err := r.reserveOrLoadSlot(task.TaskID, digest)
+	if err != nil {
+		return err
+	}
+	defer r.releaseSlot(task.TaskID)
+
 	if buf != nil && len(buf.spends) > 0 {
 		if err := r.flushSpends(ctx, spendSubject, buf.spends); err != nil {
 			return fmt.Errorf("publish pending model spend events: %w", err)
@@ -711,26 +740,38 @@ func (r *Runner) buildSpendEvents(
 }
 
 func applySanitizedUsage(event *payload.ModelCallEvent, resp *modelwire.ChatCompletionResponse) {
-	if resp == nil || resp.Usage == nil {
+	if resp == nil {
+		return
+	}
+	if resp.UsageError != "" {
+		markUsageInvalid(event, resp.UsageError)
+		return
+	}
+	if resp.Usage == nil {
 		return
 	}
 	u := resp.Usage
-	if u.PromptTokens < 0 || u.CompletionTokens < 0 || u.TotalTokens < 0 {
+	if u.PromptTokens < 0 || u.CompletionTokens < 0 || u.TotalTokens < 0 ||
+		(u.TotalTokens > 0 && u.TotalTokens < u.PromptTokens+u.CompletionTokens) {
 		msg := fmt.Sprintf("provider returned invalid token usage (prompt=%d completion=%d total=%d)",
 			u.PromptTokens, u.CompletionTokens, u.TotalTokens)
-		if event.Status == "ok" {
-			event.Status = "usage_invalid"
-		}
-		if event.Error == "" {
-			event.Error = msg
-		} else {
-			event.Error = event.Error + "; " + msg
-		}
+		markUsageInvalid(event, msg)
 		return
 	}
 	event.PromptTokens = u.PromptTokens
 	event.CompletionTokens = u.CompletionTokens
 	event.TotalTokens = u.TotalTokens
+}
+
+func markUsageInvalid(event *payload.ModelCallEvent, msg string) {
+	if event.Status == "ok" {
+		event.Status = "usage_invalid"
+	}
+	if event.Error == "" {
+		event.Error = msg
+	} else {
+		event.Error = event.Error + "; " + msg
+	}
 }
 
 func newSpendMsgID(loopID string, iteration, attempt int) string {
@@ -769,22 +810,64 @@ func (r *Runner) publishSpendWithRetry(ctx context.Context, subject string, sp p
 	return lastErr
 }
 
-func (r *Runner) getBufferedTurn(taskID string) *bufferedTurn {
+func taskMessageDigest(task *payload.TaskMessage) ([sha256.Size]byte, error) {
+	raw, err := json.Marshal(task)
+	if err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("canonicalize task message %q: %w", task.TaskID, err)
+	}
+	return sha256.Sum256(raw), nil
+}
+
+func (r *Runner) reserveOrLoadSlot(taskID string, digest [sha256.Size]byte) (*bufferedTurn, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.pending[taskID]
+	if slot, exists := r.pending[taskID]; exists {
+		if slot.taskDigest != digest {
+			return nil, natsclient.TerminateDelivery(fmt.Errorf(
+				"conflicting task delivery for buffered task %q: envelope digest does not match originating task",
+				taskID,
+			))
+		}
+		if slot.inFlight {
+			return nil, fmt.Errorf("task %q is already in flight on this runner", taskID)
+		}
+		slot.inFlight = true
+		return slot.turn, nil
+	}
+	limit := r.maxPending
+	if limit <= 0 {
+		limit = defaultMaxPendingTurns
+	}
+	if len(r.pending) >= limit {
+		return nil, fmt.Errorf("%w (%d/%d)", ErrPendingCapacityFull, len(r.pending), limit)
+	}
+	r.pending[taskID] = &pendingSlot{taskDigest: digest, inFlight: true}
+	return nil, nil
+}
+
+func (r *Runner) releaseSlot(taskID string) {
+	r.mu.Lock()
+	if slot, ok := r.pending[taskID]; ok {
+		slot.inFlight = false
+		if slot.turn == nil {
+			delete(r.pending, taskID)
+		}
+	}
+	r.mu.Unlock()
 }
 
 func (r *Runner) setBufferedTurn(taskID string, turn *bufferedTurn) {
 	r.mu.Lock()
-	r.pending[taskID] = turn
+	if slot, ok := r.pending[taskID]; ok {
+		slot.turn = turn
+	}
 	r.mu.Unlock()
 }
 
 func (r *Runner) clearBufferedSpends(taskID string) {
 	r.mu.Lock()
-	if turn := r.pending[taskID]; turn != nil {
-		turn.spends = nil
+	if slot := r.pending[taskID]; slot != nil && slot.turn != nil {
+		slot.turn.spends = nil
 	}
 	r.mu.Unlock()
 }

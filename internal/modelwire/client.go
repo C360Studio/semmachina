@@ -239,14 +239,86 @@ func (c *Client) doOnce(ctx context.Context, req ChatCompletionRequest) (*ChatCo
 		return nil, parseHTTPError(httpResp.StatusCode, httpResp.Header.Get("Retry-After"), respBytes)
 	}
 
-	var parsed ChatCompletionResponse
-	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+	var raw rawCompletionResponse
+	if err := json.Unmarshal(respBytes, &raw); err != nil {
 		return nil, &DecodeError{Err: err}
 	}
-	if len(parsed.Choices) == 0 || parsed.Choices[0].Message == nil {
+	if len(raw.Choices) == 0 || raw.Choices[0].Message == nil {
 		return nil, &DecodeError{Err: errors.New("response contained no completion choices")}
 	}
-	return &parsed, nil
+	usage, usageErr := decodeUsage(raw.Usage)
+	return &ChatCompletionResponse{
+		ID:         raw.ID,
+		Object:     raw.Object,
+		Created:    raw.Created,
+		Model:      raw.Model,
+		Choices:    raw.Choices,
+		Usage:      usage,
+		UsageError: usageErr,
+	}, nil
+}
+
+type rawCompletionResponse struct {
+	ID      string          `json:"id,omitempty"`
+	Object  string          `json:"object,omitempty"`
+	Created int64           `json:"created,omitempty"`
+	Model   string          `json:"model,omitempty"`
+	Choices []Choice        `json:"choices"`
+	Usage   json.RawMessage `json:"usage,omitempty"`
+}
+
+func decodeUsage(raw json.RawMessage) (*Usage, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, ""
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil || fields == nil {
+		return nil, fmt.Sprintf("provider returned malformed usage object: %v", err)
+	}
+	prompt, hasPrompt, err := parseUsageField(fields, "prompt_tokens")
+	if err != nil {
+		return nil, err.Error()
+	}
+	completion, hasCompletion, err := parseUsageField(fields, "completion_tokens")
+	if err != nil {
+		return nil, err.Error()
+	}
+	total, hasTotal, err := parseUsageField(fields, "total_tokens")
+	if err != nil {
+		return nil, err.Error()
+	}
+	if hasTotal && total < prompt+completion {
+		return nil, fmt.Sprintf("provider returned inconsistent token usage (prompt=%d completion=%d total=%d)",
+			prompt, completion, total)
+	}
+	if !hasPrompt && !hasCompletion && !hasTotal {
+		return nil, ""
+	}
+	return &Usage{
+		PromptTokens:     prompt,
+		CompletionTokens: completion,
+		TotalTokens:      total,
+	}, ""
+}
+
+func parseUsageField(fields map[string]json.RawMessage, name string) (int, bool, error) {
+	raw, ok := fields[name]
+	if !ok {
+		return 0, false, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] == '+' {
+		return 0, true, fmt.Errorf("provider returned invalid usage %s=%s", name, string(trimmed))
+	}
+	v, err := strconv.ParseInt(string(trimmed), 10, 0)
+	if err != nil {
+		return 0, true, fmt.Errorf("provider returned non-integer usage %s=%s", name, string(trimmed))
+	}
+	if v < 0 {
+		return 0, true, fmt.Errorf("provider returned negative usage %s=%d", name, v)
+	}
+	return int(v), true, nil
 }
 
 type errorEnvelope struct {

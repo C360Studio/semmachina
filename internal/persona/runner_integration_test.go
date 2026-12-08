@@ -984,58 +984,376 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 		}
 	})
 
-	t.Run("negative provider token usage still records attributable spend event", func(t *testing.T) {
+	t.Run("malformed, omitted, and valid provider usage all dispatch once and sanitize invalid counters", func(t *testing.T) {
+		usageCases := []struct {
+			name        string
+			usageJSON   string
+			wantStatus  string
+			wantTokens  int
+			wantDiagErr bool
+		}{
+			{
+				name:        "negative-total",
+				usageJSON:   `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":-1}`,
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:        "string-total",
+				usageJSON:   `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":"bad"}`,
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:        "null-total-field",
+				usageJSON:   `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":null}`,
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:       "omitted-usage",
+				usageJSON:  ``,
+				wantStatus: "ok",
+				wantTokens: 0,
+			},
+			{
+				name:       "valid-usage",
+				usageJSON:  `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}`,
+				wantStatus: "ok",
+				wantTokens: 120,
+			},
+		}
+
+		for _, tc := range usageCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if hits.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"error":{"message":"transient 503"}}`))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{
+						"id": "usage-case",
+						"choices": [{
+							"index": 0,
+							"message": {
+								"role": "assistant",
+								"tool_calls": [{
+									"id": "call-usage",
+									"type": "function",
+									"function": {
+										"name": "submit_verdict",
+										"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+									}
+								}]
+							},
+							"finish_reason": "tool_calls"
+						}]` + tc.usageJSON + `}`))
+				}))
+				defer srv.Close()
+
+				id := uniqueIdentity("usage-" + tc.name)
+				runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+				task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook checks."})
+				if err != nil {
+					t.Fatalf("Task: %v", err)
+				}
+				if err := runner.ExecuteTask(ctx, &task); err != nil {
+					t.Fatalf("ExecuteTask: %v", err)
+				}
+				if artifacts.verdictPuts != 1 {
+					t.Fatalf("verdict puts = %d, want 1", artifacts.verdictPuts)
+				}
+				events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+				if len(events) != 2 {
+					t.Fatalf("spend events = %d, want 2 (1 error + 1 %s)", len(events), tc.wantStatus)
+				}
+				if events[0].Status != "error" {
+					t.Fatalf("event[0].Status = %q, want error", events[0].Status)
+				}
+				if events[1].Status != tc.wantStatus || events[1].TotalTokens != tc.wantTokens {
+					t.Fatalf("event[1] = %+v, want status=%s total_tokens=%d", events[1], tc.wantStatus, tc.wantTokens)
+				}
+				if tc.wantDiagErr && (events[1].Error == "" || events[1].PromptTokens != 0 || events[1].CompletionTokens != 0) {
+					t.Fatalf("event[1] = %+v, want non-empty diagnostic error and zeroed token counts", events[1])
+				}
+			})
+		}
+	})
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_PendingSlotAdmissionCapAndTaskDigestBinding(t *testing.T) {
+	ctx := t.Context()
+	seClient, decoder, store := setupRunnerInfra(t, "cap-bind-world")
+	if err := store.Upsert(ctx, &persona.Record{
+		ID: "cap-bind-world/narr", Category: 100, Priority: 10, Roles: []string{"narrator"}, Content: "Narrate.",
+	}); err != nil {
+		t.Fatalf("Upsert narrator: %v", err)
+	}
+
+	js, err := seClient.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	stream, err := seClient.GetStream(ctx, persona.TaskStream)
+	if err != nil {
+		t.Fatalf("GetStream: %v", err)
+	}
+	origCfg := stream.CachedInfo().Config
+	setSpendEnabled := func(enabled bool) {
+		cfg := origCfg
+		if !enabled {
+			cfg.Subjects = []string{"agent.task.*", "agent.failed.*"}
+		}
+		if _, err := js.UpdateStream(ctx, cfg); err != nil {
+			t.Fatalf("UpdateStream(enabled=%v): %v", enabled, err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = js.UpdateStream(context.Background(), origCfg)
+	})
+
+	t.Run("fixed pending slot cap refuses new tasks including overlapping last-slot admissions and recovers capacity on drain", func(t *testing.T) {
 		var hits atomic.Int32
+		gateEntered := make(chan struct{}, 1)
+		gateRelease := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			if hits.Add(1) == 1 {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte(`{"error":{"message":"transient 503"}}`))
-				return
+			n := hits.Add(1)
+			if n == 2 {
+				select {
+				case gateEntered <- struct{}{}:
+				default:
+				}
+				<-gateRelease
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{
-				"id": "bad-usage",
+				"id": "cap-resp",
 				"choices": [{
 					"index": 0,
 					"message": {
 						"role": "assistant",
 						"tool_calls": [{
-							"id": "call-bad-usage",
+							"id": "call-cap",
 							"type": "function",
 							"function": {
 								"name": "submit_verdict",
-								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"cap ok\"}"
 							}
 						}]
 					},
 					"finish_reason": "tool_calls"
 				}],
-				"usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": -1}
+				"usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}
 			}`))
 		}))
 		defer srv.Close()
 
-		id := uniqueIdentity("neg-usage")
-		runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
-		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook checks."})
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock-adj": mockmodel.EndpointConfig(srv.URL, "mock-adj"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock-adj"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock-adj"},
+		}
+		j := &journal{}
+		artifacts := newFakeArtifacts(j)
+		fakeG := newFakeGraph(j)
+		ids := []persona.Identity{uniqueIdentity("cap-1"), uniqueIdentity("cap-2"), uniqueIdentity("cap-3")}
+		for _, id := range ids {
+			seedTurnEntity(fakeG, id.TurnEntityID)
+		}
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, fakeG); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			MaxPendingTurns: 2,
+			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
 		if err != nil {
-			t.Fatalf("Task: %v", err)
+			t.Fatalf("NewRunner: %v", err)
 		}
-		if err := runner.ExecuteTask(ctx, &task); err != nil {
-			t.Fatalf("ExecuteTask: %v", err)
+
+		tasks := make([]payload.TaskMessage, len(ids))
+		for i, id := range ids {
+			tk, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook acts."})
+			if err != nil {
+				t.Fatalf("Task %d: %v", i, err)
+			}
+			tasks[i] = tk
 		}
-		if artifacts.verdictPuts != 1 {
-			t.Fatalf("verdict puts = %d, want 1", artifacts.verdictPuts)
+
+		// Refuse spend: task 1 occupies slot 1/2.
+		setSpendEnabled(false)
+		if err := runner.ExecuteTask(ctx, &tasks[0]); err == nil {
+			t.Fatal("expected task 1 to fail on spend refusal")
 		}
-		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
-		if len(events) != 2 {
-			t.Fatalf("spend events = %d, want 2 (1 error + 1 usage_invalid)", len(events))
+
+		// Task 2 enters slot 2/2 and pauses in-flight; concurrent task 3 MUST be
+		// refused BEFORE inference (0 HTTP calls) with ErrPendingCapacityFull.
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runner.ExecuteTask(ctx, &tasks[1])
+		}()
+		<-gateEntered
+		if err := runner.ExecuteTask(ctx, &tasks[2]); !errors.Is(err, persona.ErrPendingCapacityFull) {
+			t.Fatalf("overlapping task 3 err = %v, want ErrPendingCapacityFull", err)
 		}
-		if events[0].Status != "error" {
-			t.Fatalf("event[0].Status = %q, want error", events[0].Status)
+		close(gateRelease)
+		if err := <-errCh; err == nil {
+			t.Fatal("expected task 2 to fail on spend refusal")
 		}
-		if events[1].Status != "usage_invalid" || events[1].Error == "" || events[1].TotalTokens != 0 {
-			t.Fatalf("event[1] = %+v, want status=usage_invalid with non-empty error and zeroed tokens", events[1])
+		if hits.Load() != 2 {
+			t.Fatalf("HTTP hits at capacity = %d, want 2 (refused task 3 must make 0 calls)", hits.Load())
+		}
+
+		// Restore spend, drain retained task 1 at capacity (0 extra HTTP calls), then admit task 3!
+		setSpendEnabled(true)
+		if err := runner.ExecuteTask(ctx, &tasks[0]); err != nil {
+			t.Fatalf("drain task 1 at capacity: %v", err)
+		}
+		if hits.Load() != 2 || artifacts.verdictPuts != 1 {
+			t.Fatalf("after drain task 1: hits=%d puts=%d, want 2 and 1", hits.Load(), artifacts.verdictPuts)
+		}
+		if err := runner.ExecuteTask(ctx, &tasks[2]); err != nil {
+			t.Fatalf("task 3 after slot freed: %v", err)
+		}
+		if hits.Load() != 3 || artifacts.verdictPuts != 2 {
+			t.Fatalf("after task 3: hits=%d puts=%d, want 3 and 2", hits.Load(), artifacts.verdictPuts)
+		}
+		// Drain task 2 as well so zero slots remain.
+		if err := runner.ExecuteTask(ctx, &tasks[1]); err != nil {
+			t.Fatalf("drain task 2: %v", err)
+		}
+		if hits.Load() != 3 || artifacts.verdictPuts != 3 {
+			t.Fatalf("after drain task 2: hits=%d puts=%d, want 3 and 3", hits.Load(), artifacts.verdictPuts)
+		}
+	})
+
+	t.Run("conflicting metadata or alternate valid role delivery is termed while exact redelivery completes once", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "bound-resp",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-bound",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"bound ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 80, "completion_tokens": 15, "total_tokens": 95}
+			}`))
+		}))
+		defer srv.Close()
+
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock": mockmodel.EndpointConfig(srv.URL, "mock"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock"}, RequiresTools: true},
+				persona.CapabilityNarration:    {Preferred: []string{"mock"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock"},
+		}
+		origID := uniqueIdentity("bind-orig")
+		altID := uniqueIdentity("bind-alt")
+		j := &journal{}
+		artifacts := newFakeArtifacts(j)
+		fakeG := newFakeGraph(j)
+		seedTurnEntity(fakeG, origID.TurnEntityID)
+		seedTurnEntity(fakeG, altID.TurnEntityID)
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, fakeG); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		origTask, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: origID, Prompt: "Rook opens the gate."})
+		if err != nil {
+			t.Fatalf("origTask: %v", err)
+		}
+		// Buffer origTask during spend outage.
+		setSpendEnabled(false)
+		if err := runner.ExecuteTask(ctx, &origTask); err == nil {
+			t.Fatal("expected origTask to fail during spend outage")
+		}
+		setSpendEnabled(true)
+
+		// Conflict 1: same TaskID, valid adjudicator role, different turn/entity metadata -> Term, zero side effects.
+		altMetaTask, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: altID, Prompt: "Rook opens the gate."})
+		if err != nil {
+			t.Fatalf("altMetaTask: %v", err)
+		}
+		altMetaTask.TaskID = origTask.TaskID
+		err = runner.ExecuteTask(ctx, &altMetaTask)
+		var permErr *natsclient.PermanentDeliveryError
+		if !errors.As(err, &permErr) {
+			t.Fatalf("conflicting metadata err = %v, want PermanentDeliveryError", err)
+		}
+
+		// Conflict 2: same TaskID, valid alternate narrator role/tool pair -> Term, zero side effects.
+		altRoleTask, err := persona.Narrator().Task(persona.TaskRequest{
+			Identity: origID, Band: vocabulary.BandAuto, Prompt: "Rook opens the gate.",
+		})
+		if err != nil {
+			t.Fatalf("altRoleTask: %v", err)
+		}
+		altRoleTask.TaskID = origTask.TaskID
+		err = runner.ExecuteTask(ctx, &altRoleTask)
+		if !errors.As(err, &permErr) {
+			t.Fatalf("conflicting role/tool err = %v, want PermanentDeliveryError", err)
+		}
+
+		if hits.Load() != 1 || artifacts.verdictPuts != 0 || artifacts.narrationPuts != 0 {
+			t.Fatalf("conflicts caused side effects: hits=%d verdicts=%d narrations=%d",
+				hits.Load(), artifacts.verdictPuts, artifacts.narrationPuts)
+		}
+		if events := readSpendEventsForTask(t, ctx, seClient, decoder, origTask.TaskID); len(events) != 0 {
+			t.Fatalf("conflicts flushed %d spend events, want 0", len(events))
+		}
+
+		// Exact redelivery completes once for the original turn with 0 extra HTTP calls.
+		if err := runner.ExecuteTask(ctx, &origTask); err != nil {
+			t.Fatalf("exact redelivery failed: %v", err)
+		}
+		if hits.Load() != 1 || artifacts.verdictPuts != 1 {
+			t.Fatalf("after exact redelivery: hits=%d verdicts=%d, want 1 and 1", hits.Load(), artifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, origTask.TaskID)
+		if len(events) != 1 || events[0].Role != string(persona.RoleAdjudicator) || events[0].TurnID != origID.TurnID {
+			t.Fatalf("recovered spend = %+v, want 1 adjudicator spend for turn %s", events, origID.TurnID)
 		}
 	})
 }
