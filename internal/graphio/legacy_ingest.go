@@ -23,7 +23,7 @@ const subjectMutationReconcile = "graph.mutation.entity.reconcile"
 // semstreams@v1.0.0-beta.160 graph-ingest (encodes "kvRevision").
 // It intentionally does NOT match native statement-metadata failures so
 // invalid native entities are never rescued by the legacy fallback.
-// shortcut: remove in #6 when graph-ingest moves from semstreams to semengine
+// shortcut: remove in #7 when boot/graph-ingest/lifecycle move from semstreams to semengine
 func isLegacyExactRevisionError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "exact entity response has zero KV revision")
 }
@@ -32,7 +32,7 @@ func isLegacyExactRevisionError(err error) bool {
 // triples (which emit empty Source in beta.160) so SemEngine's ADR-110
 // statement-metadata validation passes without weakening checks on any other
 // predicate.
-// shortcut: remove in #6 when pkg/lifecycle moves from semstreams to semengine
+// shortcut: remove in #7 when boot/graph-ingest/lifecycle move from semstreams to semengine
 func backfillLegacyLifecycleSource(entities []graph.EntityState) {
 	for i := range entities {
 		for j := range entities[i].Triples {
@@ -51,7 +51,7 @@ func backfillLegacyLifecycleSource(entities []graph.EntityState) {
 // preserving world-import siblings alongside new effect triples) submits a
 // mixed-source reconcile set against semstreams graph-ingest, which replaces
 // the entire predicate group across sources.
-// shortcut: remove in #6 when graph-ingest moves to SemEngine per-source reconcile
+// shortcut: remove in #7 when boot/graph-ingest/lifecycle move from semstreams to semengine
 func isLegacyMixedSourceError(err error, desired []message.Triple) bool {
 	if err == nil || !strings.Contains(err.Error(), "source conflicts with mutation metadata") {
 		return false
@@ -72,7 +72,7 @@ func isLegacyMixedSourceError(err error, desired []message.Triple) bool {
 
 // readLegacyExactEntity reads graph.ingest.query.entity accepting semstreams'
 // camelCase "kvRevision" field until #6 cuts graph-ingest over to SemEngine.
-// shortcut: remove in #6 when graph-ingest moves from semstreams to semengine
+// shortcut: remove in #7 when boot/graph-ingest/lifecycle move from semstreams to semengine
 func (s *Store) readLegacyExactEntity(ctx context.Context, id string) (*graph.EntityState, uint64, error) {
 	request, err := json.Marshal(graph.EntityRequest{ID: id})
 	if err != nil {
@@ -182,7 +182,7 @@ func validateLegacyResidentEntity(contract projection.Contract, entityID string,
 // when semengine's MutationClient could not read semstreams' camelCase
 // "kvRevision" on graph.ingest.query.entity. ReconcilePredicatesRequest and
 // EntityMutationResponse already use snake_case "kv_revision" on both sides.
-// shortcut: remove in #6 when graph-ingest moves from semstreams to semengine
+// shortcut: remove in #7 when boot/graph-ingest/lifecycle move from semstreams to semengine
 func (s *Store) reconcileLegacyIngest(
 	ctx context.Context,
 	target projectioncontract.Target,

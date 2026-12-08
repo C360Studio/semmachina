@@ -41,6 +41,15 @@ func (*campaignEnvelopeStub) Validate() error              { return nil }
 func (*campaignEnvelopeStub) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
 func (*campaignEnvelopeStub) UnmarshalJSON([]byte) error   { return nil }
 
+type turnStateEnvelopeStub struct{}
+
+func (*turnStateEnvelopeStub) Schema() message.Type {
+	return message.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion}
+}
+func (*turnStateEnvelopeStub) Validate() error              { return nil }
+func (*turnStateEnvelopeStub) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
+func (*turnStateEnvelopeStub) UnmarshalJSON([]byte) error   { return nil }
+
 func startRealSemEngineIngest(t *testing.T) (*graphio.Store, *natsclient.Client) {
 	t.Helper()
 	if os.Getenv(testinfra.SkipEnv) != "" {
@@ -109,6 +118,13 @@ func startRealSemEngineIngest(t *testing.T) (*graphio.Store, *natsclient.Client)
 		Factory:     func() any { return &campaignEnvelopeStub{} },
 	}); err != nil {
 		t.Fatalf("register campaign_entity: %v", err)
+	}
+	if err := reg.Register(&payloadregistry.Registration{
+		Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion,
+		Description: "Turn entity provenance envelope for atomic create",
+		Factory:     func() any { return &turnStateEnvelopeStub{} },
+	}); err != nil {
+		t.Fatalf("register turn_state: %v", err)
 	}
 
 	cfg := graphingest.DefaultConfig()
@@ -404,5 +420,125 @@ func TestIntegrationStore_EmptyClearSourceChangeAndSiblingPreservationAgainstRea
 	}
 	if tmpl, ok := afterClearB.GetPropertyValue(vocabulary.CampaignTemplateID.String()); !ok || tmpl != "starter" {
 		t.Fatalf("sibling campaign.template.id = (%v, %v), want untouched starter", tmpl, ok)
+	}
+}
+
+type oneShotFailReadClient struct {
+	inner           graphio.MutationClient
+	failNextReadErr error
+	reconcileCalls  int
+}
+
+func (c *oneShotFailReadClient) Create(ctx context.Context, m projection.CreateMutation) (projection.MutationReceipt, error) {
+	return c.inner.Create(ctx, m)
+}
+
+func (c *oneShotFailReadClient) Reconcile(ctx context.Context, m projection.ReconcileMutation) (projection.MutationReceipt, error) {
+	c.reconcileCalls++
+	return c.inner.Reconcile(ctx, m)
+}
+
+func (c *oneShotFailReadClient) ReadAuthoritative(ctx context.Context, id string) (*graph.ExactEntity, error) {
+	if c.failNextReadErr != nil {
+		err := c.failNextReadErr
+		c.failNextReadErr = nil
+		return nil, err
+	}
+	return c.inner.ReadAuthoritative(ctx, id)
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestIntegrationStore_PreliminaryReadFailureAndIntegerRollAgainstRealSemEngineIngest(t *testing.T) {
+	store, client := startRealSemEngineIngest(t)
+	ctx := t.Context()
+	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	turnID, err := vocabulary.ComposeEntityID("c360", "dep1", "w4", vocabulary.DomainEngine, "turn", "t1")
+	if err != nil {
+		t.Fatalf("compose turnID: %v", err)
+	}
+	playerID, err := vocabulary.ComposeEntityID("c360", "dep1", "w4", vocabulary.DomainWorld, "player", "p1")
+	if err != nil {
+		t.Fatalf("compose playerID: %v", err)
+	}
+	sceneID, err := vocabulary.ComposeEntityID("c360", "dep1", "w4", vocabulary.DomainWorld, "scene", "s1")
+	if err != nil {
+		t.Fatalf("compose sceneID: %v", err)
+	}
+	birth := &graph.EntityState{
+		ID:          turnID,
+		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion},
+		UpdatedAt:   at,
+		Triples: []message.Triple{
+			{Subject: turnID, Predicate: vocabulary.TurnPhaseCurrent.String(), Object: string(vocabulary.PhaseResolving), Source: "turn-stage", Timestamp: at, Confidence: 1, Context: turnID},
+			{Subject: turnID, Predicate: vocabulary.TurnActionPlayer.String(), Object: playerID, Source: "turn-stage", Timestamp: at, Confidence: 1, Context: turnID},
+			{Subject: turnID, Predicate: vocabulary.TurnActionScene.String(), Object: sceneID, Source: "turn-stage", Timestamp: at, Confidence: 1, Context: turnID},
+			{Subject: turnID, Predicate: vocabulary.TurnActionRef.String(), Object: "obj://TEST/action-t1", Source: "turn-stage", Timestamp: at, Confidence: 1, Context: turnID},
+		},
+	}
+	if _, err := store.CreateEntity(ctx, projectioncontract.TurnBirthContract, birth); err != nil {
+		t.Fatalf("CreateEntity turn: %v", err)
+	}
+
+	// Reconciling Go int(7) on turn.roll.total must pass receipt verification against
+	// real SemEngine JSON readback (float64(7)).
+	rollTriples := func(total int, source string) []message.Triple {
+		return []message.Triple{
+			{Subject: turnID, Predicate: vocabulary.TurnRollBand.String(), Object: "partial", Source: source, Timestamp: at, Confidence: 1, Context: turnID},
+			{Subject: turnID, Predicate: vocabulary.TurnRollTotal.String(), Object: total, Source: source, Timestamp: at, Confidence: 1, Context: turnID},
+			{Subject: turnID, Predicate: vocabulary.TurnRollRef.String(), Object: "obj://TEST/roll-t1", Source: source, Timestamp: at, Confidence: 1, Context: turnID},
+		}
+	}
+	if _, err := store.Reconcile(ctx, projectioncontract.TurnRoll, turnID, rollTriples(7, "writer-a")); err != nil {
+		t.Fatalf("Reconcile integer roll 7: %v", err)
+	}
+	afterRoll, revAfterRoll, err := store.GetEntityExact(ctx, turnID)
+	if err != nil {
+		t.Fatalf("GetEntityExact after roll 7: %v", err)
+	}
+	if got, ok := afterRoll.GetPropertyValue(vocabulary.TurnRollTotal.String()); !ok || got != float64(7) {
+		t.Fatalf("turn.roll.total = (%#v, %v), want float64(7)", got, ok)
+	}
+
+	// Inject a one-shot preliminary read failure (context.DeadlineExceeded) on both
+	// Reconcile and ReconcileAt with a forbidden cross-source write from writer-b.
+	// Neither call may send a mutation or modify authority state.
+	realMutations, err := projection.NewMutationClient(projection.MutationClientConfig{
+		NATS: client, Contracts: projectioncontract.Contracts(), Timeout: graphio.DefaultTimeout,
+	})
+	if err != nil {
+		t.Fatalf("NewMutationClient: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		rev  uint64
+	}{
+		{name: "Reconcile", rev: 0},
+		{name: "ReconcileAt", rev: revAfterRoll},
+	} {
+		t.Run("one-shot read failure/"+tc.name, func(t *testing.T) {
+			wrapped := &oneShotFailReadClient{inner: realMutations, failNextReadErr: context.DeadlineExceeded}
+			failingStore, err := graphio.NewStoreWithMutationClient(client, wrapped)
+			if err != nil {
+				t.Fatalf("NewStoreWithMutationClient: %v", err)
+			}
+			_, err = failingStore.ReconcileAt(ctx, projectioncontract.TurnRoll, turnID, tc.rev, rollTriples(9, "writer-b"))
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+			}
+			if wrapped.reconcileCalls != 0 {
+				t.Fatalf("sent %d mutations after failed preliminary read, want 0", wrapped.reconcileCalls)
+			}
+			still, revStill, err := store.GetEntityExact(ctx, turnID)
+			if err != nil {
+				t.Fatalf("GetEntityExact after failed read: %v", err)
+			}
+			if revStill != revAfterRoll {
+				t.Fatalf("revision changed from %d to %d after failed preliminary read", revAfterRoll, revStill)
+			}
+			if got, ok := still.GetPropertyValue(vocabulary.TurnRollTotal.String()); !ok || got != float64(7) {
+				t.Fatalf("turn.roll.total = (%#v, %v), want unchanged float64(7)", got, ok)
+			}
+		})
 	}
 }

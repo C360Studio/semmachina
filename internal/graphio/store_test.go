@@ -321,9 +321,12 @@ func TestCreateEntity_CommitUnknownRejectsCallerShapedIndexingFact(t *testing.T)
 }
 
 func TestReconcile_PassesExplicitCompleteGroupIncludingEmptyClear(t *testing.T) {
-	mutations := &fakeMutations{reconcileReceipt: projection.MutationReceipt{
-		Entity: validEntity(), KVRevision: 13,
-	}}
+	mutations := &fakeMutations{
+		exact: &graph.ExactEntity{Entity: validEntity(), KVRevision: 12},
+		reconcileReceipt: projection.MutationReceipt{
+			Entity: validEntity(), KVRevision: 13,
+		},
+	}
 	store := newStore(t, &fakeRequester{}, mutations)
 	if _, err := store.Reconcile(t.Context(), projectioncontract.CampaignImport, testEntityID, nil); err != nil {
 		t.Fatalf("Reconcile clear: %v", err)
@@ -350,10 +353,18 @@ func TestReconcile_MapsTypedAbsenceAndDoesNotRetryCASOrCommitUnknown(t *testing.
 		{"commit unknown", projection.MutationCommitUnknown, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mutations := &fakeMutations{reconcileErr: &projection.MutationError{
-				Operation: projection.MutationOperationReconcile, Kind: tc.kind,
-				Commit: projection.CommitNotCommitted, Err: errors.New(tc.name),
-			}}
+			resident := validEntity()
+			resident.Triples = append(resident.Triples, message.Triple{
+				Subject: testEntityID, Predicate: "campaign.import.completed", Object: "2026-08-12T09:15:30Z",
+				Source: "writer-a", Context: testEntityID, Timestamp: testTime, Confidence: 1,
+			})
+			mutations := &fakeMutations{
+				exact: &graph.ExactEntity{Entity: resident, KVRevision: 12},
+				reconcileErr: &projection.MutationError{
+					Operation: projection.MutationOperationReconcile, Kind: tc.kind,
+					Commit: projection.CommitNotCommitted, Err: errors.New(tc.name),
+				},
+			}
 			_, err := newStore(t, &fakeRequester{}, mutations).Reconcile(
 				t.Context(), projectioncontract.CampaignImport, testEntityID, nil)
 			if err == nil {
@@ -608,7 +619,7 @@ func TestLegacyReconcile_ValidatesResidentMessageTypeOnAutomaticAndExplicitRevis
 				graphio.SubjectQueryEntity: func([]byte) ([]byte, error) { return body, nil },
 			}}
 			mutations := &fakeMutations{
-				reconcileErr: errors.New("exact entity response has zero KV revision"),
+				readErr: errors.New("exact entity response has zero KV revision"),
 			}
 			store := newLegacyStore(t, requester, mutations)
 			_, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, tc.rev, desired)
@@ -665,7 +676,7 @@ func TestLegacyReconcile_IncompleteReplyReturnsCommitUnknownAndRetryExecutesOnce
 				},
 			}}
 			mutations := &fakeMutations{
-				reconcileErr: errors.New("exact entity response has zero KV revision"),
+				readErr: errors.New("exact entity response has zero KV revision"),
 			}
 			store := newLegacyStore(t, requester, mutations)
 			attempts := 0
@@ -703,7 +714,7 @@ func TestLegacyReconcile_IncompleteReplyReturnsCommitUnknownAndRetryExecutesOnce
 			},
 		}}
 		mutations := &fakeMutations{
-			reconcileErr: errors.New("exact entity response has zero KV revision"),
+			readErr: errors.New("exact entity response has zero KV revision"),
 		}
 		store := newLegacyStore(t, requester, mutations)
 		attempts := 0
@@ -847,6 +858,122 @@ func TestReconcile_EmptyClearUsesResidentSourceAndRefusesCrossSourceOrMultiSourc
 		}
 		if mutations.reconciles != 0 {
 			t.Fatalf("sent %d mutations despite multi-source clear, want 0", mutations.reconciles)
+		}
+	})
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestReconcile_PreliminaryReadFailureSendsZeroMutations(t *testing.T) {
+	campaignID := "c360.local.world1.engine.campaign.main"
+	desired := []message.Triple{{
+		Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-08T12:00:00Z",
+		Source: "writer-b", Context: campaignID, Timestamp: testTime, Confidence: 1,
+	}}
+
+	for _, tc := range []struct {
+		name        string
+		readErr     error
+		wantMissing bool
+	}{
+		{name: "deadline exceeded", readErr: context.DeadlineExceeded},
+		{
+			name: "typed entity not found",
+			readErr: &projection.MutationError{
+				Operation: projection.MutationOperationReadAuthoritative,
+				Kind:      projection.MutationNotFound,
+				Commit:    projection.CommitNotCommitted,
+				Err:       errs.ClassifiedCode(errs.ErrorInvalid, graph.ErrorCodeEntityNotFound, errors.New("missing")),
+			},
+			wantMissing: true,
+		},
+		{name: "nil exact response", readErr: nil},
+	} {
+		for _, mode := range []struct {
+			name string
+			rev  uint64
+		}{
+			{name: "Reconcile", rev: 0},
+			{name: "ReconcileAt", rev: 9},
+		} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				mutations := &fakeMutations{readErr: tc.readErr}
+				store := newStore(t, &fakeRequester{}, mutations)
+				_, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, mode.rev, desired)
+				if err == nil {
+					t.Fatal("ReconcileAt succeeded after preliminary read failure")
+				}
+				if tc.wantMissing && !errors.Is(err, graphio.ErrEntityNotFound) {
+					t.Fatalf("err = %v, want ErrEntityNotFound", err)
+				}
+				if tc.readErr != nil && !tc.wantMissing && !errors.Is(err, tc.readErr) {
+					t.Fatalf("err = %v, want wrapped %v", err, tc.readErr)
+				}
+				if mutations.reconciles != 0 {
+					t.Fatalf("sent %d mutations after preliminary read failure, want 0", mutations.reconciles)
+				}
+			})
+		}
+	}
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestReconcile_CanonicalWireValueComparisonAcceptsIntFloatMatchAndRejectsMismatch(t *testing.T) {
+	turnID := "c360.local.world1.engine.turn.t1"
+	turnEntity := func(total any) *graph.EntityState {
+		return &graph.EntityState{
+			ID:          turnID,
+			MessageType: message.Type{Domain: "semmachina", Category: "turn_state", Version: "v1"},
+			UpdatedAt:   testTime,
+			Triples: []message.Triple{
+				{Subject: turnID, Predicate: "turn.roll.band", Object: "partial", Source: "dice-resolver", Context: turnID, Timestamp: testTime, Confidence: 1},
+				{Subject: turnID, Predicate: "turn.roll.total", Object: total, Source: "dice-resolver", Context: turnID, Timestamp: testTime, Confidence: 1},
+				{Subject: turnID, Predicate: "turn.roll.ref", Object: "obj://TEST/roll-t1", Source: "dice-resolver", Context: turnID, Timestamp: testTime, Confidence: 1},
+			},
+		}
+	}
+	desired := []message.Triple{
+		{Subject: turnID, Predicate: "turn.roll.band", Object: "partial", Source: "dice-resolver", Context: turnID, Timestamp: testTime, Confidence: 1},
+		{Subject: turnID, Predicate: "turn.roll.total", Object: 7, Source: "dice-resolver", Context: turnID, Timestamp: testTime, Confidence: 1},
+		{Subject: turnID, Predicate: "turn.roll.ref", Object: "obj://TEST/roll-t1", Source: "dice-resolver", Context: turnID, Timestamp: testTime, Confidence: 1},
+	}
+
+	t.Run("receipt matches int 7 against JSON float64(7)", func(t *testing.T) {
+		mutations := &fakeMutations{
+			exact:            &graph.ExactEntity{Entity: &graph.EntityState{ID: turnID}, KVRevision: 3},
+			reconcileReceipt: projection.MutationReceipt{Entity: turnEntity(float64(7)), KVRevision: 4},
+		}
+		store := newStore(t, &fakeRequester{}, mutations)
+		if _, err := store.Reconcile(t.Context(), projectioncontract.TurnRoll, turnID, desired); err != nil {
+			t.Fatalf("Reconcile rejected int(7) vs float64(7): %v", err)
+		}
+	})
+
+	t.Run("receipt rejects genuinely different float64(8) and string 7", func(t *testing.T) {
+		for _, bad := range []any{float64(8), "7"} {
+			mutations := &fakeMutations{
+				exact:            &graph.ExactEntity{Entity: &graph.EntityState{ID: turnID}, KVRevision: 3},
+				reconcileReceipt: projection.MutationReceipt{Entity: turnEntity(bad), KVRevision: 4},
+			}
+			store := newStore(t, &fakeRequester{}, mutations)
+			if _, err := store.Reconcile(t.Context(), projectioncontract.TurnRoll, turnID, desired); err == nil {
+				t.Fatalf("Reconcile accepted mismatched roll total %#v", bad)
+			}
+		}
+	})
+
+	t.Run("commit-unknown readback matches int 7 against JSON float64(7)", func(t *testing.T) {
+		mutations := &fakeMutations{
+			exact: &graph.ExactEntity{Entity: turnEntity(float64(7)), KVRevision: 4},
+			reconcileErr: &projection.MutationError{
+				Operation: projection.MutationOperationReconcile,
+				Kind:      projection.MutationCommitUnknown,
+				Commit:    projection.CommitUnknown,
+				Err:       errors.New("reply lost"),
+			},
+		}
+		store := newStore(t, &fakeRequester{}, mutations)
+		if _, err := store.Reconcile(t.Context(), projectioncontract.TurnRoll, turnID, desired); err != nil {
+			t.Fatalf("commit-unknown readback rejected int(7) vs float64(7): %v", err)
 		}
 	})
 }

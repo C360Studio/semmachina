@@ -157,7 +157,7 @@ func WithMutationClient(client MutationClient) Option {
 // graph-ingest wire compatibility (camelCase kvRevision reads, known legacy
 // pkg/lifecycle empty-Source normalization, and mixed-source legacy reconcile).
 // Default Store instances are strictly native SemEngine.
-// shortcut: remove in #6 when graph-ingest moves from semstreams to semengine
+// shortcut: remove in #7 when boot/graph-ingest/lifecycle move from semstreams to semengine
 func WithLegacyIngestCompatibility() Option {
 	return func(s *Store) { s.legacyIngest = true }
 }
@@ -567,11 +567,22 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 	predicates := projectioncontract.Predicates(target)
 	meta := reconcileMetadata(entityID, desired)
 	fencedRevision := expectedRevision
-	if exact, readErr := s.mutations.ReadAuthoritative(ctx, entityID); readErr != nil {
+	exact, readErr := s.mutations.ReadAuthoritative(ctx, entityID)
+	if readErr != nil {
 		if s.legacyIngest && isLegacyExactRevisionError(readErr) {
 			return s.reconcileLegacyIngest(ctx, target, entityID, expectedRevision, desired)
 		}
-	} else if exact != nil && exact.Entity != nil && (expectedRevision == 0 || expectedRevision == exact.KVRevision) {
+		var mutationErr *projection.MutationError
+		if (errors.As(readErr, &mutationErr) && mutationErr.Kind == projection.MutationNotFound) ||
+			codeOf(readErr) == graph.ErrorCodeEntityNotFound {
+			return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, readErr)
+		}
+		return nil, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, readErr)
+	}
+	if exact == nil || exact.Entity == nil || exact.KVRevision == 0 {
+		return nil, fmt.Errorf("reconcile %s/%s into %s: invalid exact authority response", target.Contract, target.Group, entityID)
+	}
+	if expectedRevision == 0 || expectedRevision == exact.KVRevision {
 		residentSources := groupSources(exact.Entity, predicates)
 		if len(desired) == 0 {
 			switch len(residentSources) {
@@ -596,10 +607,11 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 					target.Contract, target.Group, entityID, conflicting, meta.Source),
 			}
 		}
-		if fencedRevision == 0 && exact.KVRevision > 0 {
+		if fencedRevision == 0 {
 			fencedRevision = exact.KVRevision
 		}
 	}
+	expectedDesired := desiredWithSource(desired, meta.Source)
 	receipt, err := s.mutations.Reconcile(ctx, projection.ReconcileMutation{
 		Contract: target.Contract, Group: target.Group, EntityID: entityID,
 		ExpectedRevision: fencedRevision, Desired: desired,
@@ -615,7 +627,7 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 		}
 		if errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationCommitUnknown {
 			if exact, readErr := s.mutations.ReadAuthoritative(ctx, entityID); readErr == nil && exact != nil &&
-				groupMatches(exact.Entity, desired, predicates) {
+				groupMatches(exact.Entity, expectedDesired, predicates) {
 				return exact.Entity.Clone(), nil
 			}
 		}
@@ -624,10 +636,24 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 	if receipt.Entity == nil {
 		return nil, fmt.Errorf("reconcile %s/%s into %s returned no entity", target.Contract, target.Group, entityID)
 	}
-	if !groupMatches(receipt.Entity, desired, predicates) {
+	if !groupMatches(receipt.Entity, expectedDesired, predicates) {
 		return nil, fmt.Errorf("reconcile %s/%s into %s did not converge to desired group", target.Contract, target.Group, entityID)
 	}
 	return receipt.Entity.Clone(), nil
+}
+
+func desiredWithSource(desired []message.Triple, source string) []message.Triple {
+	if len(desired) == 0 {
+		return desired
+	}
+	out := make([]message.Triple, len(desired))
+	for i, tr := range desired {
+		if tr.Source == "" {
+			tr.Source = source
+		}
+		out[i] = tr
+	}
+	return out
 }
 
 func groupSources(state *graph.EntityState, predicates []string) []string {
@@ -735,26 +761,30 @@ func triplesEqual(resident, desired []message.Triple) bool {
 	if len(resident) == 0 && len(desired) == 0 {
 		return true
 	}
-	resident = append([]message.Triple(nil), resident...)
-	want := append([]message.Triple(nil), desired...)
-	order := func(a, b message.Triple) int {
-		left, _ := json.Marshal(a)
-		right, _ := json.Marshal(b)
-		return stringCompare(string(left), string(right))
+	if len(resident) != len(desired) {
+		return false
 	}
-	slices.SortFunc(resident, order)
-	slices.SortFunc(want, order)
-	return reflect.DeepEqual(resident, want)
-}
-
-func stringCompare(left, right string) int {
-	if left < right {
-		return -1
+	canonical := func(triples []message.Triple) ([]string, bool) {
+		out := make([]string, len(triples))
+		for i, tr := range triples {
+			normalized := tr
+			normalized.Timestamp = tr.Timestamp.UTC()
+			if tr.ExpiresAt != nil {
+				exp := tr.ExpiresAt.UTC()
+				normalized.ExpiresAt = &exp
+			}
+			raw, err := json.Marshal(normalized)
+			if err != nil {
+				return nil, false
+			}
+			out[i] = string(raw)
+		}
+		slices.Sort(out)
+		return out, true
 	}
-	if left > right {
-		return 1
-	}
-	return 0
+	left, okL := canonical(resident)
+	right, okR := canonical(desired)
+	return okL && okR && slices.Equal(left, right)
 }
 
 // codeOf returns the stable machine code from a classified error, or "".
