@@ -1,12 +1,12 @@
 ## MODIFIED Requirements
 
 ### Requirement: World rules may not author the turn loop, dispatch personas, or write engine state
-World rules SHALL be preflighted with `SemEngine` `rule.DecodeDefinition` and `rule.Load` before
-materialization. Conditions, `when` guards, and all action lists (including `on_deadline`) SHALL
-NOT touch reserved state, use `cron`/`deadline` under reactive pacing, use unassigned/retired
-actions, or exceed `max_iterations` 1–4. Graph actions SHALL target the narrowed instance
-(`$entity.id`/omitted subject), name admitted projection contracts/groups, and allow empty-set
-group clearing.
+World rules SHALL be preflighted with `rule.DecodeDefinition` and `rule.Load` before
+materialization. Conditions, `when` guards, and action lists (including `on_deadline`) SHALL NOT
+touch reserved state, use `cron`/`deadline` under reactive pacing, use unassigned/retired actions,
+or exceed `max_iterations` 1–4. Graph actions SHALL stay in-instance (`$entity.id`/omitted), name
+admitted contracts/groups, discard `object` on `remove_triple` (empty-set reconcile), and keep
+`update_triple` values.
 
 #### Scenario: Reserved engine state is refused
 - **WHEN** a package rule condition, per-action guard, or graph mutation (including inside
@@ -32,12 +32,14 @@ group clearing.
   default outside the package ceiling is refused
 
 #### Scenario: Graph mutations remain in the selected instance and admitted projection groups
-- **WHEN** a graph action (`remove_triple`, `update_triple`, or `reconcile_predicates` rewritten
-  in `Action.Body` and re-decoded at boot; `add_triple` refused at boot) targets the narrowed
-  entity via omitted subject or `$entity.id`, names a literal predicate outside reserved
-  namespaces, declares an admitted projection contract and group, and uses safe same-instance
-  references, scalar literals, or an empty desired set to clear that owned group
-- **THEN** the action passes the identity and projection boundary, while a foreign ID, unprovable
+- **WHEN** a graph action (`remove_triple` with any ignored `object` discarded before native
+  validation and bound as `reconcile_predicates` with an empty desired set, `update_triple`
+  preserving its desired value, or `reconcile_predicates`; `add_triple` refused at boot) targets
+  the narrowed entity via omitted subject or `$entity.id`, names a literal predicate outside
+  reserved namespaces, declares an admitted projection contract and group, and uses safe
+  same-instance references, scalar literals, or an empty desired set to clear that owned group
+- **THEN** the action passes the identity and projection boundary and `remove_triple` clears the
+  owned group even when an ignored `object` was authored, while a foreign ID, unprovable
   substitution, or unowned contract/group is refused before startup
 
 #### Scenario: The campaign clock stays world content

@@ -18,16 +18,17 @@ calls.
 - **THEN** the coordinator stops every started barrier exactly once in reverse dependency order
 
 ### Requirement: Runtime ports, readiness, and storage resolution are exact
-Components SHALL declare `SemEngine` typed ports (`graph-ingest`/`graph-index` via `DeclarePorts`,
-no `ports.outputs`). The rule processor SHALL watch `ENTITY_STATES` via one `kv-watch` input,
-declare JetStream stage outputs, and scope effective rule patterns to the org/world prefix. Rule
-readiness SHALL require manager-started state and a newer ready, bootstrap-complete
-`GRAPH_STATUS/rule.<pack_id>`. Logical `objectstore` SHALL bind once for both trajectory and
-content, with zero legacy shims.
+Components SHALL use `SemEngine` ports (`DeclarePorts`, no `ports.outputs` on `graph-{ingest,index}`);
+rules SHALL watch `ENTITY_STATES`, keep JetStream stage outputs, and bind six-position pattern
+prefixes to the instance. Graph readiness SHALL use `GRAPH_STATUS`; rule readiness SHALL require
+manager-started state and newer `GRAPH_STATUS/rule.<pack_id>` (`state` ready, `Ready` true,
+`BootstrapComplete` true). Logical `objectstore` SHALL bind once for trajectory/content; no shims.
 
 #### Scenario: A strict runtime manifest starts on SemEngine
-- **WHEN** `composition.Validate` passes, every required port has one matching provider, graph and
-  `GRAPH_STATUS/rule.<pack_id>` readiness are healthy alongside manager-started state, and logical
+- **WHEN** `composition.Validate` passes, every required port has one matching provider, graph
+  foundation readiness from `GRAPH_STATUS` and `GRAPH_STATUS/rule.<pack_id>` (`state` ready,
+  `Ready` true, `BootstrapComplete` true) are healthy alongside manager-started state, effective
+  six-position rule patterns exclude foreign worlds and non-target entities, and logical
   `objectstore` is registered once for trajectory and content on the configured physical bucket
 - **THEN** the dependent barriers start using one native `SemEngine` NATS client and payload
   registry without legacy `semstreams` shims, port shapes, or fallback stores
