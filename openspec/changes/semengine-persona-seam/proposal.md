@@ -1,6 +1,7 @@
 # Replace SemStreams Agentic and Persona Packages per ADR-001
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:afd2d92b7da9
 
 ## Decisions you are making by approving
 

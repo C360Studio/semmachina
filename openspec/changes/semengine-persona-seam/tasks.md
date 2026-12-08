@@ -1,6 +1,6 @@
 ## 1. Approval & Shared Wire Layer
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Proposal and design approved at sha256:afd2d92b7da9.
 - [ ] 1.2 Add `internal/modelwire` (OpenAI-compatible chat-completions request/response/tool-call/usage wire types) and migrate `internal/mockmodel` (`handler.go:12-14,168,259,438`, `*_test.go`) to `internal/modelwire` and `semengine/model`. Acceptance: zero `semstreams` imports in `internal/mockmodel`; `go test -race ./internal/modelwire/... ./internal/mockmodel/...` passes.
 
 ## 2. Owned Persona Contracts, VerdictContract, Store, and Bounded Runner
