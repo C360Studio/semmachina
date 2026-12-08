@@ -165,7 +165,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		logger:        cfg.Logger,
 		now:           cfg.Clock,
 		newClient:     cfg.ModelClientFactory,
-		recovery:      newObjectRecoveryStore(cfg.Client),
+		recovery:      newObjectRecoveryStore(cfg.Client, cfg.Clock),
 		unpersisted:   make(map[string]*unpersistedRecovery),
 	}, nil
 }
@@ -306,8 +306,9 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	spendSubject := SpendSubjectPrefix + sanitizeSubjectToken(task.Role)
 
 	// Non-destructive, fail-closed recovery lookup BEFORE any provider setup,
-	// provider call, tool execution, or publication.
-	loaded, err := r.loadRecovery(ctx, task, budget)
+	// provider call, tool execution, or publication. Always reconciles against
+	// the broker so memory can never override a committed broker record.
+	loaded, err := r.loadRecovery(ctx, task, budget, spendSubject)
 	if err != nil {
 		return err
 	}
@@ -776,32 +777,72 @@ func (r *Runner) publishSpendWithRetry(ctx context.Context, subject string, sp p
 	return lastErr
 }
 
-func (r *Runner) loadRecovery(ctx context.Context, task *payload.TaskMessage, budget int) (*loadedRecovery, error) {
-	r.mu.Lock()
-	mem := r.unpersisted[task.TaskID]
-	r.mu.Unlock()
-	if mem != nil {
-		if err := validateRecoveryRecord(mem.rec, task, budget, r.decoder); err != nil {
-			return nil, fmt.Errorf("validate retained recovery record for %s: %w", task.TaskID, err)
-		}
-		return &loadedRecovery{record: mem.rec, rev: mem.expectedRev, unpersisted: true}, nil
-	}
-
+func (r *Runner) loadRecovery(ctx context.Context, task *payload.TaskMessage, budget int, spendSubject string) (*loadedRecovery, error) {
+	// Always read the broker first so memory is never a second source of
+	// committed recovery and a losing local candidate cannot override a winner.
 	data, version, rev, retiring, found, err := r.recovery.Load(ctx, task.TaskID)
 	if err != nil {
 		return nil, err
 	}
+
+	r.mu.Lock()
+	mem := r.unpersisted[task.TaskID]
+	r.mu.Unlock()
+
 	if !found {
-		return nil, nil
+		if mem == nil {
+			return nil, nil
+		}
+		if err := validateRecoveryRecord(mem.rec, task, budget, r.decoder); err != nil {
+			return nil, fmt.Errorf("validate retained recovery record for %s: %w", task.TaskID, err)
+		}
+		return &loadedRecovery{record: mem.rec, rev: 0, unpersisted: true}, nil
 	}
+
+	var brokerRec *recoveryRecord
+	if !retiring {
+		brokerRec, err = decodeAndValidateRecovery(data, task, budget, r.decoder)
+		if err != nil {
+			return nil, fmt.Errorf("invalid recovery record for %s (preserved intact): %w", task.TaskID, err)
+		}
+	}
+
+	// Reconcile any genuinely uncommitted local attempt data against the broker
+	// winner: flush any distinct local spend events with their original MsgIDs,
+	// then discard the losing local candidate in favor of the broker winner.
+	if mem != nil {
+		distinct := distinctLocalSpends(mem.rec, brokerRec)
+		if len(distinct) > 0 {
+			if err := r.flushSpends(ctx, spendSubject, distinct); err != nil {
+				return nil, fmt.Errorf("flush retained uncommitted spend before broker replay: %w", err)
+			}
+		}
+		r.clearUnpersisted(task.TaskID)
+	}
+
 	if retiring {
 		return &loadedRecovery{version: version, rev: rev, retiring: true}, nil
 	}
-	rec, err := decodeAndValidateRecovery(data, task, budget, r.decoder)
-	if err != nil {
-		return nil, fmt.Errorf("invalid recovery record for %s (preserved intact): %w", task.TaskID, err)
+	return &loadedRecovery{record: brokerRec, version: version, rev: rev}, nil
+}
+
+func distinctLocalSpends(local, broker *recoveryRecord) []pendingSpend {
+	if local == nil || len(local.Spends) == 0 {
+		return nil
 	}
-	return &loadedRecovery{record: rec, version: version, rev: rev}, nil
+	brokerIDs := make(map[string]bool)
+	if broker != nil {
+		for _, sp := range broker.Spends {
+			brokerIDs[sp.MsgID] = true
+		}
+	}
+	var out []pendingSpend
+	for _, sp := range local.Spends {
+		if !brokerIDs[sp.MsgID] {
+			out = append(out, sp)
+		}
+	}
+	return out
 }
 
 func (r *Runner) persistRecovery(ctx context.Context, expectedRev uint64, rec *recoveryRecord) (string, uint64, error) {
@@ -815,16 +856,25 @@ func (r *Runner) persistRecovery(ctx context.Context, expectedRev uint64, rec *r
 }
 
 func (r *Runner) retainRecovery(ctx context.Context, expectedRev uint64, rec *recoveryRecord) error {
-	if _, _, err := r.persistRecovery(ctx, expectedRev, rec); err != nil {
-		// Retain in memory until durable storage confirms persistence or
-		// spend publication succeeds on retry.
-		r.mu.Lock()
-		r.unpersisted[rec.TaskID] = &unpersistedRecovery{rec: rec, expectedRev: expectedRev}
-		r.mu.Unlock()
+	ver, rev, err := r.persistRecovery(ctx, expectedRev, rec)
+	if err == nil {
+		r.clearUnpersisted(rec.TaskID)
+		return nil
+	}
+	// If Save returned a committed identity/revision alongside a cleanup error
+	// (e.g. predecessor purge failed), the record IS already committed on the
+	// broker: do NOT cache it in memory — clear unpersisted and let retry reload
+	// through the broker.
+	if ver != "" || rev > 0 {
+		r.clearUnpersisted(rec.TaskID)
 		return err
 	}
-	r.clearUnpersisted(rec.TaskID)
-	return nil
+	// Genuinely uncommitted write (refusal or CAS conflict): retain in memory
+	// so distinct observed spend is reconciled on retry.
+	r.mu.Lock()
+	r.unpersisted[rec.TaskID] = &unpersistedRecovery{rec: rec, expectedRev: expectedRev}
+	r.mu.Unlock()
+	return err
 }
 
 func (r *Runner) clearUnpersisted(taskID string) {

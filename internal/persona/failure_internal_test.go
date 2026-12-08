@@ -167,6 +167,8 @@ func TestDecodeLocator_RejectsCrossTaskUnknownBodyAndInvalidNonce(t *testing.T) 
 		{"non-hex version nonce", `{"task_id":"task-a","version":"not-a-hex-nonce!"}`},
 		{"predecessor equals version", `{"task_id":"task-a","version":"` + validNonceA + `","predecessor_version":"` + validNonceA + `"}`},
 		{"invalid predecessor nonce", `{"task_id":"task-a","version":"` + validNonceA + `","predecessor_version":"short"}`},
+		{"candidate without lease expiry", `{"task_id":"task-a","candidate_version":"` + validNonceA + `"}`},
+		{"retiring with candidate", `{"task_id":"task-a","version":"` + validNonceA + `","candidate_version":"` + validNonceB + `","candidate_lease_until":100,"retiring":true}`},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

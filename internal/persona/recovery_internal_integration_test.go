@@ -512,7 +512,7 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		}
 
 		// 2. Corrupt / incomplete / duplicate-MsgID stored records via real locator + ObjectStore.
-		rawStore := newObjectRecoveryStore(seClient)
+		rawStore := newObjectRecoveryStore(seClient, nil)
 		corruptCases := []struct {
 			name   string
 			suffix string
@@ -577,10 +577,10 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		}
 	})
 
-	t.Run("broker-enforced CAS retirement protects replacement at both boundaries and recovers failed cleanup", func(t *testing.T) {
-		rawStore := newObjectRecoveryStore(seClient)
+	t.Run("broker-enforced CAS retirement, reservation races, delayed writer, and same-runner committed retry", func(t *testing.T) {
+		rawStore := newObjectRecoveryStore(seClient, nil)
 
-		// Boundary 1: replacement Save lands BEFORE locator CAS.
+		// 1. Stale Retire CAS mismatch MUST return ErrRecoveryConflict (never nil!) and leave replacement intact.
 		task1 := "cas-boundary-before"
 		v1, rev1, err := rawStore.Save(ctx, task1, 0, []byte(`{"v":1}`))
 		if err != nil {
@@ -592,8 +592,8 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 			v2, _, saveErr = rawStore.Save(ctx, task1, rev1, []byte(`{"v":2}`))
 			return saveErr
 		}
-		if err := rawStore.Retire(ctx, task1, v1); err != nil {
-			t.Fatalf("Retire stale v1: %v", err)
+		if err := rawStore.Retire(ctx, task1, v1); !errors.Is(err, ErrRecoveryConflict) {
+			t.Fatalf("expected stale Retire v1 to return ErrRecoveryConflict, got: %v", err)
 		}
 		rawStore.beforeLocatorCAS = nil
 		data, gotVer, _, retiring, found, err := rawStore.Load(ctx, task1)
@@ -605,46 +605,189 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 			t.Fatalf("Retire v2: %v", err)
 		}
 		if got := recoveryStreamCount(t); got != 0 {
-			t.Fatalf("recovery stream entries after pre-CAS replacement + retirement = %d, want 0", got)
+			t.Fatalf("recovery stream entries after stale Retire + v2 Retire = %d, want 0", got)
 		}
 
-		// Concurrent two-save CAS race from one observed revision + interrupted predecessor purge.
+		// 2. Handler-level stale Retire returns conflict (Nak), then redelivery publishes winner's spend before Ack.
+		t.Run("stale Retire naks delivery so winner spend publishes before Ack", func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"id": "winner-after-conflict",
+					"choices": [{
+						"index": 0,
+						"message": {
+							"role": "assistant",
+							"tool_calls": [{"id": "tc-win", "type": "function", "function": {"name": "submit_verdict", "arguments": "{}"}}]
+						},
+						"finish_reason": "tool_calls"
+					}],
+					"usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}
+				}`))
+			}))
+			defer srv.Close()
+
+			task, raw := makeTask(t, Adjudicator(), "stale-retire-nak", "")
+			seedSpendOnly := func(attempt int, expectedRev uint64) (uint64, string) {
+				msgID := newSpendMsgID(task.TaskID, 1, attempt)
+				ev := &payload.ModelCallEvent{
+					LoopID: task.TaskID, TaskID: task.TaskID, TurnID: stringMeta(task.Metadata, MetadataKeyTurnID),
+					TurnEntityID: stringMeta(task.Metadata, MetadataKeyTurnEntityID), Role: task.Role,
+					Capability: task.Model, Model: "mock", Iteration: 1, Attempt: attempt, Status: "error", Error: "503",
+					RecordedAt: time.Now().UTC(),
+				}
+				d, _ := json.Marshal(message.NewBaseMessage(ev.Schema(), ev, RunnerSource))
+				recBytes, _ := json.Marshal(recoveryRecord{
+					TaskID: task.TaskID, Role: task.Role, Iteration: 1, SpendOnly: true,
+					Messages: []modelwire.Message{modelwire.TextMessage("user", task.Prompt)},
+					Spends:   []pendingSpend{{MsgID: msgID, Data: d}},
+				})
+				_, rev, saveErr := newObjectRecoveryStore(seClient, nil).Save(ctx, task.TaskID, expectedRev, recBytes)
+				if saveErr != nil {
+					t.Fatalf("seed spend-only attempt %d: %v", attempt, saveErr)
+				}
+				return rev, msgID
+			}
+			rev1, _ := seedSpendOnly(1, 0)
+
+			r1 := newRunner(t, srv.URL, &stubTerminalTool{name: VerdictToolName})
+			r1.recovery.(*objectRecoveryStore).beforeLocatorCAS = func() error {
+				_, _ = seedSpendOnly(2, rev1)
+				return nil
+			}
+			// Delivery 1 MUST return ErrRecoveryConflict (Nak), NEVER nil (Ack)!
+			if err := r1.HandleTask(ctx, raw); !errors.Is(err, ErrRecoveryConflict) {
+				t.Fatalf("expected stale Retire HandleTask to return ErrRecoveryConflict, got: %v", err)
+			}
+			// Redelivery processes the winner's pending spend before returning nil (Ack).
+			r2 := newRunner(t, srv.URL, &stubTerminalTool{name: VerdictToolName})
+			if err := r2.HandleTask(ctx, raw); err != nil {
+				t.Fatalf("redelivery of winning checkpoint failed: %v", err)
+			}
+			events := readSpends(t, string(RoleAdjudicator), task.TaskID)
+			if len(events) < 3 {
+				t.Fatalf("spend events = %d, want >= 3 (original + winner spend-only + model calls)", len(events))
+			}
+			if got := recoveryStreamCount(t); got != 0 {
+				t.Fatalf("recovery stream entries = %d, want 0", got)
+			}
+		})
+
+		// 3. Same-runner retry after committed replacement with predecessor-purge failure returns both streams to 0.
+		t.Run("same-runner retry after committed replacement predecessor purge failure returns to 0", func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"id": "same-runner-ok",
+					"choices": [{
+						"index": 0,
+						"message": {
+							"role": "assistant",
+							"tool_calls": [{"id": "tc-sr", "type": "function", "function": {"name": "submit_verdict", "arguments": "{}"}}]
+						},
+						"finish_reason": "tool_calls"
+					}],
+					"usage": {"prompt_tokens": 55, "completion_tokens": 11, "total_tokens": 66}
+				}`))
+			}))
+			defer srv.Close()
+
+			task, raw := makeTask(t, Adjudicator(), "same-runner-pred-fail", "")
+			ev1 := &payload.ModelCallEvent{
+				LoopID: task.TaskID, TaskID: task.TaskID, TurnID: stringMeta(task.Metadata, MetadataKeyTurnID),
+				TurnEntityID: stringMeta(task.Metadata, MetadataKeyTurnEntityID), Role: task.Role,
+				Capability: task.Model, Model: "mock", Iteration: 1, Attempt: 1, Status: "error", Error: "503",
+				RecordedAt: time.Now().UTC(),
+			}
+			d1, _ := json.Marshal(message.NewBaseMessage(ev1.Schema(), ev1, RunnerSource))
+			recBytes, _ := json.Marshal(recoveryRecord{
+				TaskID: task.TaskID, Role: task.Role, Iteration: 1, SpendOnly: true,
+				Messages: []modelwire.Message{modelwire.TextMessage("user", task.Prompt)},
+				Spends:   []pendingSpend{{MsgID: newSpendMsgID(task.TaskID, 1, 1), Data: d1}},
+			})
+			if _, _, err := newObjectRecoveryStore(seClient, nil).Save(ctx, task.TaskID, 0, recBytes); err != nil {
+				t.Fatalf("seed spend-only: %v", err)
+			}
+
+			tool := &stubTerminalTool{name: VerdictToolName}
+			r1 := newRunner(t, srv.URL, tool)
+			failNextSpend := false
+			r1.beforeSpend = func(_ int, _ string) error {
+				if failNextSpend {
+					return errors.New("simulated spend outage on new response")
+				}
+				failNextSpend = true
+				return nil
+			}
+			failPurge := true
+			r1.recovery.(*objectRecoveryStore).beforeMarkerCleanup = func() error {
+				if failPurge {
+					return errors.New("simulated predecessor purge failure")
+				}
+				return nil
+			}
+
+			if err := r1.HandleTask(ctx, raw); err == nil {
+				t.Fatal("expected delivery 1 to fail on spend + predecessor purge")
+			}
+
+			// Restore spend and purge, then retry on the SAME runner r1!
+			r1.beforeSpend = nil
+			failPurge = false
+			if err := r1.HandleTask(ctx, raw); err != nil {
+				t.Fatalf("same-runner retry failed: %v", err)
+			}
+			if hits.Load() != 1 || tool.count() != 1 {
+				t.Fatalf("same-runner retry: hits=%d tool=%d, want 1 and 1", hits.Load(), tool.count())
+			}
+			if events := readSpends(t, string(RoleAdjudicator), task.TaskID); len(events) != 2 {
+				t.Fatalf("spend events = %d, want 2", len(events))
+			}
+			if got := recoveryStreamCount(t); got != 0 {
+				t.Fatalf("recovery stream entries after same-runner retry = %d, want 0", got)
+			}
+		})
+
+		// 4. Two-save reservation CAS race: loser creates ZERO ObjectStore objects (even with failing cleanup hook!).
 		taskRace := "cas-two-save-race"
-		baseVer, baseRev, err := rawStore.Save(ctx, taskRace, 0, []byte(`{"gen":0}`))
+		_, baseRev, err := rawStore.Save(ctx, taskRace, 0, []byte(`{"gen":0}`))
 		if err != nil {
 			t.Fatalf("Save base: %v", err)
 		}
-		_ = baseVer
-		racerA := newObjectRecoveryStore(seClient)
-		racerB := newObjectRecoveryStore(seClient)
+		racerA := newObjectRecoveryStore(seClient, nil)
+		racerB := newObjectRecoveryStore(seClient, nil)
 		var winVer string
 		var winRev uint64
-		racerA.beforeSavePublish = func() error {
-			// Racer B commits its CAS replacement from baseRev while Racer A has already staged its body.
+		racerA.beforeReserveCAS = func() error {
 			var bErr error
 			winVer, winRev, bErr = racerB.Save(ctx, taskRace, baseRev, []byte(`{"winner":"B"}`))
 			return bErr
 		}
+		racerA.beforeMarkerCleanup = func() error {
+			return errors.New("loser must never need object cleanup")
+		}
 		if _, _, err := racerA.Save(ctx, taskRace, baseRev, []byte(`{"loser":"A"}`)); !errors.Is(err, ErrRecoveryConflict) {
 			t.Fatalf("expected Racer A to fail with ErrRecoveryConflict, got: %v", err)
 		}
-		// Winner B's bytes survive intact, and Racer A reclaimed its own staged body.
-		gotRaceData, gotRaceVer, _, raceRetiring, raceFound, err := newObjectRecoveryStore(seClient).Load(ctx, taskRace)
+		gotRaceData, gotRaceVer, _, raceRetiring, raceFound, err := newObjectRecoveryStore(seClient, nil).Load(ctx, taskRace)
 		if err != nil || !raceFound || raceRetiring || gotRaceVer != winVer || string(gotRaceData) != `{"winner":"B"}` {
 			t.Fatalf("winner B damaged by concurrent racer A: found=%v retiring=%v ver=%q data=%q err=%v",
 				raceFound, raceRetiring, gotRaceVer, string(gotRaceData), err)
 		}
 
-		// Now replace winner B with C while failing predecessor purge -> fresh store must drain predecessor and return to 0!
-		failingReplacer := newObjectRecoveryStore(seClient)
+		// Replace winner B with C while failing predecessor purge -> fresh store drains predecessor and returns to 0!
+		failingReplacer := newObjectRecoveryStore(seClient, nil)
 		failingReplacer.beforeMarkerCleanup = func() error {
 			return errors.New("simulated predecessor purge outage")
 		}
 		if _, _, err := failingReplacer.Save(ctx, taskRace, winRev, []byte(`{"winner":"C"}`)); err == nil {
 			t.Fatal("expected Save to surface predecessor purge failure")
 		}
-		// Fresh store opens taskRace (draining predecessor B), verifies C survived, and retires C -> 0 entries!
-		freshStore := newObjectRecoveryStore(seClient)
+		freshStore := newObjectRecoveryStore(seClient, nil)
 		gotCData, gotCVer, _, cRetiring, cFound, err := freshStore.Load(ctx, taskRace)
 		if err != nil || !cFound || cRetiring || string(gotCData) != `{"winner":"C"}` {
 			t.Fatalf("fresh load after predecessor purge failure: found=%v retiring=%v data=%q err=%v",
@@ -657,22 +800,81 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 			t.Fatalf("recovery stream entries after race + interrupted predecessor purge = %d, want 0", got)
 		}
 
-		// Boundary 2: replacement Save lands AFTER locator CAS, right BEFORE marker cleanup.
-		task2 := "cas-boundary-after"
-		a1, _, err := rawStore.Save(ctx, task2, 0, []byte(`{"a":1}`))
-		if err != nil {
-			t.Fatalf("Save a1: %v", err)
-		}
-		// Note: after retiring a1, a new Save from absence (rev 0) cannot race with a retiring locator
-		// until seq is deleted; verify a1 retires cleanly and leaves 0 entries.
-		if err := rawStore.Retire(ctx, task2, a1); err != nil {
-			t.Fatalf("Retire a1: %v", err)
-		}
-		if got := recoveryStreamCount(t); got != 0 {
-			t.Fatalf("recovery stream entries after a1 retire = %d, want 0", got)
-		}
+		// 5. Delayed writer at body-write and promotion boundaries + lease expiry across restart.
+		t.Run("delayed writer fenced by lease expiry at body-write and promotion boundaries", func(t *testing.T) {
+			var clockMu sync.Mutex
+			now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+			clock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			advance := func(d time.Duration) {
+				clockMu.Lock()
+				now = now.Add(d)
+				clockMu.Unlock()
+			}
 
-		// Cross-task locator substitution (task B's active & retiring locator placed under task A's subject)
+			taskDelay := "delayed-writer-task"
+			baseStore := newObjectRecoveryStore(seClient, clock)
+			_, baseRev, err := baseStore.Save(ctx, taskDelay, 0, []byte(`{"committed":"V0"}`))
+			if err != nil {
+				t.Fatalf("Save V0: %v", err)
+			}
+
+			// Stalled at body-write: live lease blocks premature abandonment; after lease expiry fresh reader
+			// abandons the incomplete candidate and recovers V0 intact; delayed writer is fenced!
+			stalledA := newObjectRecoveryStore(seClient, clock)
+			stalledA.candidateLease = 5 * time.Second
+			stalledA.beforeBodyWrite = func() error {
+				advance(2 * time.Second)
+				if _, _, _, _, _, loadErr := newObjectRecoveryStore(seClient, clock).Load(ctx, taskDelay); !errors.Is(loadErr, ErrRecoveryConflict) {
+					return fmt.Errorf("expected live-lease Load to return ErrRecoveryConflict, got %v", loadErr)
+				}
+				advance(10 * time.Second)
+				d, _, _, _, found, loadErr := newObjectRecoveryStore(seClient, clock).Load(ctx, taskDelay)
+				if loadErr != nil || !found || string(d) != `{"committed":"V0"}` {
+					return fmt.Errorf("expected expired-lease Load to recover V0, got found=%v data=%q err=%v", found, string(d), loadErr)
+				}
+				return nil
+			}
+			if _, _, err := stalledA.Save(ctx, taskDelay, baseRev, []byte(`{"stale":"A"}`)); !errors.Is(err, ErrRecoveryConflict) {
+				t.Fatalf("expected delayed writer at body-write to be fenced with ErrRecoveryConflict, got: %v", err)
+			}
+
+			// Stalled at promotion: candidate body was written, lease expires, fresh reader abandons & purges it,
+			// delayed writer is fenced at promotion, and retiring V0 leaves 0 entries!
+			_, _, curRev, _, found, err := newObjectRecoveryStore(seClient, clock).Load(ctx, taskDelay)
+			if err != nil || !found {
+				t.Fatalf("reload V0: found=%v err=%v", found, err)
+			}
+			stalledB := newObjectRecoveryStore(seClient, clock)
+			stalledB.candidateLease = 5 * time.Second
+			stalledB.beforePromoteCAS = func() error {
+				advance(10 * time.Second)
+				d, _, _, _, ok, loadErr := newObjectRecoveryStore(seClient, clock).Load(ctx, taskDelay)
+				if loadErr != nil || !ok || string(d) != `{"committed":"V0"}` {
+					return fmt.Errorf("expected expired-lease Load at promotion boundary to recover V0, got ok=%v data=%q err=%v", ok, string(d), loadErr)
+				}
+				return nil
+			}
+			if _, _, err := stalledB.Save(ctx, taskDelay, curRev, []byte(`{"stale":"B"}`)); !errors.Is(err, ErrRecoveryConflict) {
+				t.Fatalf("expected delayed writer at promotion to be fenced with ErrRecoveryConflict, got: %v", err)
+			}
+
+			finalData, finalVer, _, _, finalFound, err := newObjectRecoveryStore(seClient, clock).Load(ctx, taskDelay)
+			if err != nil || !finalFound || string(finalData) != `{"committed":"V0"}` {
+				t.Fatalf("final V0 check: found=%v data=%q err=%v", finalFound, string(finalData), err)
+			}
+			if err := newObjectRecoveryStore(seClient, clock).Retire(ctx, taskDelay, finalVer); err != nil {
+				t.Fatalf("Retire V0: %v", err)
+			}
+			if got := recoveryStreamCount(t); got != 0 {
+				t.Fatalf("recovery stream entries after delayed-writer tests = %d, want 0", got)
+			}
+		})
+
+		// 6. Cross-task locator substitution (task B's active & retiring locator placed under task A's subject)
 		// must be rejected on active load, replacement, and retirement while preserving BOTH tasks' data.
 		taskA, taskB := "cross-task-A", "cross-task-B"
 		verB, revB, err := freshStore.Save(ctx, taskB, 0, []byte(`{"owner":"B"}`))
@@ -683,7 +885,6 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		if err != nil {
 			t.Fatalf("parseVersionToken B: %v", err)
 		}
-		// Place B's active locator under A's subject.
 		bLocBytes, _ := json.Marshal(recoveryLocator{TaskID: taskB, Version: locB.Version})
 		if _, err := js.Publish(ctx, recoveryIndexSubject(taskA), bLocBytes); err != nil {
 			t.Fatalf("plant active B locator on A: %v", err)
@@ -694,7 +895,6 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		if _, _, err := freshStore.Save(ctx, taskA, revB, []byte(`{"owner":"A"}`)); err == nil {
 			t.Fatal("expected replacement Save on A with B's locator to fail closed")
 		}
-		// Place B's retiring locator under A's subject and verify Load rejects it without deleting B!
 		bRetiringBytes, _ := json.Marshal(recoveryLocator{TaskID: taskB, Version: locB.Version, Retiring: true})
 		if _, err := js.Publish(ctx, recoveryIndexSubject(taskA), bRetiringBytes); err != nil {
 			t.Fatalf("plant retiring B locator on A: %v", err)
@@ -702,13 +902,11 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		if _, _, _, _, _, err := freshStore.Load(ctx, taskA); err == nil {
 			t.Fatal("expected retiring Load of A with B's locator to fail closed")
 		}
-		// Task B's data MUST still be 100% intact!
 		gotBData, gotBVer, _, bRetiring, bFound, err := freshStore.Load(ctx, taskB)
 		if err != nil || !bFound || bRetiring || gotBVer != verB || string(gotBData) != `{"owner":"B"}` {
 			t.Fatalf("task B damaged by cross-task substitution on A: found=%v retiring=%v data=%q err=%v",
 				bFound, bRetiring, string(gotBData), err)
 		}
-		// Clean up planted A locator and retire B cleanly.
 		if idxS, idxErr := js.Stream(ctx, RunnerRecoveryIndexStream); idxErr == nil {
 			if m, mErr := idxS.GetLastMsgForSubject(ctx, recoveryIndexSubject(taskA)); mErr == nil {
 				_ = idxS.DeleteMsg(ctx, m.Sequence)
@@ -795,7 +993,7 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 				Messages: []modelwire.Message{modelwire.TextMessage("user", task.Prompt)},
 				Spends:   []pendingSpend{{MsgID: newSpendMsgID(task.TaskID, 1, 1), Data: d1}},
 			})
-			if _, _, err := newObjectRecoveryStore(seClient).Save(ctx, task.TaskID, 0, recBytes); err != nil {
+			if _, _, err := newObjectRecoveryStore(seClient, nil).Save(ctx, task.TaskID, 0, recBytes); err != nil {
 				t.Fatalf("seed spend-only checkpoint: %v", err)
 			}
 
