@@ -192,38 +192,9 @@ func TestRunner_SelfCorrectionSpendAttributionAndCapExhaustion(t *testing.T) {
 		}
 
 		// Verify 2 attributable ModelCallEvents landed on agent.spend.adjudicator.
-		stream, err := seClient.GetStream(ctx, persona.TaskStream)
-		if err != nil {
-			t.Fatalf("GetStream: %v", err)
-		}
-		var spendCount int
-		cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
-			FilterSubject: persona.SpendSubjectPrefix + "adjudicator",
-			AckPolicy:     jetstream.AckNonePolicy,
-			DeliverPolicy: jetstream.DeliverAllPolicy,
-		})
-		if err != nil {
-			t.Fatalf("CreateOrUpdateConsumer: %v", err)
-		}
-		batch, err := cons.FetchNoWait(10)
-		if err != nil {
-			t.Fatalf("FetchNoWait: %v", err)
-		}
-		for msg := range batch.Messages() {
-			decoded, decErr := decoder.Decode(msg.Data())
-			if decErr != nil {
-				t.Fatalf("decode spend: %v", decErr)
-			}
-			ev, ok := decoded.Payload().(*payload.ModelCallEvent)
-			if !ok {
-				t.Fatalf("spend payload = %T, want *payload.ModelCallEvent", decoded.Payload())
-			}
-			if ev.TaskID == task.TaskID {
-				spendCount++
-			}
-		}
-		if spendCount != 2 {
-			t.Fatalf("spend events for task = %d, want 2", spendCount)
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("spend events for task = %d, want 2", len(events))
 		}
 	})
 
@@ -1338,18 +1309,25 @@ func readSpendEventsForTask(
 	if err != nil {
 		t.Fatalf("CreateOrUpdateConsumer: %v", err)
 	}
-	batch, err := cons.FetchNoWait(50)
-	if err != nil {
-		t.Fatalf("FetchNoWait: %v", err)
-	}
 	var out []*payload.ModelCallEvent
-	for msg := range batch.Messages() {
-		decoded, decErr := decoder.Decode(msg.Data())
-		if decErr != nil {
-			t.Fatalf("decode spend: %v", decErr)
+	for {
+		batch, err := cons.FetchNoWait(100)
+		if err != nil {
+			t.Fatalf("FetchNoWait: %v", err)
 		}
-		if ev, ok := decoded.Payload().(*payload.ModelCallEvent); ok && ev.TaskID == taskID {
-			out = append(out, ev)
+		n := 0
+		for msg := range batch.Messages() {
+			n++
+			decoded, decErr := decoder.Decode(msg.Data())
+			if decErr != nil {
+				t.Fatalf("decode spend: %v", decErr)
+			}
+			if ev, ok := decoded.Payload().(*payload.ModelCallEvent); ok && ev.TaskID == taskID {
+				out = append(out, ev)
+			}
+		}
+		if n == 0 {
+			break
 		}
 	}
 	return out

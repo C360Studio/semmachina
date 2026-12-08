@@ -198,18 +198,25 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		if err != nil {
 			t.Fatalf("CreateOrUpdateConsumer: %v", err)
 		}
-		batch, err := cons.FetchNoWait(100)
-		if err != nil {
-			t.Fatalf("FetchNoWait: %v", err)
-		}
 		var out []*payload.ModelCallEvent
-		for msg := range batch.Messages() {
-			dec, decErr := decoder.Decode(msg.Data())
-			if decErr != nil {
-				t.Fatalf("decode spend: %v", decErr)
+		for {
+			batch, err := cons.FetchNoWait(100)
+			if err != nil {
+				t.Fatalf("FetchNoWait: %v", err)
 			}
-			if ev, ok := dec.Payload().(*payload.ModelCallEvent); ok && ev.TaskID == taskID {
-				out = append(out, ev)
+			n := 0
+			for msg := range batch.Messages() {
+				n++
+				dec, decErr := decoder.Decode(msg.Data())
+				if decErr != nil {
+					t.Fatalf("decode spend: %v", decErr)
+				}
+				if ev, ok := dec.Payload().(*payload.ModelCallEvent); ok && ev.TaskID == taskID {
+					out = append(out, ev)
+				}
+			}
+			if n == 0 {
+				break
 			}
 		}
 		return out
