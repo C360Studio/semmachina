@@ -3,8 +3,11 @@ package modelwire_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -324,6 +327,26 @@ func TestClient_DecodesUsageIndependentlyOfChoices(t *testing.T) {
 			wantUsageErr: true,
 		},
 		{
+			name:         "signed int overflow in prompt plus completion flags usage error",
+			body:         fmt.Sprintf(`{"id":"overflow","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":1,"total_tokens":1}}`, math.MaxInt),
+			wantUsageErr: true,
+		},
+		{
+			name:         "explicit zero total with nonzero prompt flags usage error",
+			body:         `{"id":"zero-total","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":0}}`,
+			wantUsageErr: true,
+		},
+		{
+			name:         "oversized malformed counter string keeps diagnostic bounded",
+			body:         `{"id":"huge-bad","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":"` + strings.Repeat("x", 1100*1024) + `"}}`,
+			wantUsageErr: true,
+		},
+		{
+			name:      "valid partial usage without total_tokens decodes cleanly",
+			body:      `{"id":"partial","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`,
+			wantUsage: &modelwire.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 0},
+		},
+		{
 			name: "omitted usage stays clean",
 			body: `{"id":"omitted","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`,
 		},
@@ -377,6 +400,9 @@ func TestClient_DecodesUsageIndependentlyOfChoices(t *testing.T) {
 			if tc.wantUsageErr {
 				if resp.UsageError == "" || resp.Usage != nil {
 					t.Fatalf("got Usage=%+v UsageError=%q, want nil Usage and non-empty UsageError", resp.Usage, resp.UsageError)
+				}
+				if len(resp.UsageError) > 128 {
+					t.Fatalf("UsageError len = %d, want <= 128 (bounded fixed diagnostic)", len(resp.UsageError))
 				}
 				return
 			}

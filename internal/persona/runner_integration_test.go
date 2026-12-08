@@ -6,8 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1014,6 +1017,20 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 				wantDiagErr: true,
 			},
 			{
+				name:        "overflow-total",
+				usageJSON:   fmt.Sprintf(`,"usage":{"prompt_tokens":%d,"completion_tokens":1,"total_tokens":1}`, math.MaxInt),
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:        "oversized-string-total",
+				usageJSON:   `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":"` + strings.Repeat("a", 1100*1024) + `"}`,
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
 				name:       "omitted-usage",
 				usageJSON:  ``,
 				wantStatus: "ok",
@@ -1079,8 +1096,8 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 				if events[1].Status != tc.wantStatus || events[1].TotalTokens != tc.wantTokens {
 					t.Fatalf("event[1] = %+v, want status=%s total_tokens=%d", events[1], tc.wantStatus, tc.wantTokens)
 				}
-				if tc.wantDiagErr && (events[1].Error == "" || events[1].PromptTokens != 0 || events[1].CompletionTokens != 0) {
-					t.Fatalf("event[1] = %+v, want non-empty diagnostic error and zeroed token counts", events[1])
+				if tc.wantDiagErr && (events[1].Error == "" || len(events[1].Error) > 256 || events[1].PromptTokens != 0 || events[1].CompletionTokens != 0) {
+					t.Fatalf("event[1] = %+v, want bounded non-empty diagnostic error (<=256 bytes) and zeroed token counts", events[1])
 				}
 			})
 		}

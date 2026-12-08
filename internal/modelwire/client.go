@@ -274,7 +274,7 @@ func decodeUsage(raw json.RawMessage) (*Usage, string) {
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &fields); err != nil || fields == nil {
-		return nil, fmt.Sprintf("provider returned malformed usage object: %v", err)
+		return nil, "provider returned malformed usage object"
 	}
 	prompt, hasPrompt, err := parseUsageField(fields, "prompt_tokens")
 	if err != nil {
@@ -288,7 +288,7 @@ func decodeUsage(raw json.RawMessage) (*Usage, string) {
 	if err != nil {
 		return nil, err.Error()
 	}
-	if hasTotal && total < prompt+completion {
+	if hasTotal && (prompt > total || completion > total-prompt) {
 		return nil, fmt.Sprintf("provider returned inconsistent token usage (prompt=%d completion=%d total=%d)",
 			prompt, completion, total)
 	}
@@ -309,14 +309,14 @@ func parseUsageField(fields map[string]json.RawMessage, name string) (int, bool,
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] == '+' {
-		return 0, true, fmt.Errorf("provider returned invalid usage %s=%s", name, string(trimmed))
+		return 0, true, fmt.Errorf("provider returned invalid usage counter %s", name)
 	}
 	v, err := strconv.ParseInt(string(trimmed), 10, 0)
 	if err != nil {
-		return 0, true, fmt.Errorf("provider returned non-integer usage %s=%s", name, string(trimmed))
+		return 0, true, fmt.Errorf("provider returned non-integer usage counter %s", name)
 	}
 	if v < 0 {
-		return 0, true, fmt.Errorf("provider returned negative usage %s=%d", name, v)
+		return 0, true, fmt.Errorf("provider returned negative usage counter %s", name)
 	}
 	return int(v), true, nil
 }

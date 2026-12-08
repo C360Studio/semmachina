@@ -52,6 +52,7 @@ const (
 	defaultSpendRetryDelay     = 50 * time.Millisecond
 	spendCancelFlushTimeout    = 3 * time.Second
 	defaultMaxPendingTurns     = 64
+	maxUsageDiagnosticBytes    = 256
 )
 
 // ErrPendingCapacityFull reports that the runner's in-process pending-turn
@@ -338,11 +339,11 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	// Atomically check TaskMessage digest binding and reserve bounded pending
 	// capacity BEFORE any buffered spend flush, provider call, tool dispatch,
 	// or LoopFailedEvent publication.
-	buf, err := r.reserveOrLoadSlot(task.TaskID, digest)
+	slot, buf, err := r.reserveOrLoadSlot(task.TaskID, digest)
 	if err != nil {
 		return err
 	}
-	defer r.releaseSlot(task.TaskID)
+	defer r.releaseSlot(task.TaskID, slot)
 
 	if buf != nil && len(buf.spends) > 0 {
 		if err := r.flushSpends(ctx, spendSubject, buf.spends); err != nil {
@@ -752,7 +753,7 @@ func applySanitizedUsage(event *payload.ModelCallEvent, resp *modelwire.ChatComp
 	}
 	u := resp.Usage
 	if u.PromptTokens < 0 || u.CompletionTokens < 0 || u.TotalTokens < 0 ||
-		(u.TotalTokens > 0 && u.TotalTokens < u.PromptTokens+u.CompletionTokens) {
+		(u.TotalTokens > 0 && (u.PromptTokens > u.TotalTokens || u.CompletionTokens > u.TotalTokens-u.PromptTokens)) {
 		msg := fmt.Sprintf("provider returned invalid token usage (prompt=%d completion=%d total=%d)",
 			u.PromptTokens, u.CompletionTokens, u.TotalTokens)
 		markUsageInvalid(event, msg)
@@ -764,13 +765,14 @@ func applySanitizedUsage(event *payload.ModelCallEvent, resp *modelwire.ChatComp
 }
 
 func markUsageInvalid(event *payload.ModelCallEvent, msg string) {
+	bounded := clip(msg, maxUsageDiagnosticBytes)
 	if event.Status == "ok" {
 		event.Status = "usage_invalid"
 	}
 	if event.Error == "" {
-		event.Error = msg
+		event.Error = bounded
 	} else {
-		event.Error = event.Error + "; " + msg
+		event.Error = event.Error + "; " + bounded
 	}
 }
 
@@ -818,36 +820,37 @@ func taskMessageDigest(task *payload.TaskMessage) ([sha256.Size]byte, error) {
 	return sha256.Sum256(raw), nil
 }
 
-func (r *Runner) reserveOrLoadSlot(taskID string, digest [sha256.Size]byte) (*bufferedTurn, error) {
+func (r *Runner) reserveOrLoadSlot(taskID string, digest [sha256.Size]byte) (*pendingSlot, *bufferedTurn, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if slot, exists := r.pending[taskID]; exists {
 		if slot.taskDigest != digest {
-			return nil, natsclient.TerminateDelivery(fmt.Errorf(
+			return nil, nil, natsclient.TerminateDelivery(fmt.Errorf(
 				"conflicting task delivery for buffered task %q: envelope digest does not match originating task",
 				taskID,
 			))
 		}
 		if slot.inFlight {
-			return nil, fmt.Errorf("task %q is already in flight on this runner", taskID)
+			return nil, nil, fmt.Errorf("task %q is already in flight on this runner", taskID)
 		}
 		slot.inFlight = true
-		return slot.turn, nil
+		return slot, slot.turn, nil
 	}
 	limit := r.maxPending
 	if limit <= 0 {
 		limit = defaultMaxPendingTurns
 	}
 	if len(r.pending) >= limit {
-		return nil, fmt.Errorf("%w (%d/%d)", ErrPendingCapacityFull, len(r.pending), limit)
+		return nil, nil, fmt.Errorf("%w (%d/%d)", ErrPendingCapacityFull, len(r.pending), limit)
 	}
-	r.pending[taskID] = &pendingSlot{taskDigest: digest, inFlight: true}
-	return nil, nil
+	slot := &pendingSlot{taskDigest: digest, inFlight: true}
+	r.pending[taskID] = slot
+	return slot, nil, nil
 }
 
-func (r *Runner) releaseSlot(taskID string) {
+func (r *Runner) releaseSlot(taskID string, owned *pendingSlot) {
 	r.mu.Lock()
-	if slot, ok := r.pending[taskID]; ok {
+	if slot, ok := r.pending[taskID]; ok && slot == owned {
 		slot.inFlight = false
 		if slot.turn == nil {
 			delete(r.pending, taskID)
@@ -874,7 +877,9 @@ func (r *Runner) clearBufferedSpends(taskID string) {
 
 func (r *Runner) clearBufferedTurn(taskID string) {
 	r.mu.Lock()
-	delete(r.pending, taskID)
+	if slot := r.pending[taskID]; slot != nil {
+		slot.turn = nil
+	}
 	r.mu.Unlock()
 }
 
