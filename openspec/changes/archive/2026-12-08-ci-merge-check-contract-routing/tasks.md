@@ -18,4 +18,4 @@
 
 - [x] 4.1 Run `task verify` (`ateam:doctor`, `lint`, `build`, `spec:check`, `test:unit`, `frontend:test`) and `task merge:check -- 17` with zero inline env overrides, then verify PR checks after marking ready.
 - [x] 4.2 Address round-1 review findings (`#issuecomment-7523098400`): narrow `merge-check.yml` base-checkout guarantee to policy/pin inputs (workflow-file edits governed by review until `Gate files` is adopted), key `ci.yml` `main` push concurrency by `github.run_id` so 3+ pushes never evict pending runs, and align skipped-job acceptance criteria in `spec.md`/`design.md`/`tasks.md` to GitHub's observable invariant (concludes `skipped` without publishing required contexts).
-- [ ] 4.3 Archive `openspec/changes/ci-merge-check-contract-routing` to `openspec/changes/archive/<date>-ci-merge-check-contract-routing/` in one docs-only commit after approving review record.
+- [x] 4.3 Archive `openspec/changes/ci-merge-check-contract-routing` to `openspec/changes/archive/2026-12-08-ci-merge-check-contract-routing/` in one docs-only commit after approving review record.
