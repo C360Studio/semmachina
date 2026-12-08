@@ -512,7 +512,9 @@ export function parseStackManifest(line) {
 	}
 	if (
 		typeof record.world_prefix !== 'string' ||
-		!/^c360\.semmachina\.[a-z0-9][a-z0-9-]*\.bellweather-maze$/.test(record.world_prefix)
+		!/^c360\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(
+			record.world_prefix
+		)
 	) {
 		throw new Error('invalid Bellweather world prefix');
 	}
@@ -526,11 +528,12 @@ export function buildSurfaceEnvironment(manifest) {
 		REAL_SURFACE_CAMPAIGN_ID: manifest.campaign_id,
 		REAL_SURFACE_DIAGNOSTICS_URL: manifest.diagnostics_url,
 		REAL_SURFACE_GRAPHQL_URL: manifest.graphql_url,
-		REAL_SURFACE_PLAYER_ID: `${manifest.world_prefix}.player.rowan`,
+		REAL_SURFACE_PLAYER_ID: `${manifest.world_prefix}.world.player.rowan`,
 		REAL_SURFACE_PLAYER_WS_URL: manifest.player_websocket_url,
+		REAL_SURFACE_WORLD_PLATFORM: parts[1],
 		REAL_SURFACE_WORLD_NAMESPACE: parts[2],
 		REAL_SURFACE_WORLD_PREFIX: manifest.world_prefix,
-		REAL_SURFACE_WORLD_TEMPLATE: parts[3]
+		REAL_SURFACE_WORLD_TEMPLATE: 'bellweather-maze'
 	});
 }
 
@@ -544,6 +547,7 @@ export function buildWebServerEnvironment(manifest) {
 		SEMMACHINA_GRAPHQL_URL: surface.REAL_SURFACE_GRAPHQL_URL,
 		SEMMACHINA_GRAPHQL_POSTURE: 'loopback',
 		SEMMACHINA_WORLD_ORG: 'c360',
+		SEMMACHINA_WORLD_PLATFORM: surface.REAL_SURFACE_WORLD_PLATFORM,
 		SEMMACHINA_WORLD_NAMESPACE: surface.REAL_SURFACE_WORLD_NAMESPACE,
 		SEMMACHINA_WORLD_TEMPLATE: surface.REAL_SURFACE_WORLD_TEMPLATE,
 		SEMMACHINA_PUBLIC_ORIGIN: 'https://127.0.0.1:4181',

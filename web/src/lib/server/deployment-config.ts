@@ -19,7 +19,7 @@ export type GraphQLPosture = 'loopback' | 'network_policy' | 'auth_proxy';
 
 export interface DeploymentScope {
 	readonly organization: string;
-	readonly platform: 'semmachina';
+	readonly platform: string;
 	readonly worldNamespace: string;
 	readonly template: string;
 	readonly basePrefix: string;
@@ -64,6 +64,17 @@ function required(environment: DeploymentEnvironment, key: string): string {
 function component(environment: DeploymentEnvironment, key: string): string {
 	const value = required(environment, key);
 	if (!COMPONENT.test(value)) throw new Error(`invalid ${key}`);
+	return value;
+}
+
+function optionalComponent(
+	environment: DeploymentEnvironment,
+	key: string,
+	fallback: string
+): string {
+	const value = environment[key];
+	if (value === undefined) return fallback;
+	if (value === '' || !COMPONENT.test(value)) throw new Error(`invalid ${key}`);
 	return value;
 }
 
@@ -185,7 +196,7 @@ export function isCanonicalEntityId(value: string): boolean {
 }
 
 export function isScopedEntityId(value: string, prefix: string): boolean {
-	return isCanonicalEntityId(value) && value.split('.').slice(0, 4).join('.') === prefix;
+	return isCanonicalEntityId(value) && value.split('.').slice(0, 3).join('.') === prefix;
 }
 
 export function isLocationEntityId(value: string, locationPrefix: string): boolean {
@@ -198,13 +209,14 @@ export function isCanonicalPredicate(value: string): boolean {
 
 export function loadDeploymentConfig(environment: DeploymentEnvironment): DeploymentConfig {
 	const organization = component(environment, 'SEMMACHINA_WORLD_ORG');
+	const platform = optionalComponent(environment, 'SEMMACHINA_WORLD_PLATFORM', 'local');
 	const worldNamespace = component(environment, 'SEMMACHINA_WORLD_NAMESPACE');
 	const template = component(environment, 'SEMMACHINA_WORLD_TEMPLATE');
-	const basePrefix = `${organization}.semmachina.${worldNamespace}.${template}`;
-	const locationPrefix = `${basePrefix}.location`;
+	const basePrefix = `${organization}.${platform}.${worldNamespace}`;
+	const locationPrefix = `${basePrefix}.world.location`;
 	const scope = Object.freeze({
 		organization,
-		platform: 'semmachina' as const,
+		platform,
 		worldNamespace,
 		template,
 		basePrefix,

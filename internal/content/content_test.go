@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/storage"
+	"github.com/c360studio/semengine/storage"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -18,13 +18,17 @@ import (
 
 const (
 	testOrg      = "testorg"
+	testPlatform = "dep1"
 	testNS       = "testns"
-	testTemplate = "starter"
 )
 
 func compose(t *testing.T, kind, instance string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID(testOrg, testNS, testTemplate, kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		domain = vocabulary.DomainWorld
+	}
+	id, err := vocabulary.ComposeEntityID(testOrg, testPlatform, testNS, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("compose %s/%s: %v", kind, instance, err)
 	}

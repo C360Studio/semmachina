@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/content"
@@ -123,7 +123,6 @@ func settledTurn(roll *payload.RollResult, rollRef, verdictRef content.Ref) *gra
 	return &graph.EntityState{
 		ID:          testTurnEntityID,
 		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion},
-		Version:     1,
 		UpdatedAt:   at,
 		Triples: []message.Triple{
 			fact(vocabulary.TurnPhaseCurrent, string(vocabulary.PhaseResolving)),

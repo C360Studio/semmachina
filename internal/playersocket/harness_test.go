@@ -18,8 +18,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/egress"
 	"github.com/c360studio/semmachina/internal/gateway"
@@ -80,7 +80,6 @@ func newFakeStore() *fakeStore {
 			MessageType: message.Type{
 				Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion,
 			},
-			Version: 1,
 			Triples: []message.Triple{{
 				Subject:   id,
 				Predicate: vocabulary.WorldEntityKind.String(),

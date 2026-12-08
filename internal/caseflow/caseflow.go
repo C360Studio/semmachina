@@ -37,7 +37,7 @@ func (*CaseState) ParentEntityID() string { return "" }
 func Workflow() lifecycle.Workflow {
 	return lifecycle.Workflow{
 		Name:            WorkflowName,
-		EntityIDPattern: "*.semmachina.*.*.case.*",
+		EntityIDPattern: "*.*.*.mystery.case.*",
 		Phases: []string{
 			string(vocabulary.CasePhaseColdOpen),
 			string(vocabulary.CasePhaseDiscovery),

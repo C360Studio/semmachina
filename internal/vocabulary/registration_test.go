@@ -4,9 +4,10 @@ import (
 	"strings"
 	"testing"
 
+	ssvocab "github.com/c360studio/semengine/vocabulary"
+	// shortcut: semstreams/processor/rule stays live until #7; remove when rule validation migrates to semengine
 	"github.com/c360studio/semstreams/processor/rule"
 	"github.com/c360studio/semstreams/processor/rule/expression"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )

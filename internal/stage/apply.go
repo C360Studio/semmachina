@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/c360studio/semstreams/graph"
-	semerrs "github.com/c360studio/semstreams/pkg/errs"
+	"github.com/c360studio/semengine/graph"
+	semerrs "github.com/c360studio/semengine/pkg/errs"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/effect"

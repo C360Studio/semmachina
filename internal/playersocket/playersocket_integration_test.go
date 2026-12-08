@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/message"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/content"
@@ -77,11 +77,11 @@ func startLive(t *testing.T, socketOpts ...playersocket.Option) *liveSocket {
 	h := testinfra.Require(t)
 	namespace := fmt.Sprintf("ws%d", worldCounter.Add(1))
 
-	store, err := graphio.NewStore(h.Client)
+	store, err := graphio.NewStore(h.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), h.Client, content.WithBucket("WS_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), h.SEClient, content.WithBucket("WS_"+namespace))
 	if err != nil {
 		t.Fatalf("content.NewObjectStore: %v", err)
 	}
@@ -94,7 +94,7 @@ func startLive(t *testing.T, socketOpts ...playersocket.Option) *liveSocket {
 	live := &liveSocket{
 		harness:    h,
 		graph:      store,
-		identity:   turn.Identity{Org: liveOrg, WorldNS: namespace, Template: liveTemplate},
+		identity:   turn.Identity{Org: liveOrg, Platform: "dep1", WorldNS: namespace, Template: liveTemplate},
 		namespace:  namespace,
 		campaignID: liveID(t, namespace, "campaign", "main"),
 		sceneID:    liveID(t, namespace, "scene", "gatehouse"),
@@ -182,7 +182,11 @@ func startLive(t *testing.T, socketOpts ...playersocket.Option) *liveSocket {
 
 func liveID(t *testing.T, namespace, kind, instance string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID(liveOrg, namespace, liveTemplate, kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		t.Fatalf("DomainForType(%q): unknown type", kind)
+	}
+	id, err := vocabulary.ComposeEntityID(liveOrg, "dep1", namespace, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("compose the %s id: %v", kind, err)
 	}

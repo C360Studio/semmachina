@@ -14,8 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/pkg/projection"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/projection"
+	"github.com/c360studio/semengine/pkg/types"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/content"
@@ -67,7 +68,11 @@ type liveGateway struct {
 
 func compose(t *testing.T, namespace, kind, instance string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID(liveOrg, namespace, liveTemplate, kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		t.Fatalf("DomainForType(%q): unknown type", kind)
+	}
+	id, err := vocabulary.ComposeEntityID(liveOrg, "dep1", namespace, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("ComposeEntityID: %v", err)
 	}
@@ -81,7 +86,7 @@ func startGateway(t *testing.T) *liveGateway {
 	harness := testinfra.Require(t)
 
 	namespace := fmt.Sprintf("gww%d", integrationCounter.Add(1))
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -166,7 +171,7 @@ func (l *liveGateway) bornPlayer(t *testing.T) {
 func (l *liveGateway) startIntake(t *testing.T) {
 	t.Helper()
 
-	backend, err := content.NewObjectStore(t.Context(), l.harness.Client,
+	backend, err := content.NewObjectStore(t.Context(), l.harness.SEClient,
 		content.WithBucket("GW_CONTENT_"+l.namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
@@ -177,7 +182,7 @@ func (l *liveGateway) startIntake(t *testing.T) {
 		t.Fatalf("content.NewStore: %v", err)
 	}
 
-	identity := turn.Identity{Org: liveOrg, WorldNS: l.namespace, Template: liveTemplate}
+	identity := turn.Identity{Org: liveOrg, Platform: "dep1", WorldNS: l.namespace, Template: liveTemplate}
 	recorder, err := turn.NewRecorder(l.store, contentStore, identity)
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
@@ -185,7 +190,7 @@ func (l *liveGateway) startIntake(t *testing.T) {
 	l.recorder = recorder
 
 	intake, err := turn.NewIntake(
-		l.harness.Client, recorder, message.NewDecoder(l.harness.Registry),
+		l.harness.Durable, recorder, message.NewDecoder(l.harness.SERegistry),
 		turn.WithStream(l.stream, l.subject),
 		turn.WithConsumerName(l.consumer))
 	if err != nil {
@@ -223,7 +228,7 @@ func (l *liveGateway) submit(t *testing.T, connID, key, text string) *payload.Su
 
 func (l *liveGateway) turnEntityID(t *testing.T, turnID string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID(liveOrg, l.namespace, liveTemplate, turn.TypeSegment, turnID)
+	id, err := vocabulary.ComposeEntityID(liveOrg, "dep1", l.namespace, vocabulary.DomainEngine, turn.TypeSegment, turnID)
 	if err != nil {
 		t.Fatalf("ComposeEntityID: %v", err)
 	}
@@ -371,11 +376,11 @@ func TestIntegration_ASecondTurnLeavesThePlayerHoldingOnePointer(t *testing.T) {
 		triples[index].Context = appendRequestID
 	}
 	appendClient, err := projection.NewMutationClient(projection.MutationClientConfig{
-		NATS: live.harness.Client,
+		NATS: live.harness.SEClient,
 		Contracts: []projection.Contract{{
 			Name:          "test-player-current-turn-append",
-			MessageType:   payload.Domain + "." + payload.CategoryWorldEntity + "." + payload.SchemaVersion,
-			EntityPattern: "*.semmachina.*.*.player.*",
+			MessageType:   types.Type{Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion},
+			EntityPattern: "*.*.*.world.player.*",
 			Groups: []projection.PredicateGroup{{
 				Name: "current-turn", Mode: projection.ModeAppend,
 				Predicates: projectioncontract.Predicates(projectioncontract.PlayerCurrentTurn),
@@ -396,8 +401,8 @@ func TestIntegration_ASecondTurnLeavesThePlayerHoldingOnePointer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("append control: %v", err)
 	}
-	if receipt.Commit != projection.CommitVerified {
-		t.Fatalf("append control receipt = %+v, want verified", receipt)
+	if receipt.KVRevision == 0 {
+		t.Fatalf("append control receipt = %+v, want non-zero revision", receipt)
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {

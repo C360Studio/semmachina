@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/natsclient"
+	"github.com/c360studio/semengine/natsclient"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/resume"
 	"github.com/c360studio/semmachina/internal/rulepack"
@@ -30,6 +31,7 @@ import (
 // that ignored that would report every turn in the campaign's history as waiting.
 type pendingWorld struct {
 	client       *natsclient.Client
+	durable      *graphio.DurableConsumer
 	stream       jetstream.Stream
 	agent        jetstream.Stream
 	prefix       string
@@ -69,11 +71,12 @@ func startPendingWorld(t *testing.T) *pendingWorld {
 		}
 	}
 	return &pendingWorld{
-		client:    harness.Client,
+		client:    harness.SEClient,
+		durable:   harness.Durable,
 		stream:    stream,
 		agent:     agent,
 		namespace: namespace,
-		prefix:    fmt.Sprintf("c360.semmachina.%s.starter.turn.", namespace),
+		prefix:    fmt.Sprintf("c360.dep1.%s.engine.turn.", namespace),
 	}
 }
 
@@ -198,7 +201,7 @@ func (w *pendingWorld) consume(t *testing.T, phase vocabulary.TurnPhase, want in
 		t.Fatalf("SubjectForPhase: %v", err)
 	}
 	got := make(chan struct{}, want+4)
-	if err := w.client.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
+	if err := w.durable.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
 		StreamName:    rulepack.StageStream,
 		ConsumerName:  rulepack.StageConsumerName(phase),
 		FilterSubject: subject,
@@ -215,7 +218,7 @@ func (w *pendingWorld) consume(t *testing.T, phase vocabulary.TurnPhase, want in
 	}); err != nil {
 		t.Fatalf("bind the %s consumer: %v", phase, err)
 	}
-	defer w.client.StopAllConsumers()
+	defer w.durable.StopAllConsumers()
 
 	for i := 0; i < want; i++ {
 		select {
@@ -259,7 +262,7 @@ func (w *pendingWorld) consumeCaseProgress(t *testing.T, want int) {
 func (w *pendingWorld) consumeAuxiliary(t *testing.T, consumerName, subject, label string, want int) {
 	t.Helper()
 	got := make(chan struct{}, want+4)
-	if err := w.client.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
+	if err := w.durable.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
 		StreamName: rulepack.StageStream, ConsumerName: consumerName,
 		FilterSubject: subject, DeliverPolicy: "all", AckPolicy: "explicit",
 		MaxDeliver: 0, AckWait: 20 * time.Second,
@@ -272,7 +275,7 @@ func (w *pendingWorld) consumeAuxiliary(t *testing.T, consumerName, subject, lab
 	}); err != nil {
 		t.Fatalf("bind the %s consumer: %v", label, err)
 	}
-	defer w.client.StopAllConsumers()
+	defer w.durable.StopAllConsumers()
 
 	for i := 0; i < want; i++ {
 		select {
@@ -303,7 +306,7 @@ func (w *pendingWorld) consumeAuxiliary(t *testing.T, consumerName, subject, lab
 func (w *pendingWorld) consumeTasks(t *testing.T, want int) {
 	t.Helper()
 	got := make(chan struct{}, want+4)
-	if err := w.client.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
+	if err := w.durable.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
 		StreamName:    persona.TaskStream,
 		ConsumerName:  w.consumerName,
 		FilterSubject: persona.TaskSubjectFilter,
@@ -320,7 +323,7 @@ func (w *pendingWorld) consumeTasks(t *testing.T, want int) {
 	}); err != nil {
 		t.Fatalf("bind the stand-in loop consumer: %v", err)
 	}
-	defer w.client.StopAllConsumers()
+	defer w.durable.StopAllConsumers()
 
 	for i := 0; i < want; i++ {
 		select {

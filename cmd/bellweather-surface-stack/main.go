@@ -19,11 +19,12 @@ import (
 	"syscall"
 	"time"
 
+	senats "github.com/c360studio/semengine/natsclient"
+	sepayloadregistry "github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semstreams/component"
 	ssconfig "github.com/c360studio/semstreams/config"
 	graphgateway "github.com/c360studio/semstreams/gateway/graph-gateway"
 	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/payloadbuiltins"
 	"github.com/c360studio/semstreams/payloadregistry"
 	graphquery "github.com/c360studio/semstreams/processor/graph-query"
 	"github.com/c360studio/semstreams/service"
@@ -133,17 +134,28 @@ func run(ctx context.Context, opts options) (runErr error) {
 	}
 	defer closeClient(queryClient)
 
-	readSurface, err := startReadSurface(runtimeCtx, queryClient, cfg.Registry, cfg.Org, cfg.WorldNS,
+	legacyPayloads := payloadregistry.New()
+	if err := payload.RegisterLegacyPayloads(legacyPayloads); err != nil {
+		return fmt.Errorf("register legacy surface payloads: %w", err)
+	}
+	readSurface, err := startReadSurface(runtimeCtx, queryClient, legacyPayloads, cfg.Org, cfg.WorldNS,
 		opts.graphAddr, engineLogger)
 	if err != nil {
 		return err
 	}
 	defer stopReadSurface(readSurface)
 
-	worldPrefix := strings.Join([]string{cfg.Org, vocabulary.PlatformSegment, cfg.WorldNS, templateID}, ".")
-	locationPrefix := worldPrefix + "." + string(vocabulary.EntityKindLocation)
-	locationID, err := vocabulary.ComposeEntityID(cfg.Org, cfg.WorldNS, templateID,
-		string(vocabulary.EntityKindLocation), "fete-green-place")
+	seObserverClient, closeObserver, err := connectObserverClient(runtimeCtx, freshNATS.URL, engineLogger)
+	if err != nil {
+		return err
+	}
+	defer closeObserver()
+
+	platform := resolvedPlatform(cfg.Platform)
+	worldPrefix := strings.Join([]string{cfg.Org, platform, cfg.WorldNS}, ".")
+	locationPrefix := worldPrefix + "." + vocabulary.DomainWorld + "." + string(vocabulary.EntityKindLocation)
+	locationID, err := vocabulary.ComposeEntityID(cfg.Org, platform, cfg.WorldNS,
+		vocabulary.DomainWorld, string(vocabulary.EntityKindLocation), "fete-green-place")
 	if err != nil {
 		return fmt.Errorf("compose readiness location: %w", err)
 	}
@@ -152,12 +164,12 @@ func run(ctx context.Context, opts options) (runErr error) {
 		return fmt.Errorf("beta.160 GraphQL readiness: %w", err)
 	}
 
-	observer, err := newProductionObserver(queryClient, engine)
+	observer, err := newProductionObserver(seObserverClient, engine)
 	if err != nil {
 		return fmt.Errorf("open authoritative observer: %w", err)
 	}
-	caseID, err := vocabulary.ComposeEntityID(cfg.Org, cfg.WorldNS, templateID,
-		string(vocabulary.EntityKindCase), "bellweather-case")
+	caseID, err := vocabulary.ComposeEntityID(cfg.Org, platform, cfg.WorldNS,
+		vocabulary.DomainMystery, string(vocabulary.EntityKindCase), "bellweather-case")
 	if err != nil {
 		return fmt.Errorf("compose case identity: %w", err)
 	}
@@ -174,11 +186,7 @@ func run(ctx context.Context, opts options) (runErr error) {
 		}
 	}()
 
-	ready := manifest{
-		Status: "ready", PlayerWebSocketURL: "ws://" + opts.playerAddr + cfg.Socket.Path,
-		GraphQLURL: graphqlURL, DiagnosticsURL: "http://" + opts.diagnosticAddr,
-		WorldPrefix: worldPrefix, CampaignID: engine.CampaignID(),
-	}
+	ready := buildReadyManifest(opts, cfg.Socket.Path, graphqlURL, worldPrefix, engine.CampaignID())
 	if err := json.NewEncoder(os.Stdout).Encode(ready); err != nil {
 		return fmt.Errorf("write ready manifest: %w", err)
 	}
@@ -192,6 +200,17 @@ func run(ctx context.Context, opts options) (runErr error) {
 			return nil
 		}
 		return context.Cause(runtimeCtx)
+	}
+}
+
+func buildReadyManifest(opts options, socketPath, graphqlURL, worldPrefix, campaignID string) manifest {
+	return manifest{
+		Status:             "ready",
+		PlayerWebSocketURL: "ws://" + opts.playerAddr + socketPath,
+		GraphQLURL:         graphqlURL,
+		DiagnosticsURL:     "http://" + opts.diagnosticAddr,
+		WorldPrefix:        worldPrefix,
+		CampaignID:         campaignID,
 	}
 }
 
@@ -228,11 +247,8 @@ func loadConfig(configPath, worldPath string, logger *slog.Logger) (boot.Config,
 	if err != nil {
 		return boot.Config{}, nil, err
 	}
-	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
-		return boot.Config{}, nil, err
-	}
-	if err := payload.RegisterPayloads(registry); err != nil {
+	registry := sepayloadregistry.New()
+	if err := payload.RegisterAllPayloads(registry); err != nil {
 		return boot.Config{}, nil, err
 	}
 	if err := vocabulary.RegisterPredicates(); err != nil {
@@ -361,8 +377,31 @@ func stopEngineSupervisor(cancel context.CancelCauseFunc, done <-chan struct{}, 
 	}
 }
 
+func resolvedPlatform(platform string) string {
+	if platform == "" {
+		return boot.DefaultPlatform
+	}
+	return platform
+}
+
 func closeClient(client *natsclient.Client) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = client.Close(ctx)
+}
+
+func connectObserverClient(ctx context.Context, url string, logger *slog.Logger) (*senats.Client, func(), error) {
+	client, err := senats.NewClient(url, senats.WithName("bellweather-surface-observer"), senats.WithLogger(logger))
+	if err != nil {
+		return nil, nil, fmt.Errorf("build SemEngine observer client: %w", err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		return nil, nil, fmt.Errorf("connect SemEngine observer client: %w", err)
+	}
+	closeFn := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.Close(closeCtx)
+	}
+	return client, closeFn, nil
 }

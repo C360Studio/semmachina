@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
+	"github.com/c360studio/semengine/graph"
 	sspersona "github.com/c360studio/semstreams/persona"
 
 	"github.com/c360studio/semmachina/internal/campaign"

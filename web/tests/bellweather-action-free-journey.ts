@@ -73,7 +73,7 @@ export async function completeActionFreeJourney(page: Page, worldPrefix: string)
 	await journeyStep('schematic world', async () => {
 		await expect(page.getByText('Schematic mode — some positions are inferred.')).toBeVisible();
 		for (const [localID, label] of locationLabels) {
-			const node = page.locator(`[data-node-id="${worldPrefix}.location.${localID}"]`);
+			const node = page.locator(`[data-node-id="${worldPrefix}.world.location.${localID}"]`);
 			await expect(node).toHaveAttribute('data-position-kind', 'schematic');
 			await expect(node.locator('text')).toHaveText(label);
 		}

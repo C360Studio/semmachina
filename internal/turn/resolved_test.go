@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/projectioncontract"
@@ -134,7 +134,7 @@ func TestAdvance_ResolvingAnOlderTurnDoesNotDragTheAdmissionGateBackwards(t *tes
 	const (
 		secondActionID = "act-2"
 		secondTurnID   = "turn-act-2"
-		secondEntityID = "c360.semmachina.world1.starter.turn.turn-act-2"
+		secondEntityID = "c360.dep1.world1.engine.turn.turn-act-2"
 	)
 
 	// The state is reached by the path pointPlayerAtTurn documents: the first
@@ -228,7 +228,7 @@ func TestTransition_AStaleRedeliveryDoesNotRunTheResolvedPointerBackwards(t *tes
 	const (
 		secondActionID = "act-2"
 		secondTurnID   = "turn-act-2"
-		secondEntityID = "c360.semmachina.world1.starter.turn.turn-act-2"
+		secondEntityID = "c360.dep1.world1.engine.turn.turn-act-2"
 	)
 
 	store := newFakeStore()

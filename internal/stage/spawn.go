@@ -8,7 +8,8 @@ import (
 	"time"
 
 	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/message"
+	// shortcut: semstreams/agentic TaskMessage implements semstreams/message.Payload; remove in #6 when agentic migrates off semstreams
+	legacymsg "github.com/c360studio/semstreams/message"
 
 	"github.com/c360studio/semmachina/internal/epistemic"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -311,7 +312,7 @@ func audienceFor(role persona.Role, trigger Trigger) (epistemic.AuthenticatedAud
 // intake decodes; publishing the bare TaskMessage would land bytes the consumer
 // reads as an unknown payload and drops.
 func (s *Spawner) publish(ctx context.Context, task agentic.TaskMessage) error {
-	envelope := message.NewBaseMessage(task.Schema(), &task, TaskSource)
+	envelope := legacymsg.NewBaseMessage(task.Schema(), &task, TaskSource)
 	data, err := json.Marshal(envelope)
 	if err != nil {
 		return fmt.Errorf("encode the %s task: %w", s.spec.Role, err)

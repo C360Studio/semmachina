@@ -21,11 +21,12 @@ import (
 	"testing"
 	"time"
 
+	segraph "github.com/c360studio/semengine/graph"
+	senats "github.com/c360studio/semengine/natsclient"
+	sepayloadregistry "github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semstreams/component"
 	ssconfig "github.com/c360studio/semstreams/config"
-	"github.com/c360studio/semstreams/graph"
 	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/payloadbuiltins"
 	"github.com/c360studio/semstreams/payloadregistry"
 	graphindex "github.com/c360studio/semstreams/processor/graph-index"
 	graphingest "github.com/c360studio/semstreams/processor/graph-ingest"
@@ -34,6 +35,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/testcontainers/testcontainers-go"
 
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
 )
 
@@ -72,11 +74,17 @@ const SubjectQueryEntity = "graph.ingest.query.entity"
 // test: container startup dominates the runtime, and isolation comes from
 // per-test entity IDs — disjoint world namespaces — instead.
 type Harness struct {
-	// Client is the connected NATS client.
+	// Client is the connected legacy NATS client.
 	Client *natsclient.Client
-	// Registry is the payload registry graph-ingest decodes with, populated by
-	// the same RegisterPayloads a binary bootstrap calls.
+	// SEClient is the connected SemEngine NATS client on the same broker.
+	SEClient *senats.Client
+	// Durable wraps SEClient for durable JetStream consumers with heartbeat.
+	Durable *graphio.DurableConsumer
+	// Registry is the legacy payload registry graph-ingest decodes with, populated by
+	// the same RegisterLegacyPayloads a binary bootstrap calls.
 	Registry *payloadregistry.Registry
+	// SERegistry is the SemEngine payload registry populated by RegisterAllPayloads.
+	SERegistry *sepayloadregistry.Registry
 
 	graphClient *natsclient.Client
 	ingest      *service.ComponentManager
@@ -195,13 +203,14 @@ func start() (*Harness, error) {
 	}
 
 	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
+	if err := payload.RegisterLegacyPayloads(registry); err != nil {
 		client.Terminate() //nolint:errcheck // best effort on the error path
-		return nil, fmt.Errorf("register framework payloads: %w", err)
+		return nil, fmt.Errorf("register legacy payloads: %w", err)
 	}
-	if err := payload.RegisterPayloads(registry); err != nil {
-		client.Terminate() //nolint:errcheck
-		return nil, fmt.Errorf("register semmachina payloads: %w", err)
+	seRegistry := sepayloadregistry.New()
+	if err := payload.RegisterAllPayloads(seRegistry); err != nil {
+		client.Terminate() //nolint:errcheck // best effort on the error path
+		return nil, fmt.Errorf("register SemEngine payloads: %w", err)
 	}
 
 	// Graph components own a dedicated connection. Package tests deliberately
@@ -225,16 +234,33 @@ func start() (*Harness, error) {
 		return nil, err
 	}
 
+	seClient, err := senats.NewClient(client.URL)
+	if err != nil {
+		_ = ingest.Stop(5 * time.Second)
+		_ = graphClient.Close(context.Background())
+		client.Terminate() //nolint:errcheck
+		return nil, fmt.Errorf("build SemEngine NATS client: %w", err)
+	}
+	if err := seClient.Connect(ctx); err != nil {
+		_ = ingest.Stop(5 * time.Second)
+		_ = graphClient.Close(context.Background())
+		client.Terminate() //nolint:errcheck
+		return nil, fmt.Errorf("connect SemEngine NATS client: %w", err)
+	}
+
 	harness := &Harness{
-		Client: client.Client, Registry: registry,
+		Client: client.Client, SEClient: seClient, Durable: graphio.NewDurableConsumer(seClient),
+		Registry: registry, SERegistry: seRegistry,
 		graphClient: graphClient, ingest: ingest,
 	}
 	harness.stop = func() {
+		harness.Durable.StopAllConsumers()
 		if harness.index != nil {
 			_ = harness.index.Stop(5 * time.Second)
 		}
 		_ = harness.ingest.Stop(5 * time.Second)
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = harness.SEClient.Close(closeCtx)
 		_ = harness.graphClient.Close(closeCtx)
 		cancel()
 		_ = client.Terminate()
@@ -351,7 +377,7 @@ func startGraphManager(
 // The read goes over the wire to the component rather than into the KV bucket
 // so the test observes what a consumer observes. It is a READ, so it does not
 // weaken the sole-writer claim.
-func (h *Harness) QueryEntity(ctx context.Context, id string) (*graph.EntityState, error) {
+func (h *Harness) QueryEntity(ctx context.Context, id string) (*segraph.EntityState, error) {
 	request, err := json.Marshal(map[string]string{"id": id})
 	if err != nil {
 		return nil, err
@@ -360,11 +386,19 @@ func (h *Harness) QueryEntity(ctx context.Context, id string) (*graph.EntityStat
 	if err != nil {
 		return nil, err
 	}
-	var exact graph.ExactEntity
+	var exact struct {
+		Entity           *segraph.EntityState `json:"entity"`
+		KVRevision       uint64               `json:"kv_revision"`
+		LegacyKVRevision uint64               `json:"kvRevision"`
+	}
 	if err := json.Unmarshal(response, &exact); err != nil {
 		return nil, fmt.Errorf("decode exact entity state: %w", err)
 	}
-	if exact.Entity == nil || exact.KVRevision == 0 {
+	rev := exact.KVRevision
+	if rev == 0 {
+		rev = exact.LegacyKVRevision
+	}
+	if exact.Entity == nil || rev == 0 {
 		return nil, errors.New("exact entity response has no entity or revision")
 	}
 	return exact.Entity.Clone(), nil
@@ -372,7 +406,7 @@ func (h *Harness) QueryEntity(ctx context.Context, id string) (*graph.EntityStat
 
 // AwaitEntity polls until the entity has an exact authoritative value. Missing
 // relationship targets remain absent in beta.160; no stub filtering is needed.
-func (h *Harness) AwaitEntity(t *testing.T, id string) *graph.EntityState {
+func (h *Harness) AwaitEntity(t *testing.T, id string) *segraph.EntityState {
 	t.Helper()
 	ctx := t.Context()
 
@@ -402,7 +436,7 @@ func (h *Harness) AwaitEntity(t *testing.T, id string) *graph.EntityState {
 // predicate hold?" is the question that distinguishes a reconcile-group write from
 // an append-lane one, and a helper that returned only the first would answer it
 // wrong every time.
-func ObjectsFor(state *graph.EntityState, predicate string) []any {
+func ObjectsFor(state *segraph.EntityState, predicate string) []any {
 	var out []any
 	for _, triple := range state.Triples {
 		if triple.Predicate == predicate {
@@ -413,7 +447,7 @@ func ObjectsFor(state *graph.EntityState, predicate string) []any {
 }
 
 // FirstObject returns the single object for a predicate, or nil.
-func FirstObject(state *graph.EntityState, predicate string) any {
+func FirstObject(state *segraph.EntityState, predicate string) any {
 	objects := ObjectsFor(state, predicate)
 	if len(objects) == 0 {
 		return nil
@@ -429,7 +463,7 @@ type TripleKey struct {
 
 // TripleSet reduces an entity to the facts it asserts, dropping the metadata
 // that legitimately changes between writes (timestamps, KV revision).
-func TripleSet(state *graph.EntityState) map[TripleKey]int {
+func TripleSet(state *segraph.EntityState) map[TripleKey]int {
 	out := make(map[TripleKey]int, len(state.Triples))
 	for _, triple := range state.Triples {
 		out[TripleKey{Predicate: triple.Predicate, Object: fmt.Sprint(triple.Object)}]++

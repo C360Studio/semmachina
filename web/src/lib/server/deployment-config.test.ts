@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { loadDeploymentConfig } from './deployment-config';
+import { isLocationEntityId, isScopedEntityId, loadDeploymentConfig } from './deployment-config';
 
 const baseEnvironment = {
 	SEMMACHINA_GRAPHQL_URL: 'http://127.0.0.1:8080/graphql',
@@ -11,18 +13,63 @@ const baseEnvironment = {
 } as const;
 
 describe('loadDeploymentConfig', () => {
-	it('derives and freezes the active base and location prefixes on the server', () => {
+	// spec: world-loading / Deterministic canonical entity ID derivation
+	it('derives and freezes the active base and location prefixes matching Go boot DefaultPlatform when platform is omitted', () => {
+		const goBootConfig = readFileSync(
+			resolve(process.cwd(), '..', 'internal', 'boot', 'config.go'),
+			'utf8'
+		);
+		const defaultPlatformMatch = goBootConfig.match(/DefaultPlatform\s*=\s*"([^"]+)"/);
+		expect(defaultPlatformMatch?.[1]).toBe('local');
+
 		const config = loadDeploymentConfig(baseEnvironment);
 		expect(config.scope).toEqual({
 			organization: 'c360',
-			platform: 'semmachina',
+			platform: defaultPlatformMatch?.[1],
 			worldNamespace: 'bellweather',
 			template: 'bellweather-maze',
-			basePrefix: 'c360.semmachina.bellweather.bellweather-maze',
-			locationPrefix: 'c360.semmachina.bellweather.bellweather-maze.location'
+			basePrefix: 'c360.local.bellweather',
+			locationPrefix: 'c360.local.bellweather.world.location'
 		});
+		expect(
+			isScopedEntityId('c360.local.bellweather.world.player.rowan', config.scope.basePrefix)
+		).toBe(true);
+		expect(
+			isLocationEntityId(
+				'c360.local.bellweather.world.location.fete-green-place',
+				config.scope.locationPrefix
+			)
+		).toBe(true);
+		expect(
+			isScopedEntityId('c360.semmachina.bellweather.world.player.rowan', config.scope.basePrefix)
+		).toBe(false);
 		expect(Object.isFrozen(config)).toBe(true);
 		expect(Object.isFrozen(config.scope)).toBe(true);
+	});
+
+	// spec: world-loading / Deterministic canonical entity ID derivation
+	it('uses configured non-default platform in ADR-102 scope prefixes and clock checks', () => {
+		const config = loadDeploymentConfig({
+			...baseEnvironment,
+			SEMMACHINA_WORLD_PLATFORM: 'dep1',
+			SEMMACHINA_CLOCK_ENTITY_ID: 'c360.dep1.bellweather.engine.campaign.main',
+			SEMMACHINA_CLOCK_PREDICATE: 'campaign.clock.current',
+			SEMMACHINA_CLOCK_LABEL: 'Village time',
+			SEMMACHINA_CLOCK_UNIT: 'minute',
+			SEMMACHINA_CLOCK_VALUE_TYPE: 'number'
+		});
+		expect(config.scope).toEqual({
+			organization: 'c360',
+			platform: 'dep1',
+			worldNamespace: 'bellweather',
+			template: 'bellweather-maze',
+			basePrefix: 'c360.dep1.bellweather',
+			locationPrefix: 'c360.dep1.bellweather.world.location'
+		});
+		expect(config.clock).toMatchObject({
+			state: 'configured',
+			entityId: 'c360.dep1.bellweather.engine.campaign.main'
+		});
 	});
 
 	it.each([
@@ -30,6 +77,8 @@ describe('loadDeploymentConfig', () => {
 		['SEMMACHINA_GRAPHQL_URL', 'file:///tmp/graph'],
 		['SEMMACHINA_GRAPHQL_URL', 'http://user:secret@127.0.0.1/graphql'],
 		['SEMMACHINA_WORLD_ORG', 'bad.org'],
+		['SEMMACHINA_WORLD_PLATFORM', ''],
+		['SEMMACHINA_WORLD_PLATFORM', 'bad.platform'],
 		['SEMMACHINA_WORLD_NAMESPACE', ''],
 		['SEMMACHINA_WORLD_TEMPLATE', 'bad/template'],
 		['SEMMACHINA_GRAPHQL_POSTURE', 'private_network']
@@ -139,10 +188,11 @@ describe('loadDeploymentConfig', () => {
 		expect(loadDeploymentConfig(baseEnvironment).clock).toEqual({ state: 'not_configured' });
 	});
 
+	// spec: world-loading / Deterministic canonical entity ID derivation
 	it('accepts one exact in-scope typed clock fact from server configuration', () => {
 		const config = loadDeploymentConfig({
 			...baseEnvironment,
-			SEMMACHINA_CLOCK_ENTITY_ID: 'c360.semmachina.bellweather.bellweather-maze.campaign.main',
+			SEMMACHINA_CLOCK_ENTITY_ID: 'c360.local.bellweather.engine.campaign.main',
 			SEMMACHINA_CLOCK_PREDICATE: 'campaign.clock.current',
 			SEMMACHINA_CLOCK_LABEL: 'Village time',
 			SEMMACHINA_CLOCK_UNIT: 'minute',
@@ -150,7 +200,7 @@ describe('loadDeploymentConfig', () => {
 		});
 		expect(config.clock).toEqual({
 			state: 'configured',
-			entityId: 'c360.semmachina.bellweather.bellweather-maze.campaign.main',
+			entityId: 'c360.local.bellweather.engine.campaign.main',
 			predicate: 'campaign.clock.current',
 			label: 'Village time',
 			unit: 'minute',
@@ -159,14 +209,11 @@ describe('loadDeploymentConfig', () => {
 	});
 
 	it.each([
-		[
-			'only entity',
-			{ SEMMACHINA_CLOCK_ENTITY_ID: 'c360.semmachina.bellweather.bellweather-maze.campaign.main' }
-		],
+		['only entity', { SEMMACHINA_CLOCK_ENTITY_ID: 'c360.local.bellweather.engine.campaign.main' }],
 		[
 			'foreign entity',
 			{
-				SEMMACHINA_CLOCK_ENTITY_ID: 'other.semmachina.bellweather.bellweather-maze.campaign.main',
+				SEMMACHINA_CLOCK_ENTITY_ID: 'other.local.bellweather.engine.campaign.main',
 				SEMMACHINA_CLOCK_PREDICATE: 'campaign.clock.current',
 				SEMMACHINA_CLOCK_LABEL: 'Village time',
 				SEMMACHINA_CLOCK_UNIT: 'minute',
@@ -176,7 +223,7 @@ describe('loadDeploymentConfig', () => {
 		[
 			'malformed predicate',
 			{
-				SEMMACHINA_CLOCK_ENTITY_ID: 'c360.semmachina.bellweather.bellweather-maze.campaign.main',
+				SEMMACHINA_CLOCK_ENTITY_ID: 'c360.local.bellweather.engine.campaign.main',
 				SEMMACHINA_CLOCK_PREDICATE: 'clock',
 				SEMMACHINA_CLOCK_LABEL: 'Village time',
 				SEMMACHINA_CLOCK_UNIT: 'minute',
@@ -186,7 +233,7 @@ describe('loadDeploymentConfig', () => {
 		[
 			'unknown value type',
 			{
-				SEMMACHINA_CLOCK_ENTITY_ID: 'c360.semmachina.bellweather.bellweather-maze.campaign.main',
+				SEMMACHINA_CLOCK_ENTITY_ID: 'c360.local.bellweather.engine.campaign.main',
 				SEMMACHINA_CLOCK_PREDICATE: 'campaign.clock.current',
 				SEMMACHINA_CLOCK_LABEL: 'Village time',
 				SEMMACHINA_CLOCK_UNIT: 'minute',

@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -19,9 +19,9 @@ import (
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
-var testIdentity = campaign.Identity{Org: "c360", WorldNS: "world1", Template: "starter"}
+var testIdentity = campaign.Identity{Org: "c360", Platform: "dep1", WorldNS: "world1", Template: "starter"}
 
-const testCampaignID = "c360.semmachina.world1.starter.campaign.main"
+const testCampaignID = "c360.dep1.world1.engine.campaign.main"
 
 var testClock = func() time.Time { return time.Date(2026, 7, 28, 9, 15, 30, 0, time.UTC) }
 
@@ -428,11 +428,11 @@ func TestNewGate_RejectsAnIdentityThatCannotCompose(t *testing.T) {
 		wantErr  string
 	}{
 		{"no org", campaign.Identity{WorldNS: "world1", Template: "starter"}, "org"},
-		{"no namespace", campaign.Identity{Org: "c360", Template: "starter"}, "namespace"},
-		{"no template", campaign.Identity{Org: "c360", WorldNS: "world1"}, "template"},
+		{"no namespace", campaign.Identity{Org: "c360", Platform: "dep1", Template: "starter"}, "namespace"},
+		{"no template", campaign.Identity{Org: "c360", Platform: "dep1", WorldNS: "world1"}, "template"},
 		{
 			"a dotted namespace would add ID positions",
-			campaign.Identity{Org: "c360", WorldNS: "world.1", Template: "starter"},
+			campaign.Identity{Org: "c360", Platform: "dep1", WorldNS: "world.1", Template: "starter"},
 			"dot",
 		},
 	}

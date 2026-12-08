@@ -8,10 +8,10 @@ const scope: DeploymentScope = Object.freeze({
 	platform: 'semmachina',
 	worldNamespace: 'world1',
 	template: 'village',
-	basePrefix: 'c360.semmachina.world1.village',
-	locationPrefix: 'c360.semmachina.world1.village.location'
+	basePrefix: 'c360.semmachina.world1',
+	locationPrefix: 'c360.semmachina.world1.world.location'
 });
-const entityId = `${scope.basePrefix}.campaign.clock`;
+const entityId = `${scope.basePrefix}.engine.campaign.clock`;
 const predicate = 'campaign.clock.current';
 const configured: ClockConfig = Object.freeze({
 	state: 'configured',
@@ -127,7 +127,7 @@ describe('projectClockFact', () => {
 					{
 						subject: entityId,
 						predicate: 'campaign.clock.owner',
-						object: `${scope.basePrefix}.campaign.owner`,
+						object: `${scope.basePrefix}.engine.campaign.owner`,
 						datatype: '@id'
 					},
 					{ subject: entityId, predicate: 'campaign.clock.running', object: true },
@@ -150,7 +150,7 @@ describe('projectClockFact', () => {
 		[
 			'mismatched in-scope subject',
 			rawClock(317, {
-				triples: [{ subject: `${scope.basePrefix}.campaign.other`, predicate, object: 317 }]
+				triples: [{ subject: `${scope.basePrefix}.engine.campaign.other`, predicate, object: 317 }]
 			})
 		],
 		[
@@ -277,12 +277,12 @@ describe('projectClockFact', () => {
 		[
 			'returned entity',
 			configured,
-			rawClock(317, { id: 'c360.semmachina.world10.village.campaign.clock' })
+			rawClock(317, { id: 'c360.semmachina.world10.engine.campaign.clock' })
 		],
 		[
 			'mismatched returned entity',
 			configured,
-			rawClock(317, { id: `${scope.basePrefix}.campaign.other` })
+			rawClock(317, { id: `${scope.basePrefix}.engine.campaign.other` })
 		],
 		[
 			'fact subject',
@@ -290,7 +290,7 @@ describe('projectClockFact', () => {
 			rawClock(317, {
 				triples: [
 					{
-						subject: 'c360.semmachina.world10.village.campaign.clock',
+						subject: 'c360.semmachina.world10.engine.campaign.clock',
 						predicate,
 						object: 317
 					}

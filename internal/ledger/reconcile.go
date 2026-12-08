@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/c360studio/semstreams/graph"
+	"github.com/c360studio/semengine/graph"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -37,7 +37,7 @@ const maxReconcilePages = 1000
 // world's turns" is exactly the kind of duplication that ends up answering the
 // question differently on one of the two boot paths.
 func TurnPrefixForCampaign(campaignID string) (string, error) {
-	return vocabulary.SiblingTypePrefix(campaignID, TurnTypeSegment)
+	return vocabulary.SiblingTypePrefix(campaignID, vocabulary.DomainEngine, TurnTypeSegment)
 }
 
 // TurnFailure is one turn the reconciliation could not archive.

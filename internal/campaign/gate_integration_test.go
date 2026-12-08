@@ -30,11 +30,11 @@ func realGate(t *testing.T, worldNS string, opts ...campaign.GateOption) (*campa
 	t.Helper()
 	harness := testinfra.Require(t)
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	identity := campaign.Identity{Org: "c360", WorldNS: worldNS, Template: "starter"}
+	identity := campaign.Identity{Org: "c360", Platform: "dep1", WorldNS: worldNS, Template: "starter"}
 	gate, err := campaign.NewGate(store, identity, opts...)
 	if err != nil {
 		t.Fatalf("NewGate: %v", err)
@@ -200,11 +200,11 @@ func TestIntegration_SeedSurvivesANewClientOverTheSameGraph(t *testing.T) {
 		t.Fatalf("Claim: %v", err)
 	}
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	reboot, err := campaign.NewGate(store, campaign.Identity{Org: "c360", WorldNS: "gateworld5", Template: "starter"})
+	reboot, err := campaign.NewGate(store, campaign.Identity{Org: "c360", Platform: "dep1", WorldNS: "gateworld5", Template: "starter"})
 	if err != nil {
 		t.Fatalf("NewGate: %v", err)
 	}

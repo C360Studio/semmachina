@@ -3,7 +3,7 @@ package vocabulary
 import (
 	"fmt"
 
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 )
 
 // StorageRefProperty is the property segment every storage-reference predicate

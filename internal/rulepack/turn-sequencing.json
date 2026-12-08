@@ -6,7 +6,7 @@
     "description": "The turn's first hop. It matches with eq rather than the transition operator because a transition condition needs a recorded previous value and returns false on an entity's FIRST evaluation (design F3) — and a turn entity is CREATED directly in `accepted` by intake's atomic create, so a transition-guarded rule would never fire for it at all.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "accepted", "required": false }
     ],
@@ -24,7 +24,7 @@
     "description": "Both a real casekeeper decision and the deterministic non-mystery no-op commit one case-decision reference. Rules branch on the pointer's arrival, never on action prose or private case content.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "interpreting", "required": false },
       { "field": "turn.case-decision.ref", "operator": "ne", "value": "", "required": false }
@@ -47,7 +47,7 @@
     "description": "The adjudicator's REPORTED roll gate routes the turn, never the advisory (plausibility, risk) mapping: the persona that read the fiction holds that authority (design D12). The phase condition is eq and not transition because the phase moved to `adjudicating` when the stage was ENTERED — the verdict lands later, with the phase unchanged, so a transition condition would be false at exactly the moment this rule must fire.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "adjudicating", "required": false },
       { "field": "turn.verdict.requires-roll", "operator": "eq", "value": true, "required": false }
@@ -66,7 +66,7 @@
     "description": "The no-roll path (design D3): the verdict declared a single `auto` band and no roll-result triple is ever created for this turn. The applying phase admits `adjudicating` directly for exactly this reason.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "adjudicating", "required": false },
       { "field": "turn.verdict.requires-roll", "operator": "eq", "value": false, "required": false }
@@ -85,7 +85,7 @@
     "description": "The band the dice selected is matched against the closed roll-band set rather than tested for non-emptiness, so a turn carrying `auto` here — a band the dice cannot select — does not advance. The value set is verified against vocabulary.RollBands() when the pack loads.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "resolving", "required": false },
       { "field": "turn.roll.band", "operator": "in", "value": ["miss", "partial", "full"], "required": false }
@@ -104,7 +104,7 @@
     "description": "The rule matches only structural artifacts. The progress component loads their content and records either one deterministic lifecycle event or an exact no-op barrier.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "applying", "required": false },
       { "field": "turn.effects.batch", "operator": "ne", "value": "", "required": false },
@@ -125,7 +125,7 @@
     "description": "The applier lands the batch marker LAST, after every per-entity merge succeeded, so its presence is what says the world actually changed. A batch that was refused fails the turn instead, and a failed turn is terminal — it never reaches narration.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "applying", "required": false },
       { "field": "turn.effects.batch", "operator": "ne", "value": "", "required": false },
@@ -147,7 +147,7 @@
     "description": "Every companion path lands one exact structural stage record, including no bond, no trigger, and exhausted outcomes. Narration waits on that record and never on companion prose.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "companion", "required": false },
       { "field": "turn.companion-stage.ref", "operator": "ne", "value": "", "required": false }
@@ -166,7 +166,7 @@
     "description": "This rule is why `*.ref` predicates stay rule-matchable. It branches on the ARRIVAL of a pointer at prose, never on the prose: a reference tells the pack that the narrator finished and tells it nothing about what was said. Flagging turn.narration.ref rule-opaque would fail this whole pack at load.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       { "field": "turn.phase.current", "operator": "eq", "value": "narrating", "required": false },
       { "field": "turn.narration.ref", "operator": "ne", "value": "", "required": false }
@@ -185,7 +185,7 @@
     "description": "Here the phase MOVE is the event, so this is the one hop where the transition operator is the right guard rather than the wrong one — and its `from` set is verified against vocabulary.PhasePredecessors(complete) when the pack loads, so the FSM is stated once and the pack is checked against it rather than restating it.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       {
         "field": "turn.phase.current",
@@ -209,7 +209,7 @@
     "description": "The same notification for the other ending, because everything downstream of it owes the player an answer either way: the campaign ledger records failed turns alongside completed ones, and an egress adapter that only spoke about successes would leave a player waiting on a turn that already ended.",
     "enabled": true,
     "logic": "and",
-    "entity": { "pattern": "*.semmachina.*.*.turn.*" },
+    "entity": { "pattern": "*.*.*.engine.turn.*" },
     "conditions": [
       {
         "field": "turn.phase.current",

@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -33,6 +33,7 @@ func TestExperienceValidate_RequiresCanonicalPackIDs(t *testing.T) {
 	}
 }
 
+// spec: experience-packs / Experience selection is durable campaign provenance
 func TestGateClaim_FreshCreateAtomicallyStoresSeedAndExperience(t *testing.T) {
 	store := newFakeStore()
 	gate := newTestGate(t, store)
@@ -50,6 +51,7 @@ func TestGateClaim_FreshCreateAtomicallyStoresSeedAndExperience(t *testing.T) {
 	}
 	want := map[string]string{
 		vocabulary.CampaignSeedValue.String():               claim.Seed.String(),
+		vocabulary.CampaignTemplateID.String():              testIdentity.Template,
 		vocabulary.CampaignExperiencePersonaPack.String():   testExperience.PersonaPack,
 		vocabulary.CampaignExperienceMechanicsPack.String(): testExperience.MechanicsPack,
 	}
@@ -106,6 +108,68 @@ func TestGateClaim_RefusesStoredExperienceMismatch(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("mismatch error %q does not name %q", err, want)
 		}
+	}
+}
+
+// spec: world-loading / Deterministic canonical entity ID derivation
+func TestGateClaim_RefusesDifferentTemplateInSameInstanceWithIdenticalExperience(t *testing.T) {
+	store := newFakeStore()
+	gateA := newTestGate(t, store)
+	if _, err := gateA.Claim(t.Context(), testExperience); err != nil {
+		t.Fatalf("fresh Claim template A: %v", err)
+	}
+
+	identityB := testIdentity
+	identityB.Template = "bellweather-maze"
+	gateB, err := campaign.NewGate(store, identityB, campaign.WithClock(testClock))
+	if err != nil {
+		t.Fatalf("NewGate template B: %v", err)
+	}
+	_, err = gateB.Claim(t.Context(), testExperience)
+	if !errors.Is(err, campaign.ErrTemplateMismatch) {
+		t.Fatalf("Claim template B error = %v, want ErrTemplateMismatch", err)
+	}
+	if !strings.Contains(err.Error(), testIdentity.Template) || !strings.Contains(err.Error(), identityB.Template) {
+		t.Fatalf("mismatch error %q must name both %q and %q", err, testIdentity.Template, identityB.Template)
+	}
+}
+
+// spec: world-loading / Deterministic canonical entity ID derivation
+func TestGateClaim_RefusesMissingOrMismatchedTemplateOnBirthReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*graph.EntityState)
+		wantError error
+	}{
+		{
+			name: "missing template triple",
+			mutate: func(state *graph.EntityState) {
+				state.Triples = removePredicate(state.Triples, vocabulary.CampaignTemplateID.String())
+			},
+		},
+		{
+			name: "mismatched template triple",
+			mutate: func(state *graph.EntityState) {
+				setPredicateObject(state, vocabulary.CampaignTemplateID.String(), "other-template")
+			},
+			wantError: campaign.ErrTemplateMismatch,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			gate := newTestGate(t, store)
+			if _, err := gate.Claim(t.Context(), testExperience); err != nil {
+				t.Fatalf("fresh Claim: %v", err)
+			}
+			tc.mutate(store.entities[testCampaignID])
+			_, err := gate.Claim(t.Context(), testExperience)
+			if err == nil {
+				t.Fatal("Claim accepted corrupt or mismatched template provenance")
+			}
+			if tc.wantError != nil && !errors.Is(err, tc.wantError) {
+				t.Fatalf("error = %v, want %v", err, tc.wantError)
+			}
+		})
 	}
 }
 

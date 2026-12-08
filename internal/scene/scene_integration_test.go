@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -56,7 +56,11 @@ type liveScene struct {
 
 func (l *liveScene) id(t *testing.T, kind, instance string) string {
 	t.Helper()
-	composed, err := vocabulary.ComposeEntityID(testOrg, l.namespace, testTemplate, kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		t.Fatalf("DomainForType(%q): unknown type", kind)
+	}
+	composed, err := vocabulary.ComposeEntityID(testOrg, "dep1", l.namespace, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("compose %s/%s: %v", kind, instance, err)
 	}
@@ -107,7 +111,7 @@ func startScene(t *testing.T) *liveScene {
 	harness := testinfra.Require(t)
 	harness.RequireIndex(t)
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -166,7 +170,7 @@ func startScene(t *testing.T) *liveScene {
 func (l *liveScene) submitAction(t *testing.T) {
 	t.Helper()
 
-	backend, err := content.NewObjectStore(t.Context(), l.harness.Client,
+	backend, err := content.NewObjectStore(t.Context(), l.harness.SEClient,
 		content.WithBucket("SCENE_CONTENT_"+l.namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
@@ -177,7 +181,7 @@ func (l *liveScene) submitAction(t *testing.T) {
 		t.Fatalf("content.NewStore: %v", err)
 	}
 
-	identity := turn.Identity{Org: testOrg, WorldNS: l.namespace, Template: testTemplate}
+	identity := turn.Identity{Org: testOrg, Platform: "dep1", WorldNS: l.namespace, Template: "starter"}
 	recorder, err := turn.NewRecorder(l.store, contentStore, identity)
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)

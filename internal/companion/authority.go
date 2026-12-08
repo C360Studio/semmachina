@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -147,18 +147,22 @@ func (a *Authority) ValidateBond(
 	if state == nil {
 		return nil, integrity("bond %s is missing", bondID)
 	}
-	if err := requireStateKind(state, vocabulary.EntityKindCompanionBond); err != nil {
-		return nil, err
-	}
-	playerID, err := exactImportedString(state, vocabulary.CompanionBondPlayer)
+	expectedTemplate, err := a.campaignTemplateID(ctx, bondID)
 	if err != nil {
 		return nil, err
 	}
-	companionID, err := exactImportedString(state, vocabulary.CompanionBondCharacter)
+	if err := requireStateKind(state, vocabulary.EntityKindCompanionBond, expectedTemplate); err != nil {
+		return nil, err
+	}
+	playerID, err := exactImportedString(state, vocabulary.CompanionBondPlayer, expectedTemplate)
 	if err != nil {
 		return nil, err
 	}
-	policyText, err := exactImportedString(state, vocabulary.CompanionBondPolicy)
+	companionID, err := exactImportedString(state, vocabulary.CompanionBondCharacter, expectedTemplate)
+	if err != nil {
+		return nil, err
+	}
+	policyText, err := exactImportedString(state, vocabulary.CompanionBondPolicy, expectedTemplate)
 	if err != nil {
 		return nil, err
 	}
@@ -185,10 +189,10 @@ func (a *Authority) ValidateBond(
 	if err != nil {
 		return nil, a.referentError("player", playerID, err)
 	}
-	if err := requireStateKind(player, vocabulary.EntityKindPlayer); err != nil {
+	if err := requireStateKind(player, vocabulary.EntityKindPlayer, expectedTemplate); err != nil {
 		return nil, err
 	}
-	controlled, err := exactImportedString(player, vocabulary.PlayerCharacterCurrent)
+	controlled, err := exactImportedString(player, vocabulary.PlayerCharacterCurrent, expectedTemplate)
 	if err != nil {
 		return nil, err
 	}
@@ -199,10 +203,10 @@ func (a *Authority) ValidateBond(
 	if err != nil {
 		return nil, a.referentError("companion", companionID, err)
 	}
-	if err := requireStateKind(companionState, vocabulary.EntityKindCharacter); err != nil {
+	if err := requireStateKind(companionState, vocabulary.EntityKindCharacter, expectedTemplate); err != nil {
 		return nil, err
 	}
-	candidateText, err := exactImportedString(companionState, vocabulary.CompanionCandidatePolicy)
+	candidateText, err := exactImportedString(companionState, vocabulary.CompanionCandidatePolicy, expectedTemplate)
 	if err != nil {
 		return nil, fmt.Errorf("%w: companion candidate: %v", ErrBondIntegrity, err)
 	}
@@ -230,7 +234,7 @@ func (a *Authority) ValidateBond(
 	}
 	parsedPlayer, _ := types.ParseEntityID(playerID)
 	expectedID, err := world.CompanionBondID(
-		parsedPlayer.Org, parsedPlayer.Domain, parsedPlayer.System, playerID, companionID)
+		parsedPlayer.Org, parsedPlayer.Platform, parsedPlayer.System, playerID, companionID)
 	if err != nil {
 		return nil, integrity("derive bond identity: %v", err)
 	}
@@ -391,7 +395,34 @@ func (a *Authority) referentError(kind, id string, err error) error {
 	return fmt.Errorf("read bond %s %s: %w", kind, id, err)
 }
 
-func requireStateKind(state *graph.EntityState, want vocabulary.EntityKind) error {
+func (a *Authority) campaignTemplateID(ctx context.Context, bondID string) (string, error) {
+	prefix, err := vocabulary.SiblingTypePrefix(bondID, vocabulary.DomainEngine, "campaign")
+	if err != nil {
+		return "", integrity("bond %s cannot derive campaign entity id: %v", bondID, err)
+	}
+	campaignID := prefix + ".main"
+	campaignState, err := a.graph.GetEntity(ctx, campaignID)
+	if err != nil {
+		if errors.Is(err, graphio.ErrEntityNotFound) {
+			return "", integrity("campaign %s is missing; imported template provenance cannot be verified", campaignID)
+		}
+		return "", fmt.Errorf("read campaign %s for template provenance: %w", campaignID, err)
+	}
+	if campaignState == nil {
+		return "", integrity("campaign %s is missing; imported template provenance cannot be verified", campaignID)
+	}
+	templateID, err := exactString(campaignState, vocabulary.CampaignTemplateID)
+	if err != nil {
+		return "", err
+	}
+	if err := vocabulary.ValidateIDSegment(templateID); err != nil {
+		return "", integrity("campaign %s has invalid %s %q: %v",
+			campaignID, vocabulary.CampaignTemplateID, templateID, err)
+	}
+	return templateID, nil
+}
+
+func requireStateKind(state *graph.EntityState, want vocabulary.EntityKind, expectedTemplate string) error {
 	if state == nil {
 		return integrity("%s referent is missing", want)
 	}
@@ -400,7 +431,7 @@ func requireStateKind(state *graph.EntityState, want vocabulary.EntityKind) erro
 		return integrity("entity %s message type is %s, want imported world type %s",
 			state.ID, state.MessageType, wantMessage)
 	}
-	value, err := exactImportedString(state, vocabulary.WorldEntityKind)
+	value, err := exactImportedString(state, vocabulary.WorldEntityKind, expectedTemplate)
 	if err != nil {
 		return err
 	}
@@ -413,7 +444,7 @@ func requireStateKind(state *graph.EntityState, want vocabulary.EntityKind) erro
 	return nil
 }
 
-func exactImportedString(state *graph.EntityState, predicate vocabulary.Predicate) (string, error) {
+func exactImportedString(state *graph.EntityState, predicate vocabulary.Predicate, expectedTemplate string) (string, error) {
 	var matches []message.Triple
 	for _, triple := range state.Triples {
 		if triple.Predicate == predicate.String() {
@@ -428,14 +459,13 @@ func exactImportedString(state *graph.EntityState, predicate vocabulary.Predicat
 		return "", integrity("entity %s predicate %s lacks world-import template provenance",
 			state.ID, predicate)
 	}
-	parsed, err := types.ParseEntityID(state.ID)
-	if err != nil {
+	if _, err := types.ParseEntityID(state.ID); err != nil {
 		return "", integrity("entity %s provenance cannot be matched to its identity: %v", state.ID, err)
 	}
 	provenance := strings.SplitN(matches[0].Context, "@", 2)
-	if len(provenance) != 2 || provenance[0] != parsed.System || strings.TrimSpace(provenance[1]) == "" {
-		return "", integrity("entity %s predicate %s has inconsistent template provenance %q",
-			state.ID, predicate, matches[0].Context)
+	if len(provenance) != 2 || provenance[0] != expectedTemplate || strings.TrimSpace(provenance[1]) == "" {
+		return "", integrity("entity %s predicate %s has inconsistent template provenance %q, want %q",
+			state.ID, predicate, matches[0].Context, expectedTemplate)
 	}
 	value, ok := matches[0].Object.(string)
 	if !ok || strings.TrimSpace(value) == "" {

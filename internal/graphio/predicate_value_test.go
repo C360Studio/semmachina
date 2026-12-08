@@ -6,15 +6,20 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
+	"github.com/c360studio/semengine/graph"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 )
 
+// spec: epistemic-projection / Knowledge grants are authorized per actor
 func TestEntitiesByPredicateValueUsesBoundedNATSDirectQuery(t *testing.T) {
-	reply, err := json.Marshal(graph.NewQueryResponse(graph.PredicateData{
-		Entities: []string{"acme.semmachina.world.pack.knowledge.one"},
-	}))
+	resp, err := graph.NewQueryResponse("graph.index.query.predicate", 1, graph.PredicateData{
+		Entities: []string{"acme.dep1.world.epistemic.knowledge.one"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := json.Marshal(resp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +32,7 @@ func TestEntitiesByPredicateValueUsesBoundedNATSDirectQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != "acme.semmachina.world.pack.knowledge.one" {
+	if len(got) != 1 || got[0] != "acme.dep1.world.epistemic.knowledge.one" {
 		t.Fatalf("entities = %v", got)
 	}
 	if requester.subject != graphio.SubjectIndexQueryPredicate {
@@ -85,6 +90,7 @@ func TestEntitiesByPredicateValuePreservesRequesterFailure(t *testing.T) {
 	}
 }
 
+// spec: epistemic-projection / Knowledge grants are authorized per actor
 func TestEntitiesByPredicateValueRejectsMalformedSuccess(t *testing.T) {
 	t.Run("invalid JSON", func(t *testing.T) {
 		store := newStore(t, &fakeRequester{reply: []byte("not-json")})
@@ -97,9 +103,13 @@ func TestEntitiesByPredicateValueRejectsMalformedSuccess(t *testing.T) {
 	})
 
 	t.Run("response exceeds requested hard limit", func(t *testing.T) {
-		reply, err := json.Marshal(graph.NewQueryResponse(graph.PredicateData{
+		resp, err := graph.NewQueryResponse("graph.index.query.predicate", 1, graph.PredicateData{
 			Entities: []string{"one", "two", "three"},
-		}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := json.Marshal(resp)
 		if err != nil {
 			t.Fatal(err)
 		}

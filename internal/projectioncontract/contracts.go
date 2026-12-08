@@ -2,7 +2,8 @@
 package projectioncontract
 
 import (
-	"github.com/c360studio/semstreams/pkg/projection"
+	"github.com/c360studio/semengine/pkg/projection"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -69,14 +70,17 @@ func group(name string, predicates ...vocabulary.Predicate) projection.Predicate
 
 // Contracts returns a fresh complete contract set for one mutation client.
 func Contracts() []projection.Contract {
-	turnPattern := "*.semmachina.*.*.turn.*"
-	worldType := payload.Domain + "." + payload.CategoryWorldEntity + "." + payload.SchemaVersion
-	turnType := payload.Domain + "." + payload.CategoryTurnState + "." + payload.SchemaVersion
-	campaignType := payload.Domain + "." + payload.CategoryCampaignEntity + "." + payload.SchemaVersion
+	turnPattern := "*.*.*." + vocabulary.DomainEngine + ".turn.*"
+	campaignPattern := "*.*.*." + vocabulary.DomainEngine + ".campaign.*"
+	worldType := types.Type{Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion}
+	turnType := types.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion}
+	campaignType := types.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion}
+	knowledgeType := types.Type{Domain: payload.Domain, Category: "knowledge_grant_entity", Version: payload.SchemaVersion}
+	revelationType := types.Type{Domain: payload.Domain, Category: "revelation_receipt_entity", Version: payload.SchemaVersion}
 	return []projection.Contract{
-		{Name: CampaignBirthContract, MessageType: campaignType, EntityPattern: "*.semmachina.*.*.campaign.*",
-			BirthPredicates: strings(vocabulary.CampaignSeedValue, vocabulary.CampaignExperiencePersonaPack, vocabulary.CampaignExperienceMechanicsPack)},
-		{Name: CampaignStateContract, MessageType: campaignType, EntityPattern: "*.semmachina.*.*.campaign.*",
+		{Name: CampaignBirthContract, MessageType: campaignType, EntityPattern: campaignPattern,
+			BirthPredicates: strings(vocabulary.CampaignSeedValue, vocabulary.CampaignTemplateID, vocabulary.CampaignExperiencePersonaPack, vocabulary.CampaignExperienceMechanicsPack)},
+		{Name: CampaignStateContract, MessageType: campaignType, EntityPattern: campaignPattern,
 			Groups: []projection.PredicateGroup{group("import", vocabulary.CampaignImportCompleted)}},
 		{Name: TurnBirthContract, MessageType: turnType, EntityPattern: turnPattern,
 			BirthPredicates: strings(vocabulary.TurnPhaseCurrent, vocabulary.TurnActionPlayer, vocabulary.TurnActionScene, vocabulary.TurnActionRef)},
@@ -94,19 +98,19 @@ func Contracts() []projection.Contract {
 			Groups: []projection.PredicateGroup{group("trigger", vocabulary.TurnCompanionTriggerKind, vocabulary.TurnCompanionTriggerSource)}},
 		{Name: TurnCompanionResultContract, MessageType: turnType, EntityPattern: turnPattern,
 			Groups: []projection.PredicateGroup{group("result", vocabulary.TurnCompanionStageRef, vocabulary.TurnCompanionTriggerKind, vocabulary.TurnCompanionTriggerSource, vocabulary.TurnCompanionDecisionRef)}},
-		{Name: PlayerStateContract, MessageType: worldType, EntityPattern: "*.semmachina.*.*.player.*", Groups: []projection.PredicateGroup{
+		{Name: PlayerStateContract, MessageType: worldType, EntityPattern: "*.*.*." + vocabulary.DomainWorld + ".player.*", Groups: []projection.PredicateGroup{
 			group("current-turn", vocabulary.PlayerTurnCurrent), group("resolved-turn", vocabulary.PlayerTurnResolved),
 		}},
-		{Name: CompanionBondContract, MessageType: worldType, EntityPattern: "*.semmachina.*.*.companion-bond.*",
+		{Name: CompanionBondContract, MessageType: worldType, EntityPattern: "*.*.*." + vocabulary.DomainCompanion + ".companion-bond.*",
 			Groups: []projection.PredicateGroup{group("hint", vocabulary.CompanionBondHintLevel)}},
-		{Name: CaseLifecycleContract, MessageType: worldType, EntityPattern: "*.semmachina.*.*.case.*",
+		{Name: CaseLifecycleContract, MessageType: worldType, EntityPattern: "*.*.*." + vocabulary.DomainMystery + ".case.*",
 			Groups: []projection.PredicateGroup{group("lifecycle-receipt", vocabulary.CaseLifecycleEventID, vocabulary.CaseLifecycleEventKindPredicate, vocabulary.CaseLifecycleFromPhase, vocabulary.CaseLifecycleToPhase)}},
-		{Name: EffectTargetContract, MessageType: worldType, EntityPattern: "*.semmachina.*.*.*.*",
+		{Name: EffectTargetContract, MessageType: worldType, EntityPattern: "*.*.*.*.*.*",
 			Groups: effectTargetGroups()},
-		{Name: KnowledgeBirthContract, MessageType: payload.Domain + ".knowledge_grant_entity." + payload.SchemaVersion,
-			EntityPattern: "*.semmachina.*.*.knowledge.*", BirthPredicates: strings(vocabulary.WorldEntityKind, vocabulary.KnowledgeActorHolder, vocabulary.KnowledgeEvidenceRef)},
-		{Name: RevelationBirthContract, MessageType: payload.Domain + ".revelation_receipt_entity." + payload.SchemaVersion,
-			EntityPattern: "*.semmachina.*.*.revelation.*", BirthPredicates: strings(vocabulary.WorldEntityKind, vocabulary.RevelationEvidenceRef, vocabulary.RevelationActorHolder, vocabulary.RevelationTurnID, vocabulary.RevelationSourceActor, vocabulary.RevelationTestimonyRef)},
+		{Name: KnowledgeBirthContract, MessageType: knowledgeType,
+			EntityPattern: "*.*.*." + vocabulary.DomainEpistemic + ".knowledge.*", BirthPredicates: strings(vocabulary.WorldEntityKind, vocabulary.KnowledgeActorHolder, vocabulary.KnowledgeEvidenceRef)},
+		{Name: RevelationBirthContract, MessageType: revelationType,
+			EntityPattern: "*.*.*." + vocabulary.DomainEpistemic + ".revelation.*", BirthPredicates: strings(vocabulary.WorldEntityKind, vocabulary.RevelationEvidenceRef, vocabulary.RevelationActorHolder, vocabulary.RevelationTurnID, vocabulary.RevelationSourceActor, vocabulary.RevelationTestimonyRef)},
 	}
 }
 

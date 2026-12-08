@@ -8,10 +8,11 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/message"
 
 	"github.com/c360studio/semmachina/internal/content"
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/projectioncontract"
 )
@@ -114,7 +115,10 @@ func (e *NarrationExecutor) Execute(ctx context.Context, call agentic.ToolCall) 
 	if err != nil {
 		return internalFailure(call, "project the narration reference onto the turn", err)
 	}
-	if _, err := e.graph.Reconcile(ctx, projectioncontract.TurnNarration, identity.TurnEntityID, triples); err != nil {
+	if err := graphio.RetryRevisionConflict(ctx, func() error {
+		_, err := e.graph.Reconcile(ctx, projectioncontract.TurnNarration, identity.TurnEntityID, triples)
+		return err
+	}); err != nil {
 		// The prose is stored and unreferenced. That is the survivable half of
 		// the ordering, and the survival does not depend on the retry producing
 		// the same bytes: a re-dispatched call writes this narration again, while

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/gateway"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -58,7 +58,6 @@ func (s *fakeStore) putPlayer(id string) {
 		MessageType: message.Type{
 			Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion,
 		},
-		Version: 1,
 		Triples: []message.Triple{{
 			Subject:   id,
 			Predicate: vocabulary.WorldEntityKind.String(),
@@ -122,7 +121,6 @@ func (s *fakeStore) putTurn(turnEntityID string, phase vocabulary.TurnPhase) {
 	s.entities[turnEntityID] = &graph.EntityState{
 		ID:          turnEntityID,
 		MessageType: turn.EntityMessageType,
-		Version:     1,
 		Triples: []message.Triple{{
 			Subject:   turnEntityID,
 			Predicate: vocabulary.TurnPhaseCurrent.String(),
@@ -737,7 +735,7 @@ func TestActionIDFor_ProducesAUsableTurnIdentity(t *testing.T) {
 	if err := vocabulary.ValidateIDSegment(turnID); err != nil {
 		t.Fatalf("the derived turn id %q is not a legal entity-ID segment: %v", turnID, err)
 	}
-	if _, err := vocabulary.ComposeEntityID("c360", "world1", "starter", "turn", turnID); err != nil {
+	if _, err := vocabulary.ComposeEntityID("c360", "dep1", "world1", vocabulary.DomainEngine, "turn", turnID); err != nil {
 		t.Fatalf("the derived turn id does not compose a turn entity: %v", err)
 	}
 }

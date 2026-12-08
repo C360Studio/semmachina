@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -217,6 +217,7 @@ func TestValidateIDSegment_MatchesTheEntityIDAlphabet(t *testing.T) {
 // a short prefix and an illegal one under a long prefix, so upstream cannot
 // reject it and every caller that skips the bound ships the failure to the
 // first step that touches the network.
+// spec: world-loading / Deterministic template-to-instance ID mapping
 func TestValidateIDSegment_BoundsSegmentLength(t *testing.T) {
 	if err := vocabulary.ValidateIDSegment(strings.Repeat("a", vocabulary.MaxIDSegmentBytes)); err != nil {
 		t.Fatalf("a segment exactly at the budget was rejected: %v", err)
@@ -236,7 +237,7 @@ func TestValidateIDSegment_BoundsSegmentLength(t *testing.T) {
 	// The bound is a RESERVE, not the upstream failure point: this segment
 	// composes an entity ID well inside types.MaxEntityIDBytes, which is exactly
 	// why upstream cannot be the one to catch it.
-	composed := "c360.semmachina.world1.starter.item." + oversized
+	composed := "c360.dep1.world1.world.item." + oversized
 	if err := types.ValidateEntityID(composed); err != nil {
 		t.Fatalf("the oversized segment already fails upstream composition (%d bytes); "+
 			"this test proves nothing about the reserve: %v", len(composed), err)
@@ -247,14 +248,14 @@ func TestValidateIDSegment_BoundsSegmentLength(t *testing.T) {
 // campaign entities (group 8) — compose six-part IDs whose type segment is
 // deliberately not an EntityKind. They get the composer, not a second copy of
 // the join-and-validate rule.
+// spec: world-loading / Deterministic template-to-instance ID mapping
 func TestComposeEntityID_ComposesTheDocumentedSixPartOrder(t *testing.T) {
-	id, err := vocabulary.ComposeEntityID("c360", "world1", "starter", "character", "rook")
+	id, err := vocabulary.ComposeEntityID("c360", "dep1", "world1", vocabulary.DomainWorld, "character", "rook")
 	if err != nil {
 		t.Fatalf("ComposeEntityID: %v", err)
 	}
-	// world_ns lands in the domain slot and the template in the system slot:
-	// org.platform.domain.system.type.instance.
-	if want := "c360.semmachina.world1.starter.character.rook"; id != want {
+	// ADR-102 order: org.platform.system.domain.type.instance.
+	if want := "c360.dep1.world1.world.character.rook"; id != want {
 		t.Fatalf("composed %q, want %q", id, want)
 	}
 
@@ -262,16 +263,30 @@ func TestComposeEntityID_ComposesTheDocumentedSixPartOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the composed ID is not parseable upstream: %v", err)
 	}
-	if parsed.Domain != "world1" || parsed.System != "starter" {
-		t.Fatalf("world namespace landed in %q and the template in %q", parsed.Domain, parsed.System)
+	if parsed.Org != "c360" || parsed.Platform != "dep1" || parsed.System != "world1" ||
+		parsed.Domain != vocabulary.DomainWorld || parsed.Type != "character" || parsed.Instance != "rook" {
+		t.Fatalf("unexpected parsed ADR-102 parts: %+v", parsed)
 	}
 
 	// A type segment that is not an EntityKind is the whole reason this is
 	// exported with a plain string.
 	for _, typeSegment := range []string{"turn", "campaign"} {
-		if _, err := vocabulary.ComposeEntityID("c360", "world1", "starter", typeSegment, "x1"); err != nil {
+		if _, err := vocabulary.ComposeEntityID("c360", "dep1", "world1", vocabulary.DomainEngine, typeSegment, "x1"); err != nil {
 			t.Fatalf("ComposeEntityID rejected the %q type segment: %v", typeSegment, err)
 		}
+	}
+}
+
+// spec: world-loading / Deterministic template-to-instance ID mapping
+// spec: world-loading / Deterministic template-to-instance ID mapping
+func TestSiblingTypePrefix_ComposesADR102Prefix(t *testing.T) {
+	campaignID := "c360.dep1.world1.engine.campaign.main"
+	prefix, err := vocabulary.SiblingTypePrefix(campaignID, vocabulary.DomainEngine, "turn")
+	if err != nil {
+		t.Fatalf("SiblingTypePrefix: %v", err)
+	}
+	if want := "c360.dep1.world1.engine.turn"; prefix != want {
+		t.Fatalf("SiblingTypePrefix = %q, want %q", prefix, want)
 	}
 }
 
@@ -279,22 +294,25 @@ func TestComposeEntityID_ComposesTheDocumentedSixPartOrder(t *testing.T) {
 // are individually legal can still compose an ID the graph refuses. Validating
 // the composed result is what makes that a caller-visible error rather than a
 // write-time one.
+// spec: world-loading / Deterministic template-to-instance ID mapping
 func TestComposeEntityID_ValidatesTheComposedResult(t *testing.T) {
 	long := strings.Repeat("w", vocabulary.MaxIDSegmentBytes)
 	for _, tc := range []struct {
-		name                                        string
-		org, worldNS, template, typeSeg, instanceID string
+		name                                            string
+		org, platform, worldNS, domain, typeSeg, instID string
 	}{
-		{name: "dotted position", org: "c360", worldNS: "a.b", template: "starter",
-			typeSeg: "character", instanceID: "rook"},
-		{name: "empty position", org: "", worldNS: "world1", template: "starter",
-			typeSeg: "character", instanceID: "rook"},
-		{name: "legal positions composing an oversized ID", org: long, worldNS: long,
-			template: "starter", typeSeg: "character", instanceID: "rook"},
+		{name: "dotted position", org: "c360", platform: "dep1", worldNS: "a.b", domain: "world",
+			typeSeg: "character", instID: "rook"},
+		{name: "empty org", org: "", platform: "dep1", worldNS: "world1", domain: "world",
+			typeSeg: "character", instID: "rook"},
+		{name: "empty platform", org: "c360", platform: "", worldNS: "world1", domain: "world",
+			typeSeg: "character", instID: "rook"},
+		{name: "legal positions composing an oversized ID", org: long, platform: "dep1", worldNS: long,
+			domain: "world", typeSeg: "character", instID: "rook"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := vocabulary.ComposeEntityID(
-				tc.org, tc.worldNS, tc.template, tc.typeSeg, tc.instanceID); err == nil {
+				tc.org, tc.platform, tc.worldNS, tc.domain, tc.typeSeg, tc.instID); err == nil {
 				t.Fatal("ComposeEntityID returned an ID the graph would refuse")
 			}
 		})

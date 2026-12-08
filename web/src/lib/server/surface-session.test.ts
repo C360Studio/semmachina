@@ -10,6 +10,7 @@ const environment: DeploymentEnvironment = {
 	SEMMACHINA_GRAPHQL_URL: 'http://127.0.0.1:8080/graphql',
 	SEMMACHINA_GRAPHQL_POSTURE: 'loopback',
 	SEMMACHINA_WORLD_ORG: 'c360',
+	SEMMACHINA_WORLD_PLATFORM: 'semmachina',
 	SEMMACHINA_WORLD_NAMESPACE: 'bellweather',
 	SEMMACHINA_WORLD_TEMPLATE: 'bellweather-maze',
 	SEMMACHINA_PUBLIC_ORIGIN: 'https://play.example.test',
@@ -17,7 +18,7 @@ const environment: DeploymentEnvironment = {
 	SEMMACHINA_CREATOR_CREDENTIAL: 'creator-secret-that-is-long',
 	SEMMACHINA_PLAYER_BEARER: 'player-bearer-that-is-distinct',
 	SEMMACHINA_PLAYER_WS_URL: 'ws://127.0.0.1:8081/play',
-	SEMMACHINA_PLAYER_ID: 'c360.semmachina.bellweather.bellweather-maze.player.detective',
+	SEMMACHINA_PLAYER_ID: 'c360.semmachina.bellweather.world.player.detective',
 	SEMMACHINA_SESSION_TTL_SECONDS: '60'
 };
 

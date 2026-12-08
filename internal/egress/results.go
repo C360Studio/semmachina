@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"

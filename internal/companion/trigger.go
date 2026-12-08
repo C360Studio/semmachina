@@ -3,7 +3,7 @@ package companion
 import (
 	"fmt"
 
-	"github.com/c360studio/semstreams/graph"
+	"github.com/c360studio/semengine/graph"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"

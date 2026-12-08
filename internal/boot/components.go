@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 
+	secomponent "github.com/c360studio/semengine/component"
+	sestorage "github.com/c360studio/semengine/storage"
 	"github.com/c360studio/semstreams/component"
 	ssconfig "github.com/c360studio/semstreams/config"
 	"github.com/c360studio/semstreams/natsclient"
@@ -19,6 +21,7 @@ import (
 	graphingest "github.com/c360studio/semstreams/processor/graph-ingest"
 	"github.com/c360studio/semstreams/processor/rule"
 	"github.com/c360studio/semstreams/service"
+	legacystorage "github.com/c360studio/semstreams/storage"
 	"github.com/c360studio/semstreams/storage/objectstore"
 	"github.com/c360studio/semstreams/types"
 
@@ -89,7 +92,7 @@ func (e *Engine) prepareComponentBarriers(ctx context.Context) error {
 	}
 	e.agenticManager = agenticManager
 
-	managedBackend, err := content.NewManagedBackend(e.client, agenticManager, e.cfg.ContentBucket)
+	managedBackend, err := content.NewManagedBackend(e.seClient, legacyManagedLookup{manager: agenticManager}, e.cfg.ContentBucket)
 	if err != nil {
 		return err
 	}
@@ -200,7 +203,7 @@ func (e *Engine) newComponentManager(
 		NATSClient: e.client, Logger: e.log(),
 		Platform: types.PlatformMeta{Org: e.cfg.Org, Platform: "semmachina-" + e.cfg.WorldNS},
 		Manager:  managerConfig, ComponentRegistry: registry, ToolRegistry: tools,
-		PayloadRegistry: e.cfg.Registry, LifecycleManager: e.lifecycle,
+		PayloadRegistry: e.legacyPayloads, LifecycleManager: e.lifecycle,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build %s component manager: %w", barrier, err)
@@ -402,4 +405,59 @@ func validateUnionComponents(groups ...map[string]component.Discoverable) error 
 		return fmt.Errorf("component manifest requires exactly one storage provider, found %d", storageProviders)
 	}
 	return nil
+}
+
+// legacyManagedLookup adapts the live semstreams ComponentManager to SemEngine's
+// content.ComponentLookup until issue #7 migrates objectstore/service to SemEngine.
+// shortcut: remove in #7 when agenticManager/objectstore migrates to semengine/service
+type legacyManagedLookup struct {
+	manager *service.ComponentManager
+}
+
+func (l legacyManagedLookup) Component(name string) secomponent.Discoverable {
+	if l.manager == nil {
+		return nil
+	}
+	d := l.manager.Component(name)
+	if d == nil {
+		return nil
+	}
+	sp, ok := d.(component.StoreProvider)
+	if !ok {
+		return legacyDiscoverable{}
+	}
+	return legacyStoreProvider{provider: sp}
+}
+
+type legacyDiscoverable struct{}
+
+func (legacyDiscoverable) InputPorts() []secomponent.Port    { return nil }
+func (legacyDiscoverable) OutputPorts() []secomponent.Port   { return nil }
+func (legacyDiscoverable) Health() secomponent.HealthStatus  { return secomponent.HealthStatus{} }
+func (legacyDiscoverable) DataFlow() secomponent.FlowMetrics { return secomponent.FlowMetrics{} }
+
+type legacyStoreProvider struct {
+	legacyDiscoverable
+	provider component.StoreProvider
+}
+
+func (p legacyStoreProvider) ProvidedStores() map[string]sestorage.StreamableStore {
+	src := p.provider.ProvidedStores()
+	out := make(map[string]sestorage.StreamableStore, len(src))
+	for k, v := range src {
+		out[k] = legacyStreamableStore{StreamableStore: v}
+	}
+	return out
+}
+
+type legacyStreamableStore struct {
+	legacystorage.StreamableStore
+}
+
+func (s legacyStreamableStore) Get(ctx context.Context, key string) ([]byte, error) {
+	data, err := s.StreamableStore.Get(ctx, key)
+	if errors.Is(err, legacystorage.ErrObjectNotFound) {
+		return nil, fmt.Errorf("%w: %w", sestorage.ErrObjectNotFound, err)
+	}
+	return data, err
 }

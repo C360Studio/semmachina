@@ -33,12 +33,15 @@ const InstanceSegment = "main"
 // template never names a campaign, because a template that did could be
 // instantiated exactly once.
 type Identity struct {
-	// Org is the federation organization position.
+	// Org is the federation organization position (ADR-102 pos 1).
 	Org string
-	// WorldNS is the world namespace — the position that makes two campaigns
-	// from one template disjoint.
+	// Platform is the configured deployment authority (ADR-102 pos 2).
+	Platform string
+	// WorldNS is the world namespace (ADR-102 pos 3 system) — the position that
+	// makes two campaigns from one template disjoint.
 	WorldNS string
-	// Template is the template the world instance was materialized from.
+	// Template is the template the world instance was materialized from
+	// (recorded as a campaign.template.id birth fact on the campaign entity).
 	Template string
 }
 
@@ -46,6 +49,9 @@ type Identity struct {
 func (i Identity) Validate() error {
 	if err := vocabulary.ValidateIDSegment(i.Org); err != nil {
 		return fmt.Errorf("campaign org: %w", err)
+	}
+	if err := vocabulary.ValidateIDSegment(i.Platform); err != nil {
+		return fmt.Errorf("campaign platform: %w", err)
 	}
 	if err := vocabulary.ValidateIDSegment(i.WorldNS); err != nil {
 		return fmt.Errorf("campaign world namespace: %w", err)
@@ -56,14 +62,10 @@ func (i Identity) Validate() error {
 	return nil
 }
 
-// EntityID composes the campaign entity's canonical six-part ID.
-//
-// Same composer as every world entity, so the campaign sits in the same
-// namespace as the world it governs and a prefix query over the instance finds
-// it alongside everything else.
+// EntityID composes the campaign entity's canonical ADR-102 six-part ID.
 func (i Identity) EntityID() (string, error) {
 	if err := i.Validate(); err != nil {
 		return "", err
 	}
-	return vocabulary.ComposeEntityID(i.Org, i.WorldNS, i.Template, TypeSegment, InstanceSegment)
+	return vocabulary.ComposeEntityID(i.Org, i.Platform, i.WorldNS, vocabulary.DomainEngine, TypeSegment, InstanceSegment)
 }

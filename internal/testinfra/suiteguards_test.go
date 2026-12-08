@@ -47,9 +47,10 @@ import (
 // suite that reports `ok` for a seam it never exercised is the coverage
 // illusion this project spent a week learning to distrust.
 var allowedSkips = map[string]int{
-	"internal/testinfra/harness.go":          1,
-	"internal/boot/boot_integration_test.go": 1,
-	"internal/e2e/harness_test.go":           1,
+	"internal/testinfra/harness.go":              1,
+	"internal/boot/boot_integration_test.go":     1,
+	"internal/e2e/harness_test.go":               1,
+	"internal/graphio/store_integration_test.go": 1,
 }
 
 // skipFuncs are the testing.TB methods that abandon a test. Matched exactly

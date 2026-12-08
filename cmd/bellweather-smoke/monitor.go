@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/natsclient"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/natsclient"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -178,7 +178,7 @@ type productionObserver struct {
 }
 
 func newProductionObserver(ctx context.Context, client *natsclient.Client) (*productionObserver, error) {
-	store, err := graphio.NewStore(client)
+	store, err := graphio.NewStore(client, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		return nil, err
 	}

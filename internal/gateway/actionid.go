@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"hash"
 
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/payload"
 )

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/egress"
@@ -35,7 +35,7 @@ const (
 
 	testActionID     = "act-1"
 	testTurnID       = "turn-act-1"
-	testTurnEntityID = testPrefix + ".turn.turn-act-1"
+	testTurnEntityID = "c360.dep1.world1.engine.turn.turn-act-1"
 
 	testSource   = "test"
 	testInstance = "SEMMACHINA_CONTENT"
@@ -44,7 +44,7 @@ const (
 var testTime = time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
 
 func testIdentity() turn.Identity {
-	return turn.Identity{Org: testOrg, WorldNS: testWorldNS, Template: testTemplate}
+	return turn.Identity{Org: testOrg, Platform: "dep1", WorldNS: testWorldNS, Template: testTemplate}
 }
 
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -149,7 +149,6 @@ func (b *turnBuilder) build() *graph.EntityState {
 		MessageType: message.Type{
 			Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion,
 		},
-		Version:   1,
 		UpdatedAt: b.at,
 		Triples:   append([]message.Triple(nil), b.triples...),
 	}
@@ -254,7 +253,6 @@ func (g *fakeGraph) player(t *testing.T, playerID string, current, resolved *gra
 		MessageType: message.Type{
 			Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion,
 		},
-		Version: 1,
 		Triples: []message.Triple{{
 			Subject:   playerID,
 			Predicate: vocabulary.WorldEntityKind.String(),

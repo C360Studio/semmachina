@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/caseflow"
 	"github.com/c360studio/semmachina/internal/content"
@@ -18,7 +18,7 @@ import (
 
 const (
 	progressTurnID     = "turn-act-1"
-	progressTurnEntity = "acme.semmachina.bellweather.campaign.turn.turn-act-1"
+	progressTurnEntity = "acme.dep1.bellweather.engine.turn.turn-act-1"
 	progressCaseID     = "acme.semmachina.bellweather.campaign.case.bellweather-case"
 	progressActorID    = "acme.semmachina.bellweather.campaign.character.rowan"
 	progressVictimID   = "acme.semmachina.bellweather.campaign.character.harold"

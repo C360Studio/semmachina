@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/c360studio/semstreams/pkg/projection"
+	"github.com/c360studio/semengine/pkg/projection"
 )
 
 // revisionConflictAttempts bounds immediate retries of a definitely

@@ -9,8 +9,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semstreams/model"
-	"github.com/c360studio/semstreams/payloadregistry"
 
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/content"
@@ -23,6 +23,9 @@ import (
 const (
 	// DefaultNATSURL is the local broker an instance-per-world box runs.
 	DefaultNATSURL = "nats://127.0.0.1:4222"
+	// DefaultPlatform is the fallback deployment authority when an operator
+	// omits platform from config (never a product name, per ADR-102).
+	DefaultPlatform = "local"
 	// DefaultReadyTimeout bounds every boot-time readback: the imported world
 	// becoming queryable, and the reverse-edge index catching up with it.
 	DefaultReadyTimeout = 90 * time.Second
@@ -81,6 +84,8 @@ type Config struct {
 
 	// Org is the federation organization position of every entity id.
 	Org string `json:"org"`
+	// Platform is the deployment authority (ADR-102 pos 2, never a product name).
+	Platform string `json:"platform,omitempty"`
 	// WorldNS is the world namespace: the position that makes two campaigns
 	// from one template disjoint.
 	WorldNS string `json:"world_ns"`
@@ -190,6 +195,9 @@ func (c Config) withDefaults() Config {
 	if c.NATSURL == "" {
 		c.NATSURL = DefaultNATSURL
 	}
+	if c.Platform == "" {
+		c.Platform = DefaultPlatform
+	}
 	if c.ContentBucket == "" {
 		c.ContentBucket = content.DefaultBucket
 	}
@@ -221,6 +229,9 @@ func (c Config) withDefaults() Config {
 func (c Config) Validate() error {
 	if err := vocabulary.ValidateIDSegment(c.Org); err != nil {
 		return fmt.Errorf("instance org: %w", err)
+	}
+	if err := vocabulary.ValidateIDSegment(c.Platform); err != nil {
+		return fmt.Errorf("instance platform: %w", err)
 	}
 	if err := vocabulary.ValidateIDSegment(c.WorldNS); err != nil {
 		return fmt.Errorf("instance world namespace: %w", err)
@@ -270,9 +281,10 @@ func (c Config) playerBinding() world.PlayerBinding {
 
 func (c Config) instanceConfig() world.InstanceConfig {
 	instance := world.InstanceConfig{
-		Org:     c.Org,
-		WorldNS: c.WorldNS,
-		Player:  c.playerBinding(),
+		Org:      c.Org,
+		Platform: c.Platform,
+		WorldNS:  c.WorldNS,
+		Player:   c.playerBinding(),
 		Experience: world.ExperienceSelection{
 			PersonaPack: c.Experience.PersonaPack, MechanicsPack: c.Experience.MechanicsPack,
 		},

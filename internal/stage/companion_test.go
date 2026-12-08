@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	companionpkg "github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/content"
@@ -240,13 +240,21 @@ func importedState(id string, kind vocabulary.EntityKind, triples ...message.Tri
 	for index := range triples {
 		triples[index].Subject, triples[index].Source, triples[index].Context = id, payload.WorldImportSource, "starter@1"
 	}
-	return &graph.EntityState{ID: id, MessageType: (&payload.WorldEntity{}).Schema(), Version: 1,
-		Triples: append(facts, triples...)}
+	return &graph.EntityState{ID: id, MessageType: (&payload.WorldEntity{}).Schema(), Triples: append(facts, triples...)}
 }
 
 func companionFixture(t *testing.T, withBond bool, policy vocabulary.CompanionPolicy) (*CompanionStage, *companionGraph, *companionArtifacts, *companionProjector, *companionPrompt, *companionTasks, string) {
 	t.Helper()
 	g := &companionGraph{states: map[string]*graph.EntityState{}}
+	campaignID := "c360.semmachina.world1.engine.campaign.main"
+	g.states[campaignID] = &graph.EntityState{
+		ID:          campaignID,
+		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion},
+		Triples: []message.Triple{{
+			Subject: campaignID, Predicate: vocabulary.CampaignTemplateID.String(), Object: "starter",
+			Source: "campaign-instantiation", Context: campaignID,
+		}},
+	}
 	g.states[companionTurnEntity] = &graph.EntityState{ID: companionTurnEntity, Triples: []message.Triple{
 		{Subject: companionTurnEntity, Predicate: vocabulary.TurnActionPlayer.String(), Object: companionPlayer},
 		{Subject: companionTurnEntity, Predicate: vocabulary.TurnActionScene.String(), Object: companionScene},
@@ -261,7 +269,7 @@ func companionFixture(t *testing.T, withBond bool, policy vocabulary.CompanionPo
 	bondID := ""
 	if withBond {
 		var err error
-		bondID, err = world.CompanionBondID("c360", "world1", "starter", companionPlayer, companionCharacter)
+		bondID, err = world.CompanionBondID("c360", "semmachina", "world1", companionPlayer, companionCharacter)
 		if err != nil {
 			t.Fatal(err)
 		}

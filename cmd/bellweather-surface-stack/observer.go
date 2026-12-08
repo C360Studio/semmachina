@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/natsclient"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/natsclient"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -71,7 +71,7 @@ func newProductionObserver(
 	client *natsclient.Client,
 	details failureDetailReader,
 ) (*productionObserver, error) {
-	store, err := graphio.NewStore(client)
+	store, err := graphio.NewStore(client, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +366,7 @@ func diagnosticHandlerWithTimeout(obs observer, worldPrefix, caseID string, time
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
-		entityID := strings.TrimSuffix(worldPrefix, ".") + ".turn." + turnID
+		entityID := strings.TrimSuffix(worldPrefix, ".") + "." + vocabulary.DomainEngine + ".turn." + turnID
 		observation, err := obs.observeTurn(ctx, entityID)
 		if err != nil {
 			writeObservationError(w, err)

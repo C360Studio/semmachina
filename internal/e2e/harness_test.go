@@ -23,13 +23,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	senats "github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/model"
 	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/payloadbuiltins"
-	"github.com/c360studio/semstreams/payloadregistry"
 	"github.com/gorilla/websocket"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/testcontainers/testcontainers-go"
@@ -359,7 +359,7 @@ func newWorldUnstarted(t *testing.T, ns, scenario string, opts ...worldOption) *
 		cfg:      cfg,
 		mock:     handler,
 		wire:     wire,
-		identity: turn.Identity{Org: cfg.Org, WorldNS: ns, Template: templateID},
+		identity: turn.Identity{Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: ns, Template: templateID},
 	}
 }
 
@@ -400,7 +400,7 @@ func newBellweatherWorld(t *testing.T, ns string, opts ...worldOption) *world {
 		opt(&cfg)
 	}
 	w := &world{ns: ns, template: bellweatherTemplate, cfg: cfg, mock: handler, wire: wire,
-		identity: turn.Identity{Org: cfg.Org, WorldNS: ns, Template: bellweatherTemplate}}
+		identity: turn.Identity{Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: ns, Template: bellweatherTemplate}}
 	w.boot(t)
 	return w
 }
@@ -437,7 +437,11 @@ func (w *world) crash() {
 
 // entity composes one starter-world entity id in this world's namespace.
 func (w *world) entity(kind, localID string) string {
-	return fmt.Sprintf("c360.semmachina.%s.%s.%s.%s", w.ns, w.template, kind, localID)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		panic("unknown entity type " + kind)
+	}
+	return fmt.Sprintf("c360.%s.%s.%s.%s.%s", boot.DefaultPlatform, w.ns, domain, kind, localID)
 }
 
 // turnEntity composes a turn entity id in this world's namespace.
@@ -474,11 +478,8 @@ func mockModels(baseURL string) *model.Registry {
 func testRegistry(t *testing.T) *payloadregistry.Registry {
 	t.Helper()
 	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
-		t.Fatalf("register framework payloads: %v", err)
-	}
-	if err := payload.RegisterPayloads(registry); err != nil {
-		t.Fatalf("register semmachina payloads: %v", err)
+	if err := payload.RegisterAllPayloads(registry); err != nil {
+		t.Fatalf("register payloads: %v", err)
 	}
 	return registry
 }
@@ -746,7 +747,19 @@ func (c *client) noFrameWithin(t *testing.T, window time.Duration) {
 
 func graphStore(t *testing.T) *graphio.Store {
 	t.Helper()
-	store, err := graphio.NewStore(requireBroker(t).Client)
+	seClient, err := senats.NewClient(requireBroker(t).URL)
+	if err != nil {
+		t.Fatalf("senats.NewClient: %v", err)
+	}
+	if err := seClient.Connect(t.Context()); err != nil {
+		t.Fatalf("senats.Connect: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = seClient.Close(ctx)
+	})
+	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
@@ -1313,7 +1326,7 @@ func (w *world) requireTrajectoryEvidenceStored(t *testing.T) {
 func (w *world) replayReader(t *testing.T) *ledger.Reader {
 	t.Helper()
 	gate, err := campaign.NewGate(graphStore(t), campaign.Identity{
-		Org: w.cfg.Org, WorldNS: w.ns, Template: templateID,
+		Org: w.cfg.Org, Platform: boot.DefaultPlatform, WorldNS: w.ns, Template: templateID,
 	})
 	if err != nil {
 		t.Fatalf("campaign.NewGate: %v", err)

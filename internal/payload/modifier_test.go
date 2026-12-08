@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"

@@ -143,7 +143,7 @@ test('authenticates the headed demo and yields control to the presenter', async 
 	let stage: BootstrapStage = 'started';
 	await writeBootstrapDiagnostic('progress', stage);
 	try {
-		if (!/^c360\.semmachina\.[a-z0-9-]+\.bellweather-maze$/.test(worldPrefix)) {
+		if (!/^c360\.[a-z0-9-]+\.[a-z0-9-]+$/.test(worldPrefix)) {
 			await writePreNavigationFailure('world_scope_invalid');
 			throw new Error('demo world scope is unavailable');
 		}
@@ -199,7 +199,7 @@ test('authenticates the headed demo and yields control to the presenter', async 
 			await writeBootstrapDiagnostic('progress', stage);
 			await expect(page.getByRole('textbox', { name: 'What do you do?' })).toBeVisible();
 			await expect(
-				page.locator(`[data-node-id^="${worldPrefix}.location."]`).first()
+				page.locator(`[data-node-id^="${worldPrefix}.world.location."]`).first()
 			).toBeVisible();
 			expect(submittedActions, 'demo bootstrap must not submit a player action').toBe(0);
 			stage = 'world_ready';

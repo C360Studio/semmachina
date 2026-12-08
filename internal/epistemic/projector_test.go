@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -138,6 +138,14 @@ func fixture() (*fakeScenes, *fakeProjectionGraph) {
 	}
 
 	states := map[string]graph.EntityState{
+		"acme.semmachina.keep.engine.campaign.main": {
+			ID:          "acme.semmachina.keep.engine.campaign.main",
+			MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion},
+			Triples: []message.Triple{{
+				Subject: "acme.semmachina.keep.engine.campaign.main", Predicate: vocabulary.CampaignTemplateID.String(), Object: "starter",
+				Source: "campaign-instantiation", Context: "acme.semmachina.keep.engine.campaign.main",
+			}},
+		},
 		"knowledge-own": state("knowledge-own",
 			fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindKnowledge)),
 			fact(vocabulary.KnowledgeActorHolder, actorID),
@@ -1113,7 +1121,7 @@ func companionAudience() epistemic.AuthenticatedAudience {
 }
 
 func companionBondID() string {
-	id, err := world.CompanionBondID("acme", "keep", "starter", playerID, otherID)
+	id, err := world.CompanionBondID("acme", "semmachina", "keep", playerID, otherID)
 	if err != nil {
 		panic(err)
 	}

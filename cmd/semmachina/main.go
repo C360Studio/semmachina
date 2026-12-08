@@ -33,8 +33,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/c360studio/semstreams/payloadbuiltins"
-	"github.com/c360studio/semstreams/payloadregistry"
+	"github.com/c360studio/semengine/payloadregistry"
 
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/boot"
@@ -96,11 +95,8 @@ func run() error {
 	// package for this call, because the one binary that forgets is the one that
 	// never gets a test.
 	registry := payloadregistry.New()
-	if err := payloadbuiltins.Register(registry); err != nil {
-		return fmt.Errorf("register the framework payloads: %w", err)
-	}
-	if err := payload.RegisterPayloads(registry); err != nil {
-		return fmt.Errorf("register the SemMachina payloads: %w", err)
+	if err := payload.RegisterAllPayloads(registry); err != nil {
+		return fmt.Errorf("register the SemMachina and SemEngine payloads: %w", err)
 	}
 	cfg.Registry = registry
 

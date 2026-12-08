@@ -14,14 +14,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
+	semerrs "github.com/c360studio/semengine/pkg/errs"
 	"github.com/c360studio/semstreams/agentic"
 	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
-	semerrs "github.com/c360studio/semstreams/pkg/errs"
+	legacymsg "github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/processor/rule"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	legacyvocab "github.com/c360studio/semstreams/vocabulary"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/accusation"
@@ -129,11 +130,11 @@ func startLoopWithAccusationGate(t *testing.T, gate *gatedDecisionStore) *loop {
 		[]string{rulepack.StageSubjectFilter}, "")
 	namespace := nextTestNamespace("w")
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket("STAGE_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket("STAGE_"+namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
 	}
@@ -143,7 +144,7 @@ func startLoopWithAccusationGate(t *testing.T, gate *gatedDecisionStore) *loop {
 		t.Fatalf("content.NewStore: %v", err)
 	}
 
-	identity := turn.Identity{Org: testOrg, WorldNS: namespace, Template: testTemplate}
+	identity := turn.Identity{Org: testOrg, Platform: "dep1", WorldNS: namespace, Template: testTemplate}
 	recorder, err := turn.NewRecorder(store, artifacts, identity)
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
@@ -199,7 +200,11 @@ func (g *gatedDecisionStore) open() { g.unblock.Do(func() { close(g.release) }) 
 
 func composeID(t *testing.T, namespace, kind, instance string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID(testOrg, namespace, testTemplate, kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		t.Fatalf("DomainForType(%q): unknown type", kind)
+	}
+	id, err := vocabulary.ComposeEntityID(testOrg, "dep1", namespace, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("compose %s id: %v", kind, err)
 	}
@@ -306,7 +311,7 @@ func (l *loop) startAuxiliaryConsumers(
 		t.Fatalf("NewGranter: %v", err)
 	}
 	granterConsumer, err := knowledge.NewConsumer(
-		l.harness.Client, loader, granter, l.recorder, artifacts, knowledge.DenyShares{})
+		l.harness.Durable, loader, granter, l.recorder, artifacts, knowledge.DenyShares{})
 	if err != nil {
 		t.Fatalf("NewConsumer(knowledge): %v", err)
 	}
@@ -333,7 +338,7 @@ func (l *loop) startAuxiliaryConsumers(
 		t.Fatalf("NewRecorder(caseflow): %v", err)
 	}
 	accusationConsumer, err := accusation.NewConsumer(
-		l.harness.Client, accusationLoader, accusationCommitter, lifecycleRecorder, l.recorder)
+		l.harness.Durable, accusationLoader, accusationCommitter, lifecycleRecorder, l.recorder)
 	if err != nil {
 		t.Fatalf("NewConsumer(accusation): %v", err)
 	}
@@ -345,8 +350,8 @@ func (l *loop) startAuxiliaryConsumers(
 	if err != nil {
 		t.Fatalf("NewProgressor(caseflow): %v", err)
 	}
-	progressConsumer, err := caseflow.NewProgressConsumer(l.harness.Client, progressor, l.recorder, turn.Identity{
-		Org: testOrg, WorldNS: l.namespace, Template: testTemplate,
+	progressConsumer, err := caseflow.NewProgressConsumer(l.harness.Durable, progressor, l.recorder, turn.Identity{
+		Org: testOrg, Platform: "dep1", WorldNS: l.namespace, Template: testTemplate,
 	})
 	if err != nil {
 		t.Fatalf("NewProgressConsumer(caseflow): %v", err)
@@ -448,7 +453,7 @@ func (l *loop) startStages(t *testing.T, artifacts *content.Store) {
 	}
 
 	runner, err := stage.NewRunner(
-		l.harness.Client, l.harness.Client,
+		l.harness.Durable, l.harness.SEClient,
 		l.runs.wrap(casekeeper, adjudicator, diceStage, effectStage, companionStage, narrator, completer),
 		stage.WithAckTimings(20*time.Second, 5*time.Second),
 	)
@@ -458,7 +463,7 @@ func (l *loop) startStages(t *testing.T, artifacts *content.Store) {
 	if err := runner.Start(context.Background()); err != nil {
 		t.Fatalf("start stage runner: %v", err)
 	}
-	t.Cleanup(l.harness.Client.StopAllConsumers)
+	t.Cleanup(l.harness.Durable.StopAllConsumers)
 }
 
 // startPersonaBridge stands in for the agentic loop.
@@ -538,7 +543,7 @@ func (l *loop) startPersonaBridge(t *testing.T, artifacts *content.Store) {
 		return nil
 	}
 
-	if err := l.harness.Client.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
+	if err := l.harness.Durable.ConsumeDurable(context.Background(), natsclient.StreamConsumerConfig{
 		StreamName:    stage.TaskStream,
 		ConsumerName:  "test-persona-bridge-" + l.namespace,
 		FilterSubject: stage.TaskSubjectPrefix + "*",
@@ -997,8 +1002,8 @@ func TestStageRunner_RedeliversTransientCommitErrorAndAcksAfterConvergence(t *te
 		t.Fatalf("SubjectForPhase: %v", err)
 	}
 	consumerName := rulepack.StageConsumerName(vocabulary.PhaseApplying)
-	harness.Client.StopConsumer(rulepack.StageStream, consumerName)
-	t.Cleanup(func() { harness.Client.StopConsumer(rulepack.StageStream, consumerName) })
+	harness.Durable.StopConsumer(rulepack.StageStream, consumerName)
+	t.Cleanup(func() { harness.Durable.StopConsumer(rulepack.StageStream, consumerName) })
 
 	turnEntityID := composeID(t, fmt.Sprintf("retry%d", worldCounter.Add(1)), "turn", "turn-commit-retry")
 	retried := &transientCommitStage{
@@ -1007,8 +1012,8 @@ func TestStageRunner_RedeliversTransientCommitErrorAndAcksAfterConvergence(t *te
 		second:       make(chan struct{}),
 	}
 	runner, err := stage.NewRunner(
-		harness.Client,
-		harness.Client,
+		harness.Durable,
+		harness.SEClient,
 		[]stage.Stage{retried},
 		stage.WithAckTimings(20*time.Second, 5*time.Second),
 	)
@@ -1169,8 +1174,8 @@ func TestRulePack_LoadsIntoTheRealRuleProcessorAndRefusesAnUndeclaredPredicate(t
 
 	// Now the anti-vacuity control, against the same validator: clear the
 	// registry and the identical config is refused.
-	restore := ssvocab.SnapshotRegistry()
-	ssvocab.ClearRegistry()
+	restore := legacyvocab.SnapshotRegistry()
+	legacyvocab.ClearRegistry()
 	err = config.Validate()
 	restore()
 	if err == nil {
@@ -1397,8 +1402,8 @@ func TestTurnLoop_AFailedPersonaLoopEndsTheTurnRatherThanStalling(t *testing.T) 
 			// TestLoopFailureWatcher_BindsTheAgenticLoopsOwnStream pins the
 			// production filter and policy; this pins the behaviour.
 			watcher, err := stage.NewLoopFailureWatcher(
-				world.harness.Client, world.harness.Client,
-				message.NewDecoder(world.harness.Registry), world.recorder, world.content,
+				world.harness.Durable, world.harness.SEClient,
+				legacymsg.NewDecoder(world.harness.Registry), world.recorder, world.content,
 				stage.WithLoopFailureSubject("agent.failed."+loopID),
 				stage.WithLoopFailureConsumerName("test-loop-failures-"+world.namespace),
 			)
@@ -1415,7 +1420,7 @@ func TestTurnLoop_AFailedPersonaLoopEndsTheTurnRatherThanStalling(t *testing.T) 
 				Iterations: persona.AdjudicatorMaxIterations,
 				Metadata:   task.Metadata,
 			}
-			data, err := json.Marshal(message.NewBaseMessage(failure.Schema(), failure, "agentic-loop"))
+			data, err := json.Marshal(legacymsg.NewBaseMessage(failure.Schema(), failure, "agentic-loop"))
 			if err != nil {
 				t.Fatalf("encode loop failure: %v", err)
 			}
@@ -1433,7 +1438,7 @@ func TestTurnLoop_AFailedPersonaLoopEndsTheTurnRatherThanStalling(t *testing.T) 
 			if err := watcher.Start(context.Background()); err != nil {
 				t.Fatalf("start the loop-failure watcher: %v", err)
 			}
-			t.Cleanup(world.harness.Client.StopAllConsumers)
+			t.Cleanup(world.harness.Durable.StopAllConsumers)
 			if err := watcher.CatchUp(t.Context()); err != nil {
 				t.Fatalf("catch up the queued loop failure: %v", err)
 			}
@@ -1446,7 +1451,7 @@ func TestTurnLoop_AFailedPersonaLoopEndsTheTurnRatherThanStalling(t *testing.T) 
 			if testinfra.FirstObject(state, vocabulary.TurnFailureRef.String()) == nil {
 				t.Error("the ended turn carries no explanation reference")
 			}
-			awaitSettledConsumer(t, world.harness.Client, stage.TaskStream, "test-loop-failures-"+world.namespace)
+			awaitSettledConsumer(t, world.harness.SEClient, stage.TaskStream, "test-loop-failures-"+world.namespace)
 		})
 	}
 }

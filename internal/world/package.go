@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 	"github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/processor/rule"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )

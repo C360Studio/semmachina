@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -17,6 +17,10 @@ import (
 
 // InstantiationSource is the Source stamped on the campaign entity's triples.
 const InstantiationSource = "campaign-instantiation"
+
+// ErrTemplateMismatch reports that a living campaign recorded a different
+// world template ID than the package this boot is attempting to resume.
+var ErrTemplateMismatch = errors.New("campaign template provenance does not match the requested world template")
 
 // EntityMessageType is the provenance envelope stamped on the campaign entity.
 //
@@ -223,12 +227,17 @@ func (g *Gate) Claim(ctx context.Context, requested Experience) (Instantiation, 
 				"campaign %s already exists but its instantiation provenance is unreadable: %w",
 				g.campaignID, loadErr)
 		}
-		storedSeed, storedExperience, parseErr := instantiationFromEntity(state, g.campaignID)
+		storedSeed, storedTemplate, storedExperience, parseErr := instantiationFromEntity(state, g.campaignID)
 		if parseErr != nil {
 			return Instantiation{}, fmt.Errorf(
-				"campaign %s already exists but its instantiation provenance is unreadable, and a campaign's seed and "+
-					"experience are never regenerated, inferred, defaulted, or backfilled: %w",
+				"campaign %s already exists but its instantiation provenance is unreadable, and a campaign's seed, "+
+					"template, and experience are never regenerated, inferred, defaulted, or backfilled: %w",
 				g.campaignID, parseErr)
+		}
+		if storedTemplate != g.identity.Template {
+			return Instantiation{}, fmt.Errorf(
+				"%w: campaign %s recorded template %q; this boot requested template %q",
+				ErrTemplateMismatch, g.campaignID, storedTemplate, g.identity.Template)
 		}
 		if storedExperience != requested {
 			return Instantiation{}, fmt.Errorf(
@@ -288,54 +297,81 @@ func seedFromEntity(state *graph.EntityState, campaignID string) (Seed, error) {
 	return seed, nil
 }
 
-func instantiationFromEntity(state *graph.EntityState, campaignID string) (Seed, Experience, error) {
+func instantiationFromEntity(state *graph.EntityState, campaignID string) (Seed, string, Experience, error) {
 	if err := validateCampaignEntity(state, campaignID); err != nil {
-		return Seed{}, Experience{}, err
+		return Seed{}, "", Experience{}, err
 	}
 	seed, err := seedFromEntity(state, campaignID)
 	if err != nil {
-		return Seed{}, Experience{}, err
+		return Seed{}, "", Experience{}, err
 	}
 	personaObjects := predicateObjects(state, vocabulary.CampaignExperiencePersonaPack)
 	mechanicsObjects := predicateObjects(state, vocabulary.CampaignExperienceMechanicsPack)
 	switch {
 	case len(personaObjects) == 0 && len(mechanicsObjects) == 0:
-		return Seed{}, Experience{}, fmt.Errorf(
+		return Seed{}, "", Experience{}, fmt.Errorf(
 			"%w: campaign entity %s has neither %s nor %s",
 			ErrExperienceMigrationRequired, campaignID,
 			vocabulary.CampaignExperiencePersonaPack, vocabulary.CampaignExperienceMechanicsPack)
 	case len(personaObjects) == 0 || len(mechanicsObjects) == 0:
-		return Seed{}, Experience{}, fmt.Errorf(
+		return Seed{}, "", Experience{}, fmt.Errorf(
 			"campaign entity %s has partial experience provenance: %s has %d values and %s has %d",
 			campaignID, vocabulary.CampaignExperiencePersonaPack, len(personaObjects),
 			vocabulary.CampaignExperienceMechanicsPack, len(mechanicsObjects))
 	case len(personaObjects) > 1:
-		return Seed{}, Experience{}, fmt.Errorf(
+		return Seed{}, "", Experience{}, fmt.Errorf(
 			"campaign entity %s holds %d values for the single-valued %s; experience provenance is ambiguous",
 			campaignID, len(personaObjects), vocabulary.CampaignExperiencePersonaPack)
 	case len(mechanicsObjects) > 1:
-		return Seed{}, Experience{}, fmt.Errorf(
+		return Seed{}, "", Experience{}, fmt.Errorf(
 			"campaign entity %s holds %d values for the single-valued %s; experience provenance is ambiguous",
 			campaignID, len(mechanicsObjects), vocabulary.CampaignExperienceMechanicsPack)
 	}
 
 	personaPack, ok := personaObjects[0].(string)
 	if !ok {
-		return Seed{}, Experience{}, fmt.Errorf(
+		return Seed{}, "", Experience{}, fmt.Errorf(
 			"campaign entity %s records malformed experience provenance: %s has type %T, want a string",
 			campaignID, vocabulary.CampaignExperiencePersonaPack, personaObjects[0])
 	}
 	mechanicsPack, ok := mechanicsObjects[0].(string)
 	if !ok {
-		return Seed{}, Experience{}, fmt.Errorf(
+		return Seed{}, "", Experience{}, fmt.Errorf(
 			"campaign entity %s records malformed experience provenance: %s has type %T, want a string",
 			campaignID, vocabulary.CampaignExperienceMechanicsPack, mechanicsObjects[0])
 	}
 	experience := Experience{PersonaPack: personaPack, MechanicsPack: mechanicsPack}
 	if err := experience.Validate(); err != nil {
-		return Seed{}, Experience{}, fmt.Errorf("campaign entity %s records malformed experience provenance: %w", campaignID, err)
+		return Seed{}, "", Experience{}, fmt.Errorf("campaign entity %s records malformed experience provenance: %w", campaignID, err)
 	}
-	return seed, experience, nil
+	templateID, err := templateFromEntity(state, campaignID)
+	if err != nil {
+		return Seed{}, "", Experience{}, err
+	}
+	return seed, templateID, experience, nil
+}
+
+func templateFromEntity(state *graph.EntityState, campaignID string) (string, error) {
+	objects := predicateObjects(state, vocabulary.CampaignTemplateID)
+	switch len(objects) {
+	case 0:
+		return "", fmt.Errorf("campaign entity %s carries no %s triple", campaignID, vocabulary.CampaignTemplateID)
+	case 1:
+	default:
+		return "", fmt.Errorf(
+			"campaign entity %s holds %d values for the single-valued %s; template provenance is ambiguous",
+			campaignID, len(objects), vocabulary.CampaignTemplateID)
+	}
+	value, ok := objects[0].(string)
+	if !ok {
+		return "", fmt.Errorf("campaign entity %s carries a %T template value, want a string",
+			campaignID, objects[0])
+	}
+	if err := vocabulary.ValidateIDSegment(value); err != nil {
+		return "", fmt.Errorf("campaign entity %s records malformed %s %q: %w",
+			campaignID, vocabulary.CampaignTemplateID, value, err)
+	}
+	return value, nil
 }
 
 func validateCampaignEntity(state *graph.EntityState, campaignID string) error {
@@ -362,14 +398,18 @@ func predicateObjects(state *graph.EntityState, predicate vocabulary.Predicate) 
 // create that succeeds while any instantiation triple is dropped or rewritten
 // leaves this process running with state a restart cannot reproduce.
 func (g *Gate) confirmStoredInstantiation(stored *graph.EntityState, minted Seed, requested Experience) error {
-	readBackSeed, readBackExperience, err := instantiationFromEntity(stored, g.campaignID)
+	readBackSeed, readBackTemplate, readBackExperience, err := instantiationFromEntity(stored, g.campaignID)
 	if err != nil {
 		return fmt.Errorf(
-			"campaign %s was created but its seed did not store or its experience provenance was not exact: %w",
+			"campaign %s was created but its seed did not store or its template/experience provenance was not exact: %w",
 			g.campaignID, err)
 	}
 	if readBackSeed != minted {
 		return fmt.Errorf("campaign %s stored a different seed than the one it was created with", g.campaignID)
+	}
+	if readBackTemplate != g.identity.Template {
+		return fmt.Errorf("campaign %s stored template %q instead of requested template %q",
+			g.campaignID, readBackTemplate, g.identity.Template)
 	}
 	if readBackExperience != requested {
 		return fmt.Errorf(
@@ -393,10 +433,10 @@ func (g *Gate) entity(seed Seed, experience Experience) *graph.EntityState {
 	return &graph.EntityState{
 		ID:          g.campaignID,
 		MessageType: EntityMessageType,
-		Version:     1,
 		UpdatedAt:   at,
 		Triples: []message.Triple{
 			triple(vocabulary.CampaignSeedValue, seed.String()),
+			triple(vocabulary.CampaignTemplateID, g.identity.Template),
 			triple(vocabulary.CampaignExperiencePersonaPack, experience.PersonaPack),
 			triple(vocabulary.CampaignExperienceMechanicsPack, experience.MechanicsPack),
 		},

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/ledger"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -16,10 +16,10 @@ import (
 // Position order is org.platform.domain.system.type.instance: the world
 // namespace sits in the domain slot and the template in the system slot.
 const (
-	testCampaignID = "c360.semmachina.world1.starter.campaign.main"
-	testSceneID    = "c360.semmachina.world1.starter.scene.gatehouse"
-	testPlayerID   = "c360.semmachina.world1.starter.player.one"
-	testTurnEntity = "c360.semmachina.world1.starter.turn.turn-act-1"
+	testCampaignID = "c360.dep1.world1.engine.campaign.main"
+	testSceneID    = "c360.dep1.world1.world.scene.gatehouse"
+	testPlayerID   = "c360.dep1.world1.world.player.one"
+	testTurnEntity = "c360.dep1.world1.engine.turn.turn-act-1"
 	testTurnID     = "turn-act-1"
 	testActionID   = "act-1"
 )
@@ -63,7 +63,7 @@ func (b *turnBuilder) with(predicate vocabulary.Predicate, object any, at time.T
 
 func (b *turnBuilder) build() *graph.EntityState {
 	return &graph.EntityState{
-		ID: b.id, MessageType: b.envelope, Version: 1, UpdatedAt: resolvedAt, Triples: b.triples,
+		ID: b.id, MessageType: b.envelope, UpdatedAt: resolvedAt, Triples: b.triples,
 	}
 }
 

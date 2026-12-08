@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/message"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/campaign"
@@ -137,11 +137,11 @@ func startEgress(t *testing.T) *egressWorld {
 	harness := testinfra.Require(t)
 	namespace := fmt.Sprintf("e%d", worldCounter.Add(1))
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket("EGRESS_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket("EGRESS_"+namespace))
 	if err != nil {
 		t.Fatalf("content.NewObjectStore: %v", err)
 	}
@@ -152,7 +152,7 @@ func startEgress(t *testing.T) *egressWorld {
 	}
 
 	gate, err := campaign.NewGate(store, campaign.Identity{
-		Org: testOrg, WorldNS: namespace, Template: testTemplate})
+		Org: testOrg, Platform: "dep1", WorldNS: namespace, Template: testTemplate})
 	if err != nil {
 		t.Fatalf("campaign.NewGate: %v", err)
 	}
@@ -163,7 +163,7 @@ func startEgress(t *testing.T) *egressWorld {
 		t.Fatalf("claim the campaign: %v", err)
 	}
 
-	identity := turn.Identity{Org: testOrg, WorldNS: namespace, Template: testTemplate}
+	identity := turn.Identity{Org: testOrg, Platform: "dep1", WorldNS: namespace, Template: testTemplate}
 	recorder, err := turn.NewRecorder(store, artifacts, identity)
 	if err != nil {
 		t.Fatalf("turn.NewRecorder: %v", err)
@@ -187,7 +187,11 @@ func startEgress(t *testing.T) *egressWorld {
 
 func entityID(t *testing.T, namespace, kind, instance string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID(testOrg, namespace, testTemplate, kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		t.Fatalf("DomainForType(%q): unknown type", kind)
+	}
+	id, err := vocabulary.ComposeEntityID(testOrg, "dep1", namespace, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("compose %s id: %v", kind, err)
 	}
@@ -312,7 +316,7 @@ func (w *egressWorld) buildEgress(t *testing.T, identity turn.Identity) {
 		t.Fatalf("egress.NewRouter: %v", err)
 	}
 	if w.notifier, err = egress.NewNotifier(
-		w.results, w.router, w.harness.Client, egress.WithNotifierLogger(discardLogger()),
+		w.results, w.router, w.harness.Durable, egress.WithNotifierLogger(discardLogger()),
 	); err != nil {
 		t.Fatalf("egress.NewNotifier: %v", err)
 	}
@@ -608,7 +612,7 @@ func (w *egressWorld) startNotifier(t *testing.T) {
 	if err := w.notifier.Start(context.Background()); err != nil {
 		t.Fatalf("start the egress notifier: %v", err)
 	}
-	t.Cleanup(w.harness.Client.StopAllConsumers)
+	t.Cleanup(w.harness.Durable.StopAllConsumers)
 }
 
 // dropEgressConsumer deletes the durable so the next Start is a FIRST CREATION.
@@ -967,7 +971,7 @@ func TestIntegration_ATurnResolvedWhileTheProcessWasDownIsStillDelivered(t *test
 	world.awaitDelivery(t, "conn-one", warmTurn)
 
 	// The process goes away. The durable consumer stays on the server.
-	world.harness.Client.StopAllConsumers()
+	world.harness.Durable.StopAllConsumers()
 
 	downTurn, downEntity := world.resolvedTurn(
 		t, "act-during-downtime", world.playerOneID, world.rollingVerdict(world.playerOneID))

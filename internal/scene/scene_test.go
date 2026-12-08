@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -20,18 +20,22 @@ import (
 
 const (
 	testOrg      = "c360"
+	testPlatform = "dep1"
 	testWorldNS  = "world1"
-	testTemplate = "starter"
 
 	testTurnID       = "turn-act-1"
-	testTurnEntityID = "c360.semmachina.world1.starter.turn.turn-act-1"
+	testTurnEntityID = "c360.dep1.world1.engine.turn.turn-act-1"
 )
 
 var testTime = time.Date(2026, 7, 28, 9, 15, 30, 0, time.UTC)
 
 func id(t *testing.T, kind, instance string) string {
 	t.Helper()
-	composed, err := vocabulary.ComposeEntityID(testOrg, testWorldNS, testTemplate, kind, instance)
+	domain, ok := vocabulary.DomainForType(kind)
+	if !ok {
+		domain = vocabulary.DomainWorld
+	}
+	composed, err := vocabulary.ComposeEntityID(testOrg, testPlatform, testWorldNS, domain, kind, instance)
 	if err != nil {
 		t.Fatalf("compose %s/%s: %v", kind, instance, err)
 	}
@@ -91,7 +95,6 @@ func (g *fakeGraph) put(entityID string, triples ...message.Triple) {
 	state := &graph.EntityState{
 		ID:          entityID,
 		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion},
-		Version:     1,
 		UpdatedAt:   testTime,
 	}
 	for _, triple := range triples {

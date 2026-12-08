@@ -48,10 +48,12 @@ type ExperienceSelection struct {
 
 // InstanceConfig is everything a campaign supplies that the template does not.
 type InstanceConfig struct {
-	// Org is the federation organization position.
+	// Org is the federation organization position (ADR-102 pos 1).
 	Org string
-	// WorldNS is the world namespace: the position that makes two campaigns
-	// from one template disjoint.
+	// Platform is the configured deployment authority (ADR-102 pos 2, never a product name).
+	Platform string
+	// WorldNS is the world namespace (ADR-102 pos 3 system): the position that
+	// makes two campaigns from one template disjoint.
 	WorldNS string
 	// Player is the campaign's player binding.
 	Player PlayerBinding
@@ -65,6 +67,9 @@ type InstanceConfig struct {
 func (c InstanceConfig) Validate() error {
 	if err := vocabulary.ValidateIDSegment(c.Org); err != nil {
 		return fmt.Errorf("instance org: %w", err)
+	}
+	if err := vocabulary.ValidateIDSegment(c.Platform); err != nil {
+		return fmt.Errorf("instance platform: %w", err)
 	}
 	if err := vocabulary.ValidateIDSegment(c.WorldNS); err != nil {
 		return fmt.Errorf("instance world namespace: %w", err)
@@ -130,9 +135,10 @@ func (e PlannedEntity) Payload(recordedAt time.Time) *payload.WorldEntity {
 
 // Plan is a package resolved into one world instance.
 type Plan struct {
-	// Org and WorldNS are the instance positions every ID carries.
-	Org     string
-	WorldNS string
+	// Org, Platform, and WorldNS are the ADR-102 instance positions every ID carries.
+	Org      string
+	Platform string
+	WorldNS  string
 	// Template identifies the package the plan was resolved from.
 	TemplateID      string
 	TemplateVersion string
@@ -196,8 +202,13 @@ func (p *Package) Resolve(inst InstanceConfig) (*Plan, error) {
 	mapped := make(map[string]string, len(p.Entities))
 	kinds := make(map[string]vocabulary.EntityKind, len(p.Entities))
 	for _, entity := range p.Entities {
+		domain, ok := vocabulary.DomainForKind(entity.Kind)
+		if !ok {
+			return nil, &LineError{File: EntitiesFile, Line: entity.Line,
+				Err: fmt.Errorf("entity kind %q has no ADR-102 domain", entity.Kind)}
+		}
 		id, err := vocabulary.ComposeEntityID(
-			inst.Org, inst.WorldNS, p.Manifest.ID, string(entity.Kind), entity.LocalID)
+			inst.Org, inst.Platform, inst.WorldNS, domain, string(entity.Kind), entity.LocalID)
 		if err != nil {
 			return nil, &LineError{File: EntitiesFile, Line: entity.Line, Err: err}
 		}
@@ -238,6 +249,7 @@ func (p *Package) Resolve(inst InstanceConfig) (*Plan, error) {
 
 	plan := &Plan{
 		Org:             inst.Org,
+		Platform:        inst.Platform,
 		WorldNS:         inst.WorldNS,
 		TemplateID:      p.Manifest.ID,
 		TemplateVersion: p.Manifest.Version,
@@ -251,10 +263,10 @@ func (p *Package) Resolve(inst InstanceConfig) (*Plan, error) {
 }
 
 // CompanionBondID returns the deterministic bond identity for one world relationship.
-func CompanionBondID(org, worldNS, template, playerID, companionID string) (string, error) {
+func CompanionBondID(org, platform, worldNS, playerID, companionID string) (string, error) {
 	localID := companionBondLocalID(worldNS, playerID, companionID)
-	return vocabulary.ComposeEntityID(org, worldNS, template,
-		string(vocabulary.EntityKindCompanionBond), localID)
+	return vocabulary.ComposeEntityID(org, platform, worldNS,
+		vocabulary.DomainCompanion, string(vocabulary.EntityKindCompanionBond), localID)
 }
 
 func companionBondLocalID(worldNS, playerID, companionID string) string {
@@ -315,7 +327,7 @@ func planCompanionBond(
 		return PlannedEntity{}, fmt.Errorf("active companion policy %q is wider than candidate policy %q",
 			inst.Companion.Policy, policies[0])
 	}
-	bondID, err := CompanionBondID(inst.Org, inst.WorldNS, pkg.Manifest.ID, player.ID, companionID)
+	bondID, err := CompanionBondID(inst.Org, inst.Platform, inst.WorldNS, player.ID, companionID)
 	if err != nil {
 		return PlannedEntity{}, err
 	}
@@ -418,7 +430,7 @@ func planPlayerEntity(
 	}
 
 	id, err := vocabulary.ComposeEntityID(
-		inst.Org, inst.WorldNS, pkg.Manifest.ID,
+		inst.Org, inst.Platform, inst.WorldNS, vocabulary.DomainWorld,
 		string(vocabulary.EntityKindPlayer), inst.Player.LocalID)
 	if err != nil {
 		return PlannedEntity{}, err

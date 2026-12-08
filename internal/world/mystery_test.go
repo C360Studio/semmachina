@@ -284,7 +284,7 @@ func TestBellweatherFixture_LoadsThroughTheOrdinaryPackagePath(t *testing.T) {
 		t.Fatalf("Kit companion policies = %v, want one bounded-initiative policy", policies)
 	}
 	plan, err := pkg.Resolve(world.InstanceConfig{
-		Org:     "c360",
+		Org: "c360", Platform: "dep1",
 		WorldNS: "bellweather-test",
 		Player: world.PlayerBinding{
 			LocalID: "player1", Name: "Investigator", Character: "local:rowan-vale",
@@ -316,7 +316,7 @@ func TestBellweatherFixture_LoadsThroughTheOrdinaryPackagePath(t *testing.T) {
 	if len(bonds) != 1 {
 		t.Fatalf("Bellweather resolved %d companion bonds, want Kit's single active bond", len(bonds))
 	}
-	wantKit := "c360.semmachina.bellweather-test.bellweather-maze.character.kit-finch"
+	wantKit := "c360.dep1.bellweather-test.world.character.kit-finch"
 	if !plannedEntityHasFact(bonds[0], vocabulary.CompanionBondCharacter, wantKit) {
 		t.Fatalf("Bellweather companion bond does not select Kit: %+v", bonds[0].Facts)
 	}

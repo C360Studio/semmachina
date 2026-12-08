@@ -16,10 +16,10 @@ const standardAction = 'Ask Wren to inspect the brass gate';
 const disconnectAction = 'Disconnect before acceptance';
 const actionID = 'act-fixture-7';
 const turnID = `turn-${actionID}`;
-const playerID = 'c360.semmachina.bellweather.bellweather-maze.player.detective';
-const companionID = 'c360.semmachina.bellweather.bellweather-maze.character.wren';
-const greenhouseID = 'c360.semmachina.bellweather.bellweather-maze.location.green';
-const mazeID = 'c360.semmachina.bellweather.bellweather-maze.location.maze';
+const playerID = 'c360.semmachina.bellweather.world.player.detective';
+const companionID = 'c360.semmachina.bellweather.world.character.wren';
+const greenhouseID = 'c360.semmachina.bellweather.world.location.green';
+const mazeID = 'c360.semmachina.bellweather.world.location.maze';
 
 interface FixtureState {
 	readonly epoch: number;

@@ -38,7 +38,7 @@ const manifest = parseStackManifest(
 		player_websocket_url: 'ws://127.0.0.1:43101/play',
 		graphql_url: 'http://127.0.0.1:43102/graphql',
 		diagnostics_url: 'http://127.0.0.1:43103',
-		world_prefix: 'c360.semmachina.demo-run.bellweather-maze',
+		world_prefix: 'c360.local.demo-run',
 		campaign_id: 'demo-campaign'
 	})
 );
@@ -83,7 +83,7 @@ describe('interactive Bellweather surface demo runner', () => {
 		const browser = buildDemoBrowserEnvironment(manifest, canary);
 		expect(surface.SEMMACHINA_CREATOR_CREDENTIAL).toBe(canary);
 		expect(browser).toEqual({
-			REAL_SURFACE_WORLD_PREFIX: 'c360.semmachina.demo-run.bellweather-maze',
+			REAL_SURFACE_WORLD_PREFIX: 'c360.local.demo-run',
 			REAL_SURFACE_DEMO_CREDENTIAL: canary
 		});
 		const clean = sanitizeBrowserEnvironment({

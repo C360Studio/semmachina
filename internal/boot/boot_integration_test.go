@@ -19,10 +19,13 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	senats "github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/graph"
+	legacygraph "github.com/c360studio/semstreams/graph"
 	"github.com/c360studio/semstreams/graph/readiness"
-	"github.com/c360studio/semstreams/message"
+	legacymsg "github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/natsclient"
 	sspersona "github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/pkg/lifecycle"
@@ -213,7 +216,7 @@ func TestBoot_CaseLifecycleAttachesAfterImportAndPreservesPhaseOnRestart(t *test
 	if err := first.StartThrough(t.Context(), boot.StepLifecycle); err != nil {
 		t.Fatalf("first boot through lifecycle: %v", err)
 	}
-	caseID := fmt.Sprintf("%s.semmachina.%s.bellweather-maze.case.bellweather-case", cfg.Org, cfg.WorldNS)
+	caseID := fmt.Sprintf("%s.%s.%s.%s.case.bellweather-case", cfg.Org, boot.DefaultPlatform, cfg.WorldNS, vocabulary.DomainMystery)
 
 	manager := lifecycle.NewManager(requireBroker(t).Client, nil)
 	if err := manager.Register(caseflow.Workflow()); err != nil {
@@ -260,7 +263,7 @@ func TestBoot_BellweatherCasekeeperProjectionReachesTheActualModelCallBody(t *te
 	cfg.World = worldFS
 	cfg.SceneLocalID = "fete-green"
 	cfg.Player.Character = "local:rowan-vale"
-	prefix := fmt.Sprintf("%s.semmachina.%s.bellweather-maze", cfg.Org, cfg.WorldNS)
+	prefix := fmt.Sprintf("%s.%s.%s", cfg.Org, boot.DefaultPlatform, cfg.WorldNS)
 	fixture := bellweatherPrivateWireFixture(t, prefix)
 	handler, err := mockmodel.New(fixture, "bellweather-private-wire")
 	if err != nil {
@@ -272,7 +275,7 @@ func TestBoot_BellweatherCasekeeperProjectionReachesTheActualModelCallBody(t *te
 	cfg.Models.Endpoints["stub"] = mockmodel.EndpointConfig(server.URL, "one-local-model")
 	engine := startEngine(t, cfg)
 
-	foreignID := prefix + ".evidence.foreign-wire-canary"
+	foreignID := prefix + "." + vocabulary.DomainMystery + ".evidence.foreign-wire-canary"
 	const foreignText = "FOREIGN-UNAUTHORIZED-WIRE-CANARY"
 	seedForeignPrivateCanary(t, foreignID, foreignText)
 
@@ -301,11 +304,11 @@ func TestBoot_BellweatherCasekeeperProjectionReachesTheActualModelCallBody(t *te
 		t.Fatalf("casekeeper Call.Body offered tools %v, want only %q", offered, persona.CaseDecisionToolName)
 	}
 	for _, authorized := range []string{
-		prefix + ".case.bellweather-case",
+		prefix + "." + vocabulary.DomainMystery + ".case.bellweather-case",
 		"Death in the Bellweather Maze",
-		prefix + ".character.judith-bell",
+		prefix + "." + vocabulary.DomainWorld + ".character.judith-bell",
 		"Judith Bell",
-		prefix + ".evidence.evidence-wire",
+		prefix + "." + vocabulary.DomainMystery + ".evidence.evidence-wire",
 		"Freshly cut wire end",
 		actionText,
 	} {
@@ -325,7 +328,7 @@ func TestBoot_BellweatherCasekeeperProjectionReachesTheActualModelCallBody(t *te
 	if got := testinfra.FirstObject(failed, vocabulary.TurnCaseProgressRef.String()); got != nil {
 		t.Fatalf("failed investigate-first turn carried case-progress ref %v", got)
 	}
-	caseState, err := graphStore(t).GetEntity(t.Context(), prefix+".case.bellweather-case")
+	caseState, err := graphStore(t).GetEntity(t.Context(), prefix+"."+vocabulary.DomainMystery+".case.bellweather-case")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +371,7 @@ func bellweatherPrivateWireFixture(t *testing.T, prefix string) *mockmodel.Fixtu
 	        "tool_calls":[{"name":"submit_verdict","arguments":{
 	          "scalars":{"plausibility":"certain","risk":"none","consequence":"none","requires_roll":false},
 	          "modifiers":[],
-	          "bands":{"auto":[{"type":"set_status","target":"%s.character.rowan-vale","status":"healthy"}]},
+	          "bands":{"auto":[{"type":"set_status","target":"%s.world.character.rowan-vale","status":"healthy"}]},
 	          "rationale":"The clue is visible and no uncertainty remains."
 	        }}]
 	      }]},
@@ -391,7 +394,7 @@ func bellweatherPrivateWireFixture(t *testing.T, prefix string) *mockmodel.Fixtu
 
 func awaitBellweatherTurnFailed(t *testing.T, cfg boot.Config, turnID string) *graph.EntityState {
 	t.Helper()
-	identity := turn.Identity{Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "bellweather-maze"}
+	identity := turn.Identity{Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "bellweather-maze"}
 	entityID, err := identity.EntityID(turnID)
 	if err != nil {
 		t.Fatalf("compose Bellweather turn entity ID: %v", err)
@@ -571,7 +574,7 @@ func restartProofRecorder(t *testing.T, cfg boot.Config) (*graphio.Store, *turn.
 	recorder, err := turn.NewRecorder(
 		store,
 		bootTestActionStore{instance: cfg.ContentBucket},
-		turn.Identity{Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "starter"},
+		turn.Identity{Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "starter"},
 	)
 	if err != nil {
 		t.Fatalf("turn.NewRecorder: %v", err)
@@ -641,7 +644,7 @@ func queueRestartProofFailure(
 			persona.MetadataKeySceneID:      engine.SceneID(),
 		},
 	}
-	failureData, err := json.Marshal(message.NewBaseMessage(failure.Schema(), failure, "agentic-loop"))
+	failureData, err := json.Marshal(legacymsg.NewBaseMessage(failure.Schema(), failure, "agentic-loop"))
 	if err != nil {
 		t.Fatalf("encode queued loop failure: %v", err)
 	}
@@ -799,7 +802,7 @@ func TestBoot_ASecondBootDoesNotImportOverALivingCampaign(t *testing.T) {
 	first := startEngine(t, cfg)
 	store := graphStore(t)
 
-	character := "c360.semmachina." + cfg.WorldNS + ".starter.character." + starterCharacter
+	character := fmt.Sprintf("c360.%s.%s.%s.character.%s", boot.DefaultPlatform, cfg.WorldNS, vocabulary.DomainWorld, starterCharacter)
 	before, err := store.GetEntity(t.Context(), character)
 	if err != nil {
 		t.Fatalf("read the character: %v", err)
@@ -851,7 +854,7 @@ func TestBoot_RefusesToServeAnInterruptedImport(t *testing.T) {
 	// claim the campaign through the production gate and stop.
 	store := graphStore(t)
 	gate, err := campaign.NewGate(store, campaign.Identity{
-		Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "starter",
+		Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "starter",
 	})
 	if err != nil {
 		t.Fatalf("NewGate: %v", err)
@@ -913,8 +916,7 @@ func TestBoot_ExperienceProvenanceFailuresPrecedePersonaSeedingAndRules(t *testi
 				}
 				at := time.Now().UTC()
 				_, err = store.CreateEntity(t.Context(), projectioncontract.CampaignBirthContract, &graph.EntityState{
-					ID: gate.CampaignID(), MessageType: campaign.EntityMessageType,
-					Version: 1, UpdatedAt: at,
+					ID: gate.CampaignID(), MessageType: campaign.EntityMessageType, UpdatedAt: at,
 					Triples: []message.Triple{{
 						Subject: gate.CampaignID(), Predicate: vocabulary.CampaignSeedValue.String(), Object: seed.String(),
 						Source: campaign.InstantiationSource, Context: gate.CampaignID(), Timestamp: at, Confidence: 1,
@@ -942,7 +944,7 @@ func TestBoot_ExperienceProvenanceFailuresPrecedePersonaSeedingAndRules(t *testi
 			}
 			store := graphStore(t)
 			gate, err := campaign.NewGate(store, campaign.Identity{
-				Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "starter",
+				Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "starter",
 			})
 			if err != nil {
 				t.Fatalf("NewGate: %v", err)
@@ -1141,11 +1143,11 @@ func TestRuleProcessorReadiness_IsRewrittenHealthyByEachBoot(t *testing.T) {
 			"nor rewrote it, so its precondition is reading somebody else's report", entry.Revision())
 	}
 
-	var status graph.IndexStatusResponse
+	var status legacygraph.IndexStatusResponse
 	if err := json.Unmarshal(entry.Value(), &status); err != nil {
 		t.Fatalf("decode the reported status: %v", err)
 	}
-	if !status.Ready || !status.BootstrapComplete || status.State != graph.IndexStateReady {
+	if !status.Ready || !status.BootstrapComplete || status.State != legacygraph.IndexStateReady {
 		t.Errorf("rule readiness = %+v, want ready with bootstrap complete", status)
 	}
 }
@@ -1193,7 +1195,7 @@ func TestBoot_AnActionThroughTheSocketBecomesATurn(t *testing.T) {
 	}
 
 	store := graphStore(t)
-	identity := turn.Identity{Org: cfg.Org, WorldNS: cfg.WorldNS, Template: "starter"}
+	identity := turn.Identity{Org: cfg.Org, Platform: boot.DefaultPlatform, WorldNS: cfg.WorldNS, Template: "starter"}
 	turnEntityID, err := identity.EntityID(response.TurnID)
 	if err != nil {
 		t.Fatalf("compose the turn entity id: %v", err)
@@ -1227,7 +1229,19 @@ func jetStream(t *testing.T) jetstream.JetStream {
 
 func graphStore(t *testing.T) *graphio.Store {
 	t.Helper()
-	store, err := graphio.NewStore(requireBroker(t).Client)
+	seClient, err := senats.NewClient(requireBroker(t).URL)
+	if err != nil {
+		t.Fatalf("senats.NewClient: %v", err)
+	}
+	if err := seClient.Connect(t.Context()); err != nil {
+		t.Fatalf("senats.Connect: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = seClient.Close(ctx)
+	})
+	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
@@ -1498,7 +1512,7 @@ func TestBoot_TheIngressGateReadsTheMarkerRatherThanRememberingIt(t *testing.T) 
 func noMembershipPackage(t *testing.T) fstest.MapFS {
 	t.Helper()
 	manifest := "id: nowhere\nname: Nowhere\nversion: 0.1.0\n" +
-		"engine_compat: \">=v1.0.0-beta.150 <v2.0.0\"\ndescription: nobody is anywhere\n"
+		"engine_compat: \">=v0.1.0-alpha.11 <v1.0.0\"\ndescription: nobody is anywhere\n"
 	entities := strings.Join([]string{
 		`{"local_id":"cellar","type":"scene","triples":[` +
 			`{"predicate":"world.entity.name","object":"The Cellar"},` +
@@ -1560,7 +1574,7 @@ func TestBoot_TheToolDispatchLaneAnswers(t *testing.T) {
 		Name:      persona.VerdictToolName,
 		Arguments: map[string]any{},
 	}
-	body, err := json.Marshal(message.NewBaseMessage(call.Schema(), &call, "boot-test"))
+	body, err := json.Marshal(legacymsg.NewBaseMessage(call.Schema(), &call, "boot-test"))
 	if err != nil {
 		t.Fatalf("encode the tool call: %v", err)
 	}

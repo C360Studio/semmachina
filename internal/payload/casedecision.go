@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/message"
 )
 
 const (

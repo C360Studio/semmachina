@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/storage/objectstore"
+	"github.com/c360studio/semengine/storage/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/content"
@@ -50,7 +50,7 @@ func liveStore(t *testing.T, bucket string) (*content.Store, *content.ObjectBack
 	t.Helper()
 	harness := testinfra.Require(t)
 
-	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket(bucket))
+	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket(bucket))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
 	}
@@ -198,12 +198,11 @@ func TestIntegration_IncompatibleExactClaimBucketBlocksContentStartup(t *testing
 		t.Run(name, func(t *testing.T) {
 			bucket := testBucket(t)
 			harness := testinfra.Require(t)
-			backend, err := objectstore.NewStoreWithConfig(t.Context(), harness.Client,
+			_, err := objectstore.NewStoreWithConfig(t.Context(), harness.SEClient,
 				objectstore.Config{BucketName: bucket, InstanceName: bucket})
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = backend.Close() })
 			js, _ := harness.Client.JetStream()
 			cfg := jetstream.KeyValueConfig{Bucket: bucket + "_IMMUTABLE", History: 1,
 				MaxValueSize: content.MaxCompanionDecisionBytes, Storage: jetstream.FileStorage, Replicas: 1}
@@ -211,7 +210,7 @@ func TestIntegration_IncompatibleExactClaimBucketBlocksContentStartup(t *testing
 			if _, err := js.CreateKeyValue(t.Context(), cfg); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := content.NewObjectStore(t.Context(), harness.Client,
+			if _, err := content.NewObjectStore(t.Context(), harness.SEClient,
 				content.WithBucket(bucket)); err == nil {
 				t.Fatal("content startup adopted an incompatible exact-resident claim bucket")
 			}

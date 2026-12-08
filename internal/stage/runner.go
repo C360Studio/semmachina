@@ -7,9 +7,10 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/c360studio/semstreams/natsclient"
+	"github.com/c360studio/semengine/natsclient"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/rulepack"
 	"github.com/c360studio/semmachina/internal/turn"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -74,7 +75,7 @@ type StreamReader interface {
 
 // The claims above, enforced by the compiler rather than by doc comments.
 var (
-	_ Consumer      = (*natsclient.Client)(nil)
+	_ Consumer      = (*graphio.DurableConsumer)(nil)
 	_ StreamEnsurer = (*natsclient.Client)(nil)
 	_ StreamReader  = (*natsclient.Client)(nil)
 )

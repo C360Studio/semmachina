@@ -11,6 +11,7 @@ import (
 	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/fixtures"
+	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -65,9 +66,18 @@ func prepareLiveCompanion(t *testing.T) *liveCompanion {
 	namespace := fmt.Sprintf("companion%d", time.Now().UnixNano())
 	pkg, plan := importCompanionPlan(t, harness, namespace)
 	ids := companionIDs(plan)
-	graphStore, err := graphio.NewStore(harness.Client)
+	graphStore, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatal(err)
+	}
+	gate, err := campaign.NewGate(graphStore, campaign.Identity{
+		Org: "c360", Platform: "dep1", WorldNS: namespace, Template: pkg.Manifest.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gate.Claim(t.Context(), campaign.Experience{PersonaPack: "voices", MechanicsPack: "core-rules"}); err != nil {
+		t.Fatalf("Claim campaign: %v", err)
 	}
 	artifacts := liveArtifacts(t, harness, namespace)
 	accepted := acceptCompanionAction(t, graphStore, artifacts, namespace, pkg.Manifest.ID, ids)
@@ -94,7 +104,7 @@ func importCompanionPlan(t *testing.T, harness *testinfra.Harness, namespace str
 		t.Fatalf("LoadPackage: %v", err)
 	}
 	instance := world.InstanceConfig{
-		Org: "c360", WorldNS: namespace,
+		Org: "c360", Platform: "dep1", WorldNS: namespace,
 		Player:    world.PlayerBinding{LocalID: "guest", Name: "Guest", Character: "local:rook"},
 		Companion: &world.CompanionBinding{Character: "local:wren", Policy: vocabulary.CompanionPolicyReactive},
 	}
@@ -136,7 +146,7 @@ func companionIDs(plan *world.Plan) companionPlanIDs {
 
 func liveArtifacts(t *testing.T, harness *testinfra.Harness, namespace string) *content.Store {
 	t.Helper()
-	backend, err := content.NewObjectStore(t.Context(), harness.Client,
+	backend, err := content.NewObjectStore(t.Context(), harness.SEClient,
 		content.WithBucket("COMPANION_"+namespace[len(namespace)-8:]))
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +165,7 @@ func acceptCompanionAction(
 ) turn.Acceptance {
 	t.Helper()
 	recorder, err := turn.NewRecorder(graphStore, artifacts,
-		turn.Identity{Org: "c360", WorldNS: namespace, Template: template})
+		turn.Identity{Org: "c360", Platform: "dep1", WorldNS: namespace, Template: template})
 	if err != nil {
 		t.Fatal(err)
 	}

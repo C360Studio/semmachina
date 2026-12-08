@@ -9,9 +9,9 @@ import (
 
 // EngineModulePath is the substrate module a world manifest declares
 // compatibility against.
-const EngineModulePath = "github.com/c360studio/semstreams"
+const EngineModulePath = "github.com/c360studio/semengine"
 
-// EngineVersion is the semstreams version this build links.
+// EngineVersion is the semengine version this build links.
 //
 // It is a constant rather than a runtime lookup because runtime/debug's build
 // info records NO module dependencies in a `go test` binary, so a build-info
@@ -19,7 +19,7 @@ const EngineModulePath = "github.com/c360studio/semstreams"
 // constant's honesty is enforced instead by a test that reads go.mod's require
 // directive — bumping the pin without touching this line fails the suite,
 // which is the right moment to re-read every world's engine_compat.
-const EngineVersion = "v1.0.0-beta.160"
+const EngineVersion = "v0.1.0-alpha.11"
 
 // Operator is one comparison in an engine-compatibility constraint.
 type Operator string

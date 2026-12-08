@@ -127,19 +127,20 @@ func TestConsumerConfig_BindsTheSubjectTheRulePackPublishes(t *testing.T) {
 // The reconciliation scan must cover exactly the world instance the writer
 // archives for. Deriving the prefix from the campaign entity is what makes
 // "another world's turns" unreachable rather than merely unlikely.
+// spec: campaign-ledger / The ledger is the archive, not the graph
 func TestTurnPrefixForCampaign_ScansTheSameWorldInstanceItArchivesFor(t *testing.T) {
 	prefix, err := ledger.TurnPrefixForCampaign(testCampaignID)
 	if err != nil {
 		t.Fatalf("TurnPrefixForCampaign: %v", err)
 	}
-	if prefix != "c360.semmachina.world1.starter.turn" {
+	if prefix != "c360.dep1.world1.engine.turn" {
 		t.Fatalf("prefix = %q", prefix)
 	}
 	// The turn entity of this world sits under it; another world's does not.
 	if !strings.HasPrefix(testTurnEntity, prefix+".") {
 		t.Fatalf("this world's turn %q is not under its own prefix %q", testTurnEntity, prefix)
 	}
-	other, err := vocabulary.ComposeEntityID("c360", "world2", "starter", "turn", "turn-act-1")
+	other, err := vocabulary.ComposeEntityID("c360", "dep1", "world2", vocabulary.DomainEngine, "turn", "turn-act-1")
 	if err != nil {
 		t.Fatalf("compose: %v", err)
 	}

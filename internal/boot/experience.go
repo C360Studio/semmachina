@@ -107,7 +107,7 @@ func narrowWorldPattern(plan *world.Plan, pattern string) (string, error) {
 		return "", err
 	}
 	parts := strings.Split(pattern, ".")
-	instance := []string{plan.Org, "semmachina", plan.WorldNS, plan.TemplateID}
+	instance := []string{plan.Org, plan.Platform, plan.WorldNS}
 	for index, exact := range instance {
 		switch parts[index] {
 		case "*":

@@ -8,8 +8,11 @@ import (
 	"net"
 	"time"
 
+	semessage "github.com/c360studio/semengine/message"
+	senats "github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/natsclient"
+	legacypayloadregistry "github.com/c360studio/semstreams/payloadregistry"
 	sspersona "github.com/c360studio/semstreams/persona"
 	"github.com/c360studio/semstreams/pkg/lifecycle"
 	agentictools "github.com/c360studio/semstreams/processor/agentic-tools"
@@ -29,6 +32,7 @@ import (
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/knowledge"
 	"github.com/c360studio/semmachina/internal/ledger"
+	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/playersocket"
 	"github.com/c360studio/semmachina/internal/resume"
@@ -111,6 +115,9 @@ type Engine struct {
 	cfg Config
 
 	client         *natsclient.Client
+	seClient       *senats.Client
+	seDurable      *graphio.DurableConsumer
+	legacyPayloads *legacypayloadregistry.Registry
 	shutdownClient clientShutdown
 	graph          *graphio.Store
 	content        *content.Store
@@ -162,10 +169,18 @@ func New(cfg Config) (*Engine, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if err := vocabulary.RegisterPredicates(); err != nil {
+		return nil, fmt.Errorf("register core vocabulary pack: %w", err)
+	}
 	if err := checkPayloadRegistry(cfg.Registry); err != nil {
 		return nil, err
 	}
-	engine := &Engine{cfg: cfg, served: make(chan error, 1)}
+	// shortcut: legacy semstreams payload registry derived from core definitions for live semstreams ComponentManagers and LoopFailureWatcher; remove in #6-#7
+	legacyPayloads := legacypayloadregistry.New()
+	if err := payload.RegisterLegacyPayloads(legacyPayloads); err != nil {
+		return nil, fmt.Errorf("register legacy payloads: %w", err)
+	}
+	engine := &Engine{cfg: cfg, legacyPayloads: legacyPayloads, served: make(chan error, 1)}
 	if err := engine.loadWorld(); err != nil {
 		return nil, err
 	}
@@ -322,6 +337,16 @@ func (e *Engine) Stop() {
 		e.listener = nil
 	}
 	e.stopComponents()
+	if e.seDurable != nil {
+		e.seDurable.StopAllConsumers()
+		e.seDurable = nil
+	}
+	if e.seClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), e.cfg.StopTimeout)
+		defer cancel()
+		_ = e.seClient.Close(ctx)
+		e.seClient = nil
+	}
 	if e.shutdownClient != nil {
 		// The consumers this engine bound itself — intake, the stages, the
 		// loop-failure watcher, the egress notifier, the ledger — which no
@@ -492,11 +517,11 @@ func (e *Engine) seedSource() []campaign.GateOption {
 }
 
 func (e *Engine) campaignIdentity() campaign.Identity {
-	return campaign.Identity{Org: e.cfg.Org, WorldNS: e.cfg.WorldNS, Template: e.plan.TemplateID}
+	return campaign.Identity{Org: e.cfg.Org, Platform: e.cfg.Platform, WorldNS: e.cfg.WorldNS, Template: e.plan.TemplateID}
 }
 
 func (e *Engine) turnIdentity() turn.Identity {
-	return turn.Identity{Org: e.cfg.Org, WorldNS: e.cfg.WorldNS, Template: e.plan.TemplateID}
+	return turn.Identity{Org: e.cfg.Org, Platform: e.cfg.Platform, WorldNS: e.cfg.WorldNS, Template: e.plan.TemplateID}
 }
 
 // connect opens the broker connection and the stores every later step is built
@@ -512,7 +537,17 @@ func (e *Engine) connect(ctx context.Context) error {
 	e.client = client
 	e.shutdownClient = client
 
-	store, err := graphio.NewStore(client)
+	seClient, err := senats.NewClient(e.cfg.NATSURL, senats.WithLogger(e.log()))
+	if err != nil {
+		return fmt.Errorf("build the SemEngine NATS client: %w", err)
+	}
+	if err := seClient.Connect(ctx); err != nil {
+		return fmt.Errorf("connect SemEngine client to %s: %w", e.cfg.NATSURL, err)
+	}
+	e.seClient = seClient
+	e.seDurable = graphio.NewDurableConsumer(seClient)
+
+	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		return err
 	}
@@ -534,7 +569,7 @@ func (e *Engine) connect(ctx context.Context) error {
 	}
 	e.gate = gate
 
-	importer, err := world.NewImporter(client)
+	importer, err := world.NewImporter(seClient)
 	if err != nil {
 		return err
 	}
@@ -629,7 +664,7 @@ func (e *Engine) ensureStageStream(ctx context.Context) error {
 // ensureActionStream creates the player-action stream with the limits this
 // engine requires, before anything binds a consumer on it.
 func (e *Engine) ensureActionStream(ctx context.Context) error {
-	return turn.EnsureActionStream(ctx, e.client)
+	return turn.EnsureActionStream(ctx, e.seClient)
 }
 
 // startAgenticLoop registers both terminal tools and starts the three components
@@ -733,7 +768,7 @@ func (e *Engine) startKnowledge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	consumer, err := knowledge.NewConsumer(e.client, loader, granter, e.recorder, e.content, authority, authority)
+	consumer, err := knowledge.NewConsumer(e.seDurable, loader, granter, e.recorder, e.content, authority, authority)
 	if err != nil {
 		return err
 	}
@@ -765,7 +800,7 @@ func (e *Engine) startAccusation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	consumer, err := accusation.NewConsumer(e.client, loader, committer, lifecycleRecorder, e.recorder)
+	consumer, err := accusation.NewConsumer(e.seDurable, loader, committer, lifecycleRecorder, e.recorder)
 	if err != nil {
 		return err
 	}
@@ -781,7 +816,7 @@ func (e *Engine) startCaseProgress(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	consumer, err := caseflow.NewProgressConsumer(e.client, progressor, e.recorder, e.turnIdentity())
+	consumer, err := caseflow.NewProgressConsumer(e.seDurable, progressor, e.recorder, e.turnIdentity())
 	if err != nil {
 		return err
 	}
@@ -821,7 +856,7 @@ func (e *Engine) reconcileStrandedTurns(ctx context.Context) error {
 		return err
 	}
 	reconciler, err := resume.NewReconciler(
-		e.graph, e.client, e.recorder, e.content, queues, e.gate.CampaignID(),
+		e.graph, e.seClient, e.recorder, e.content, queues, e.gate.CampaignID(),
 		resume.WithLogger(e.log()))
 	if err != nil {
 		return err
@@ -898,26 +933,26 @@ func (e *Engine) startStages(ctx context.Context) error {
 	}
 
 	adjudicator, err := stage.NewSpawner(
-		persona.Adjudicator(), e.recorder, guard, stageProjector, builder, e.client,
+		persona.Adjudicator(), e.recorder, guard, stageProjector, builder, e.seClient,
 		stage.WithSpawnerLogger(e.log()))
 	if err != nil {
 		return err
 	}
 	casekeeper, err := stage.NewSpawner(
-		persona.Casekeeper(), e.recorder, guard, stageProjector, builder, e.client,
+		persona.Casekeeper(), e.recorder, guard, stageProjector, builder, e.seClient,
 		stage.WithSpawnerLogger(e.log()),
 		stage.WithCaseInterpretation(scope, e.content, e.graph))
 	if err != nil {
 		return err
 	}
 	narrator, err := stage.NewSpawner(
-		persona.Narrator(), e.recorder, guard, stageProjector, builder, e.client,
+		persona.Narrator(), e.recorder, guard, stageProjector, builder, e.seClient,
 		stage.WithSpawnerLogger(e.log()))
 	if err != nil {
 		return err
 	}
 	companionStage, err := stage.NewCompanionStage(
-		e.recorder, e.graph, e.content, authority, projector, builder, e.client)
+		e.recorder, e.graph, e.content, authority, projector, builder, e.seClient)
 	if err != nil {
 		return err
 	}
@@ -952,7 +987,7 @@ func (e *Engine) startStages(ctx context.Context) error {
 		return err
 	}
 
-	runner, err := stage.NewRunner(e.client, e.client,
+	runner, err := stage.NewRunner(e.seDurable, e.seClient,
 		[]stage.Stage{casekeeper, adjudicator, diceStage, effector, companionStage, narrator, completer},
 		stage.WithLogger(e.log()))
 	if err != nil {
@@ -1001,7 +1036,7 @@ func (e *Engine) epistemicScope() (epistemic.Scope, error) {
 // step makes the ordering relative to stage consumers explicit and testable.
 func (e *Engine) startLoopFailures(ctx context.Context) error {
 	watcher, err := stage.NewLoopFailureWatcher(
-		e.client, e.client, message.NewDecoder(e.cfg.Registry), e.recorder, e.content,
+		e.seDurable, e.seClient, message.NewDecoder(e.legacyPayloads), e.recorder, e.content,
 		stage.WithLoopFailureLogger(e.log()), stage.WithCompanionExhauster(e.companionExhaust))
 	if err != nil {
 		return err
@@ -1026,7 +1061,7 @@ func (e *Engine) startEgress(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	notifier, err := egress.NewNotifier(results, router, e.client, egress.WithNotifierLogger(e.log()))
+	notifier, err := egress.NewNotifier(results, router, e.seDurable, egress.WithNotifierLogger(e.log()))
 	if err != nil {
 		return err
 	}
@@ -1049,7 +1084,7 @@ func (e *Engine) buildGateway() error {
 	if err != nil {
 		return err
 	}
-	gw, err := gateway.New(roster, e.graph, e.client, gateway.Config{
+	gw, err := gateway.New(roster, e.graph, e.seClient, gateway.Config{
 		CampaignID: e.gate.CampaignID(),
 		SceneID:    e.sceneID,
 	}, gateway.WithLogger(e.log()))
@@ -1074,7 +1109,7 @@ func (e *Engine) PlayerConnectionCount() int {
 // binds the resolved-turn consumer.
 func (e *Engine) startLedger(ctx context.Context) error {
 	writer, err := ledger.NewWriter(
-		e.graph, e.client, e.client, e.client, message.NewDecoder(e.cfg.Registry),
+		e.graph, e.seClient, e.seClient, e.seDurable, semessage.NewDecoder(e.cfg.Registry),
 		e.gate.CampaignID(), ledger.WithLogger(e.log()))
 	if err != nil {
 		return err
@@ -1085,7 +1120,7 @@ func (e *Engine) startLedger(ctx context.Context) error {
 // startIntake binds the player-action consumer: the moment a submitted action
 // becomes a turn.
 func (e *Engine) startIntake(ctx context.Context) error {
-	intake, err := turn.NewIntake(e.client, e.recorder, message.NewDecoder(e.cfg.Registry))
+	intake, err := turn.NewIntake(e.seDurable, e.recorder, semessage.NewDecoder(e.cfg.Registry))
 	if err != nil {
 		return err
 	}
@@ -1098,7 +1133,7 @@ func (e *Engine) startIngress(ctx context.Context) error {
 	if err := e.buildGateway(); err != nil {
 		return err
 	}
-	if err := e.gatewaySv.Start(ctx, e.client); err != nil {
+	if err := e.gatewaySv.Start(ctx, e.seClient); err != nil {
 		return err
 	}
 	server, err := playersocket.NewServer(e.gatewaySv, e.cfg.Socket,

@@ -3,6 +3,8 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 
 import { rolledDelivery } from '../player-v1/fixtures';
+import { loadDeploymentConfig } from './deployment-config';
+import { loadSurfaceConfig } from './surface-config';
 
 import {
 	assertTerminalAfterAuthoritativeCompletion,
@@ -53,7 +55,7 @@ const manifestLine = JSON.stringify({
 	player_websocket_url: 'ws://127.0.0.1:43101/play',
 	graphql_url: 'http://127.0.0.1:43102/graphql',
 	diagnostics_url: 'http://127.0.0.1:43103',
-	world_prefix: 'c360.semmachina.bellweather-run-1.bellweather-maze',
+	world_prefix: 'c360.local.bellweather-run-1',
 	campaign_id: 'campaign-1'
 });
 
@@ -244,16 +246,18 @@ describe('real Bellweather surface runner contracts', () => {
 		).toBe(true);
 	});
 
+	// spec: world-loading / Deterministic canonical entity ID derivation
 	it('accepts only the exact loopback stack manifest and derives the surface scope', () => {
 		const manifest = parseStackManifest(manifestLine);
 		expect(buildSurfaceEnvironment(manifest)).toEqual({
 			REAL_SURFACE_CAMPAIGN_ID: 'campaign-1',
 			REAL_SURFACE_DIAGNOSTICS_URL: 'http://127.0.0.1:43103',
 			REAL_SURFACE_GRAPHQL_URL: 'http://127.0.0.1:43102/graphql',
-			REAL_SURFACE_PLAYER_ID: 'c360.semmachina.bellweather-run-1.bellweather-maze.player.rowan',
+			REAL_SURFACE_PLAYER_ID: 'c360.local.bellweather-run-1.world.player.rowan',
 			REAL_SURFACE_PLAYER_WS_URL: 'ws://127.0.0.1:43101/play',
+			REAL_SURFACE_WORLD_PLATFORM: 'local',
 			REAL_SURFACE_WORLD_NAMESPACE: 'bellweather-run-1',
-			REAL_SURFACE_WORLD_PREFIX: 'c360.semmachina.bellweather-run-1.bellweather-maze',
+			REAL_SURFACE_WORLD_PREFIX: 'c360.local.bellweather-run-1',
 			REAL_SURFACE_WORLD_TEMPLATE: 'bellweather-maze'
 		});
 	});
@@ -263,7 +267,14 @@ describe('real Bellweather surface runner contracts', () => {
 		['wrong player port', manifestLine.replace('43101', '43111')],
 		['wrong GraphQL path', manifestLine.replace('/graphql', '/query')],
 		['remote diagnostic', manifestLine.replace('127.0.0.1:43103', 'example.test')],
-		['malformed prefix', manifestLine.replace('c360.semmachina.', 'other.')],
+		['malformed prefix', manifestLine.replace('c360.local.', 'other.')],
+		[
+			'legacy 4-part prefix',
+			manifestLine.replace(
+				'c360.local.bellweather-run-1',
+				'c360.local.bellweather-run-1.bellweather-maze'
+			)
+		],
 		['empty campaign', manifestLine.replace('campaign-1', '')],
 		['secret-shaped extra field', manifestLine.slice(0, -1) + ',"bearer":"secret"}']
 	])('refuses a %s manifest', (_name, line) => {
@@ -287,6 +298,7 @@ describe('real Bellweather surface runner contracts', () => {
 		expect(browser).not.toHaveProperty('SEMMACHINA_PAID_SMOKE');
 	});
 
+	// spec: world-loading / Deterministic canonical entity ID derivation
 	it('builds a fixed web-only environment without provider or paid state', () => {
 		const manifest = parseStackManifest(manifestLine);
 		expect(buildWebServerEnvironment(manifest)).toEqual({
@@ -296,6 +308,7 @@ describe('real Bellweather surface runner contracts', () => {
 			SEMMACHINA_GRAPHQL_URL: 'http://127.0.0.1:43102/graphql',
 			SEMMACHINA_GRAPHQL_POSTURE: 'loopback',
 			SEMMACHINA_WORLD_ORG: 'c360',
+			SEMMACHINA_WORLD_PLATFORM: 'local',
 			SEMMACHINA_WORLD_NAMESPACE: 'bellweather-run-1',
 			SEMMACHINA_WORLD_TEMPLATE: 'bellweather-maze',
 			SEMMACHINA_PUBLIC_ORIGIN: 'https://127.0.0.1:4181',
@@ -303,16 +316,42 @@ describe('real Bellweather surface runner contracts', () => {
 			SEMMACHINA_CREATOR_CREDENTIAL: 'bellweather-surface-creator-secret',
 			SEMMACHINA_PLAYER_BEARER: 'CHANGE-ME-bellweather-local-only-bearer',
 			SEMMACHINA_PLAYER_WS_URL: 'ws://127.0.0.1:43101/play',
-			SEMMACHINA_PLAYER_ID: 'c360.semmachina.bellweather-run-1.bellweather-maze.player.rowan'
+			SEMMACHINA_PLAYER_ID: 'c360.local.bellweather-run-1.world.player.rowan'
 		});
 		expect(buildWebServerEnvironment(manifest)).not.toHaveProperty('GEMINI_API_KEY');
 		expect(buildWebServerEnvironment(manifest)).not.toHaveProperty('SEMMACHINA_PAID_SMOKE');
 		expect(buildBrowserTestEnvironment(manifest)).toEqual({
 			REAL_SURFACE_CAMPAIGN_ID: 'campaign-1',
 			REAL_SURFACE_DIAGNOSTICS_URL: 'http://127.0.0.1:43103',
-			REAL_SURFACE_WORLD_PREFIX: 'c360.semmachina.bellweather-run-1.bellweather-maze'
+			REAL_SURFACE_WORLD_PREFIX: 'c360.local.bellweather-run-1'
 		});
 		expect(buildBrowserTestEnvironment(manifest)).not.toHaveProperty('REAL_SURFACE_GRAPHQL_URL');
+	});
+
+	// spec: world-loading / Deterministic canonical entity ID derivation
+	it('feeds a Go-emitted non-semmachina manifest through loadDeploymentConfig and loadSurfaceConfig', () => {
+		const manifest = parseStackManifest(
+			JSON.stringify({
+				status: 'ready',
+				player_websocket_url: 'ws://127.0.0.1:43101/play',
+				graphql_url: 'http://127.0.0.1:43102/graphql',
+				diagnostics_url: 'http://127.0.0.1:43103',
+				world_prefix: 'c360.local.bellweather-run-1',
+				campaign_id: 'c360.local.bellweather-run-1.engine.campaign.main'
+			})
+		);
+		const webEnv = buildWebServerEnvironment(manifest);
+		const deployment = loadDeploymentConfig(webEnv);
+		expect(deployment.scope).toEqual({
+			organization: 'c360',
+			platform: 'local',
+			worldNamespace: 'bellweather-run-1',
+			template: 'bellweather-maze',
+			basePrefix: 'c360.local.bellweather-run-1',
+			locationPrefix: 'c360.local.bellweather-run-1.world.location'
+		});
+		const surface = loadSurfaceConfig(webEnv, deployment);
+		expect(surface.player.id).toBe('c360.local.bellweather-run-1.world.player.rowan');
 	});
 
 	it('requires the exact paid opt-in before runner children can start', () => {

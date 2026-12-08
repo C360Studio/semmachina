@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/c360studio/semstreams/message"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/message"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -261,18 +261,13 @@ func (e *WorldEntity) Validate() error {
 	return e.validateFacts()
 }
 
-// validateIDAgreesWithDeclaration pins the ID's meaning-bearing positions to
-// the payload's own declarations.
-//
-// Without it the ID is just a string that happens to look structured, and an
-// entity could be a character in its triples and an item in its address. The
-// mapping rule is `{org}.semmachina.{world_ns}.{template_id}.{type}.{local_id}`,
-// so four of the six positions are checkable against fields carried right here.
+// validateIDAgreesWithDeclaration pins the ADR-102 ID's meaning-bearing
+// positions (`org.platform.system.domain.type.instance`) to the payload's
+// own declarations.
 func (e *WorldEntity) validateIDAgreesWithDeclaration() error {
 	parts := strings.Split(e.ID, ".")
 	const (
-		platformPosition = 1
-		templatePosition = 3
+		domainPosition   = 3
 		typePosition     = 4
 		instancePosition = 5
 		positionCount    = 6
@@ -281,13 +276,13 @@ func (e *WorldEntity) validateIDAgreesWithDeclaration() error {
 		// Unreachable: requireEntityID already rejected a non-six-part ID.
 		return fmt.Errorf("id %q does not have %d positions", e.ID, positionCount)
 	}
-	if parts[platformPosition] != Domain {
-		return fmt.Errorf("id %q has platform %q; every SemMachina entity is on the %q platform",
-			e.ID, parts[platformPosition], Domain)
+	wantDomain, ok := vocabulary.DomainForKind(e.Kind)
+	if !ok {
+		return fmt.Errorf("entity kind %q has no ADR-102 domain", e.Kind)
 	}
-	if parts[templatePosition] != e.Template.ID {
-		return fmt.Errorf("id %q names template %q but the payload declares %q",
-			e.ID, parts[templatePosition], e.Template.ID)
+	if parts[domainPosition] != wantDomain {
+		return fmt.Errorf("id %q names domain %q but kind %q belongs to domain %q",
+			e.ID, parts[domainPosition], e.Kind, wantDomain)
 	}
 	if parts[typePosition] != string(e.Kind) {
 		return fmt.Errorf("id %q has type %q but the payload declares kind %q",

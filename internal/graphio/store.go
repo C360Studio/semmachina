@@ -28,12 +28,12 @@ import (
 	"slices"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/pkg/errs"
-	"github.com/c360studio/semstreams/pkg/projection"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/pkg/errs"
+	"github.com/c360studio/semengine/pkg/projection"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/projectioncontract"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -126,9 +126,10 @@ var _ Requester = (*natsclient.Client)(nil)
 
 // Store issues graph mutations and reads over NATS request/reply.
 type Store struct {
-	requester Requester
-	mutations MutationClient
-	timeout   time.Duration
+	requester    Requester
+	mutations    MutationClient
+	timeout      time.Duration
+	legacyIngest bool
 }
 
 // MutationClient is the canonical contract-bound mutation surface used by Store.
@@ -150,6 +151,15 @@ func WithTimeout(d time.Duration) Option {
 // callers normally omit it; it exists for focused tests and alternate wiring.
 func WithMutationClient(client MutationClient) Option {
 	return func(s *Store) { s.mutations = client }
+}
+
+// WithLegacyIngestCompatibility enables temporary semstreams@v1.0.0-beta.160
+// graph-ingest wire compatibility (camelCase kvRevision reads, known legacy
+// pkg/lifecycle empty-Source normalization, and mixed-source legacy reconcile).
+// Default Store instances are strictly native SemEngine.
+// shortcut: remove in #7 when boot/graph-ingest/lifecycle move from semstreams to semengine
+func WithLegacyIngestCompatibility() Option {
+	return func(s *Store) { s.legacyIngest = true }
 }
 
 // NewStoreWithMutationClient builds a Store around the narrow canonical
@@ -259,9 +269,47 @@ func createMetadata(entityID string, triples []message.Triple) projection.Mutati
 	if len(triples) == 0 {
 		return metadata
 	}
-	metadata.Source = triples[0].Source
+	if triples[0].Source != "" {
+		metadata.Source = triples[0].Source
+	}
 	metadata.Timestamp = triples[0].Timestamp
 	return metadata
+}
+
+func reconcileMetadata(_ string, triples []message.Triple) projection.MutationMetadata {
+	metadata := projection.MutationMetadata{Source: "semmachina-reconcile"}
+	if len(triples) == 0 {
+		return metadata
+	}
+	if triples[0].Source != "" {
+		metadata.Source = triples[0].Source
+	}
+	return metadata
+}
+
+// GetEntityExact reads one entity through graph-ingest's authoritative query
+// surface and returns both its cloned state and its authoritative KV revision
+// for conditional revision-fenced reconciliation via ReconcileAt.
+func (s *Store) GetEntityExact(ctx context.Context, id string) (*graph.EntityState, uint64, error) {
+	if id == "" {
+		return nil, 0, errors.New("get requires an entity id")
+	}
+	exact, err := s.mutations.ReadAuthoritative(ctx, id)
+	if err != nil {
+		if s.legacyIngest && isLegacyExactRevisionError(err) {
+			return s.readLegacyExactEntity(ctx, id)
+		}
+		var mutationErr *projection.MutationError
+		if (errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationNotFound) ||
+			codeOf(err) == graph.ErrorCodeEntityNotFound {
+			return nil, 0, fmt.Errorf("get entity %s: %w: %w", id, ErrEntityNotFound, err)
+		}
+		return nil, 0, fmt.Errorf("get entity %s: %w", id, err)
+	}
+	if exact == nil || exact.Entity == nil || exact.KVRevision == 0 {
+		return nil, 0, fmt.Errorf("get entity %s: invalid exact authority response", id)
+	}
+	return exact.Entity.Clone(), exact.KVRevision, nil
 }
 
 // GetEntity reads one entity through graph-ingest's query surface.
@@ -270,25 +318,11 @@ func createMetadata(entityID string, triples []message.Triple) projection.Mutati
 // "there is nothing there" and "here is nothing" must not be the same value at
 // a call site that decides whether a world exists.
 //
-// Missing relationship targets are absent authority entries in beta.160; they
-// are returned as ErrEntityNotFound rather than synthesized entities.
+// Missing relationship targets are absent authority entries; they are returned
+// as ErrEntityNotFound rather than synthesized entities.
 func (s *Store) GetEntity(ctx context.Context, id string) (*graph.EntityState, error) {
-	if id == "" {
-		return nil, errors.New("get requires an entity id")
-	}
-	exact, err := s.mutations.ReadAuthoritative(ctx, id)
-	if err != nil {
-		var mutationErr *projection.MutationError
-		if (errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationNotFound) ||
-			codeOf(err) == graph.ErrorCodeEntityNotFound {
-			return nil, fmt.Errorf("get entity %s: %w: %w", id, ErrEntityNotFound, err)
-		}
-		return nil, fmt.Errorf("get entity %s: %w", id, err)
-	}
-	if exact == nil || exact.Entity == nil || exact.KVRevision == 0 {
-		return nil, fmt.Errorf("get entity %s: invalid exact authority response", id)
-	}
-	return exact.Entity.Clone(), nil
+	entity, _, err := s.GetEntityExact(ctx, id)
+	return entity, err
 }
 
 // BatchResult is a many-entity read.
@@ -343,6 +377,9 @@ func (s *Store) GetEntities(ctx context.Context, ids []string) (BatchResult, err
 	// poisons a reply is very often the one whose ID is missing, and "entity :
 	// ..." names nothing. The indexed wrapper names the POSITION in the reply,
 	// which is the only handle that always exists.
+	if s.legacyIngest {
+		backfillLegacyLifecycleSource(response.Entities)
+	}
 	if err := graph.ValidateDecodedEntityStates(response.Entities); err != nil {
 		return BatchResult{}, err
 	}
@@ -361,7 +398,7 @@ func (s *Store) GetEntities(ctx context.Context, ids []string) (BatchResult, err
 	result := BatchResult{Entities: response.Entities, Missing: response.Missing}
 	for _, id := range ids {
 		if !accounted[id] {
-			result.Missing = append(result.Missing, graph.MissingEntity{ID: id, Reason: graph.MissingUnknown})
+			result.Missing = append(result.Missing, graph.MissingEntity{ID: id, Reason: graph.MissingError})
 			accounted[id] = true
 		}
 	}
@@ -451,7 +488,9 @@ func (s *Store) IncomingRelationships(ctx context.Context, entityID string) ([]g
 		}
 		return nil, fmt.Errorf("incoming edges of %s: %w", entityID, err)
 	}
-	var response graph.IncomingQueryResponse
+	var response struct {
+		Data graph.IncomingRelationshipsData `json:"data"`
+	}
 	if err := json.Unmarshal(reply, &response); err != nil {
 		return nil, fmt.Errorf("decode incoming edges of %s: %w", entityID, err)
 	}
@@ -492,7 +531,9 @@ func (s *Store) EntitiesByPredicateValue(
 	if err != nil {
 		return nil, fmt.Errorf("predicate-value query for %s: %w", predicate, err)
 	}
-	var response graph.PredicateQueryResponse
+	var response struct {
+		Data graph.PredicateData `json:"data"`
+	}
 	if err := json.Unmarshal(reply, &response); err != nil {
 		return nil, fmt.Errorf("decode predicate-value query for %s: %w", predicate, err)
 	}
@@ -508,23 +549,85 @@ func (s *Store) EntitiesByPredicateValue(
 // commit-unknown errors are returned unchanged for caller-level reread and
 // recomputation; Store never retries a mutation blindly.
 func (s *Store) Reconcile(ctx context.Context, target projectioncontract.Target, entityID string, desired []message.Triple) (*graph.EntityState, error) {
+	return s.ReconcileAt(ctx, target, entityID, 0, desired)
+}
+
+// ReconcileAt makes one declared predicate group equal the complete desired set
+// fenced at expectedRevision (obtained from GetEntityExact). When
+// expectedRevision is 0, SemEngine's mutation client fences at the revision it
+// reads. Preserves the wrapped SemEngine *projection.MutationError so callers
+// inspect MutationRevisionConflict directly.
+func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Target, entityID string, expectedRevision uint64, desired []message.Triple) (*graph.EntityState, error) {
 	if entityID == "" {
 		return nil, errors.New("reconcile requires an entity id")
 	}
 	if target.Contract == "" || target.Group == "" {
 		return nil, errors.New("reconcile requires a projection contract and group")
 	}
+	predicates := projectioncontract.Predicates(target)
+	meta := reconcileMetadata(entityID, desired)
+	fencedRevision := expectedRevision
+	exact, readErr := s.mutations.ReadAuthoritative(ctx, entityID)
+	if readErr != nil {
+		if s.legacyIngest && isLegacyExactRevisionError(readErr) {
+			return s.reconcileLegacyIngest(ctx, target, entityID, expectedRevision, desired)
+		}
+		var mutationErr *projection.MutationError
+		if (errors.As(readErr, &mutationErr) && mutationErr.Kind == projection.MutationNotFound) ||
+			codeOf(readErr) == graph.ErrorCodeEntityNotFound {
+			return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, readErr)
+		}
+		return nil, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, readErr)
+	}
+	if exact == nil || exact.Entity == nil || exact.KVRevision == 0 {
+		return nil, fmt.Errorf("reconcile %s/%s into %s: invalid exact authority response", target.Contract, target.Group, entityID)
+	}
+	if expectedRevision == 0 || expectedRevision == exact.KVRevision {
+		residentSources := groupSources(exact.Entity, predicates)
+		if len(desired) == 0 {
+			switch len(residentSources) {
+			case 0:
+			case 1:
+				meta.Source = residentSources[0]
+			default:
+				return nil, &projection.MutationError{
+					Operation: projection.MutationOperationReconcile,
+					Kind:      projection.MutationInvalid,
+					Commit:    projection.CommitNotCommitted,
+					Err: fmt.Errorf("cannot atomically clear group %s/%s on %s across multiple resident sources %v",
+						target.Contract, target.Group, entityID, residentSources),
+				}
+			}
+		} else if conflicting := conflictingSources(residentSources, meta.Source); len(conflicting) > 0 {
+			return nil, &projection.MutationError{
+				Operation: projection.MutationOperationReconcile,
+				Kind:      projection.MutationInvalid,
+				Commit:    projection.CommitNotCommitted,
+				Err: fmt.Errorf("cannot atomically reconcile group %s/%s on %s across source change (resident %v, desired %q)",
+					target.Contract, target.Group, entityID, conflicting, meta.Source),
+			}
+		}
+		if fencedRevision == 0 {
+			fencedRevision = exact.KVRevision
+		}
+	}
+	expectedDesired := desiredWithSource(desired, meta.Source)
 	receipt, err := s.mutations.Reconcile(ctx, projection.ReconcileMutation{
-		Contract: target.Contract, Group: target.Group, EntityID: entityID, Desired: desired,
+		Contract: target.Contract, Group: target.Group, EntityID: entityID,
+		ExpectedRevision: fencedRevision, Desired: desired,
+		Metadata: meta,
 	})
 	if err != nil {
+		if s.legacyIngest && (isLegacyExactRevisionError(err) || isLegacyMixedSourceError(err, desired)) {
+			return s.reconcileLegacyIngest(ctx, target, entityID, expectedRevision, desired)
+		}
 		var mutationErr *projection.MutationError
 		if errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationNotFound {
 			return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, err)
 		}
 		if errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationCommitUnknown {
 			if exact, readErr := s.mutations.ReadAuthoritative(ctx, entityID); readErr == nil && exact != nil &&
-				groupMatches(exact.Entity, desired, projectioncontract.Predicates(target)) {
+				groupMatches(exact.Entity, expectedDesired, predicates) {
 				return exact.Entity.Clone(), nil
 			}
 		}
@@ -533,7 +636,57 @@ func (s *Store) Reconcile(ctx context.Context, target projectioncontract.Target,
 	if receipt.Entity == nil {
 		return nil, fmt.Errorf("reconcile %s/%s into %s returned no entity", target.Contract, target.Group, entityID)
 	}
+	if !groupMatches(receipt.Entity, expectedDesired, predicates) {
+		return nil, fmt.Errorf("reconcile %s/%s into %s did not converge to desired group", target.Contract, target.Group, entityID)
+	}
 	return receipt.Entity.Clone(), nil
+}
+
+func desiredWithSource(desired []message.Triple, source string) []message.Triple {
+	if len(desired) == 0 {
+		return desired
+	}
+	out := make([]message.Triple, len(desired))
+	for i, tr := range desired {
+		if tr.Source == "" {
+			tr.Source = source
+		}
+		out[i] = tr
+	}
+	return out
+}
+
+func groupSources(state *graph.EntityState, predicates []string) []string {
+	if state == nil || len(predicates) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(predicates))
+	for _, predicate := range predicates {
+		allowed[predicate] = true
+	}
+	seen := make(map[string]struct{})
+	var sources []string
+	for _, triple := range state.Triples {
+		if !allowed[triple.Predicate] || triple.Source == "" {
+			continue
+		}
+		if _, ok := seen[triple.Source]; !ok {
+			seen[triple.Source] = struct{}{}
+			sources = append(sources, triple.Source)
+		}
+	}
+	slices.Sort(sources)
+	return sources
+}
+
+func conflictingSources(resident []string, desiredSource string) []string {
+	var conflicts []string
+	for _, src := range resident {
+		if src != desiredSource {
+			conflicts = append(conflicts, src)
+		}
+	}
+	return conflicts
 }
 
 func birthMatches(got, want *graph.EntityState, desired []message.Triple, predicates []string) bool {
@@ -575,15 +728,8 @@ func createEnvelopeMatches(got, want *graph.EntityState) bool {
 		!reflect.DeepEqual(got.StorageRef, want.StorageRef) {
 		return false
 	}
-	// The canonical create handler supplies these defaults only when the
-	// caller leaves them zero; nonzero caller values are preserved verbatim.
-	if want.Version == 0 {
-		if got.Version != 1 {
-			return false
-		}
-	} else if got.Version != want.Version {
-		return false
-	}
+	// The canonical create handler supplies UpdatedAt only when the caller
+	// leaves it zero; nonzero caller values are preserved verbatim.
 	if want.UpdatedAt.IsZero() {
 		if got.UpdatedAt.IsZero() {
 			return false
@@ -612,26 +758,33 @@ func groupMatches(state *graph.EntityState, desired []message.Triple, predicates
 }
 
 func triplesEqual(resident, desired []message.Triple) bool {
-	resident = append([]message.Triple(nil), resident...)
-	want := append([]message.Triple(nil), desired...)
-	order := func(a, b message.Triple) int {
-		left, _ := json.Marshal(a)
-		right, _ := json.Marshal(b)
-		return stringCompare(string(left), string(right))
+	if len(resident) == 0 && len(desired) == 0 {
+		return true
 	}
-	slices.SortFunc(resident, order)
-	slices.SortFunc(want, order)
-	return reflect.DeepEqual(resident, want)
-}
-
-func stringCompare(left, right string) int {
-	if left < right {
-		return -1
+	if len(resident) != len(desired) {
+		return false
 	}
-	if left > right {
-		return 1
+	canonical := func(triples []message.Triple) ([]string, bool) {
+		out := make([]string, len(triples))
+		for i, tr := range triples {
+			normalized := tr
+			normalized.Timestamp = tr.Timestamp.UTC()
+			if tr.ExpiresAt != nil {
+				exp := tr.ExpiresAt.UTC()
+				normalized.ExpiresAt = &exp
+			}
+			raw, err := json.Marshal(normalized)
+			if err != nil {
+				return nil, false
+			}
+			out[i] = string(raw)
+		}
+		slices.Sort(out)
+		return out, true
 	}
-	return 0
+	left, okL := canonical(resident)
+	right, okR := canonical(desired)
+	return okL && okR && slices.Equal(left, right)
 }
 
 // codeOf returns the stable machine code from a classified error, or "".

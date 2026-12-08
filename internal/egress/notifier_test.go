@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/natsclient"
+	"github.com/c360studio/semengine/natsclient"
 
 	"github.com/c360studio/semmachina/internal/egress"
 	"github.com/c360studio/semmachina/internal/rulepack"

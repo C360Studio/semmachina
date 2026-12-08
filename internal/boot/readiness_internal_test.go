@@ -9,9 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	legacygraph "github.com/c360studio/semstreams/graph"
 	"github.com/c360studio/semstreams/graph/readiness"
-	"github.com/c360studio/semstreams/message"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -83,7 +84,6 @@ func born(ids ...string) graphio.BatchResult {
 			MessageType: message.Type{
 				Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion,
 			},
-			Version: 1,
 		})
 	}
 	return out
@@ -248,11 +248,11 @@ func TestAwaitRuleReadiness_FailsClosedOnEveryIncompleteShape(t *testing.T) {
 		{name: "watch error", reading: readiness.Reading{Known: true, Fresh: true, Err: errors.New("watch lost")}, want: "watch lost"},
 		{name: "stale", reading: readiness.Reading{Known: true, Age: time.Minute}, want: "stale"},
 		{name: "building", reading: readiness.Reading{Known: true, Fresh: true,
-			Status: graph.IndexStatusResponse{State: graph.IndexStateBuilding}}, want: "building"},
+			Status: legacygraph.IndexStatusResponse{State: legacygraph.IndexStateBuilding}}, want: "building"},
 		{name: "not ready", reading: readiness.Reading{Known: true, Fresh: true,
-			Status: graph.IndexStatusResponse{State: graph.IndexStateReady, BootstrapComplete: true}}, want: "ready is false"},
+			Status: legacygraph.IndexStatusResponse{State: legacygraph.IndexStateReady, BootstrapComplete: true}}, want: "ready is false"},
 		{name: "bootstrap incomplete", reading: readiness.Reading{Known: true, Fresh: true,
-			Status: graph.IndexStatusResponse{State: graph.IndexStateReady, Ready: true}}, want: "bootstrap is incomplete"},
+			Status: legacygraph.IndexStatusResponse{State: legacygraph.IndexStateReady, Ready: true}}, want: "bootstrap is incomplete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := awaitRuleReadiness(t.Context(), 0, func() ruleReadinessGeneration {
@@ -270,10 +270,10 @@ func TestAwaitRuleReadiness_WaitsForFreshReadyBootstrap(t *testing.T) {
 	read := func() ruleReadinessGeneration {
 		if calls.Add(1) == 1 {
 			return ruleReadinessGeneration{revision: 1, reading: readiness.Reading{Known: true, Fresh: true,
-				Status: graph.IndexStatusResponse{State: graph.IndexStateBuilding}}}
+				Status: legacygraph.IndexStatusResponse{State: legacygraph.IndexStateBuilding}}}
 		}
-		return ruleReadinessGeneration{revision: 2, reading: readiness.Reading{Known: true, Fresh: true, Status: graph.IndexStatusResponse{
-			State: graph.IndexStateReady, Ready: true, BootstrapComplete: true,
+		return ruleReadinessGeneration{revision: 2, reading: readiness.Reading{Known: true, Fresh: true, Status: legacygraph.IndexStatusResponse{
+			State: legacygraph.IndexStateReady, Ready: true, BootstrapComplete: true,
 		}}}
 	}
 	if err := awaitRuleReadiness(t.Context(), 0, read, testWindow()); err != nil {
@@ -290,14 +290,14 @@ func TestAwaitRuleReadiness_RejectsFreshReadyStatusFromPriorActivation(t *testin
 	read := func() ruleReadinessGeneration {
 		if calls.Add(1) == 1 {
 			return ruleReadinessGeneration{revision: baseline, reading: readiness.Reading{
-				Known: true, Fresh: true, Status: graph.IndexStatusResponse{
-					State: graph.IndexStateReady, Ready: true, BootstrapComplete: true,
+				Known: true, Fresh: true, Status: legacygraph.IndexStatusResponse{
+					State: legacygraph.IndexStateReady, Ready: true, BootstrapComplete: true,
 				},
 			}}
 		}
 		return ruleReadinessGeneration{revision: baseline + 1, reading: readiness.Reading{
-			Known: true, Fresh: true, Status: graph.IndexStatusResponse{
-				State: graph.IndexStateReady, Ready: true, BootstrapComplete: true,
+			Known: true, Fresh: true, Status: legacygraph.IndexStatusResponse{
+				State: legacygraph.IndexStateReady, Ready: true, BootstrapComplete: true,
 			},
 		}}
 	}

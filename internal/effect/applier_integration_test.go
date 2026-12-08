@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/effect"
@@ -58,7 +58,7 @@ type liveWorld struct {
 // so a genuine second write needs a genuine second turn.
 func (w *liveWorld) nextTurn(t *testing.T, turnIdentity string) string {
 	t.Helper()
-	id, err := vocabulary.ComposeEntityID("c360", w.namespace, templateID, "turn", turnIdentity)
+	id, err := vocabulary.ComposeEntityID("c360", "dep1", w.namespace, vocabulary.DomainEngine, "turn", turnIdentity)
 	if err != nil {
 		t.Fatalf("compose turn id: %v", err)
 	}
@@ -106,7 +106,7 @@ func startWorld(t *testing.T) *liveWorld {
 		t.Fatalf("LoadPackage: %v", err)
 	}
 	plan, err := pkg.Resolve(world.InstanceConfig{
-		Org:     "c360",
+		Org: "c360", Platform: "dep1",
 		WorldNS: namespace,
 		Player:  world.PlayerBinding{LocalID: "p1", Name: "Coby", Character: "local:rook"},
 	})
@@ -130,11 +130,11 @@ func startWorld(t *testing.T) *liveWorld {
 		harness.AwaitEntity(t, planned.ID)
 	}
 
-	store, err := graphio.NewStore(harness.Client)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	turn, err := vocabulary.ComposeEntityID("c360", namespace, templateID, "turn", turnID)
+	turn, err := vocabulary.ComposeEntityID("c360", "dep1", namespace, vocabulary.DomainEngine, "turn", turnID)
 	if err != nil {
 		t.Fatalf("compose turn id: %v", err)
 	}
@@ -165,7 +165,6 @@ func createTurn(t *testing.T, store *graphio.Store, id string) {
 	if _, err := store.CreateEntity(t.Context(), projectioncontract.TurnBirthContract, &graph.EntityState{
 		ID:          id,
 		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion},
-		Version:     1,
 		UpdatedAt:   applyTime,
 		Triples:     triples,
 	}); err != nil {

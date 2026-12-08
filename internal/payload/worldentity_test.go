@@ -7,18 +7,21 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
+	legacygraph "github.com/c360studio/semstreams/graph"
+	legacymsg "github.com/c360studio/semstreams/message"
+	legacypayloadregistry "github.com/c360studio/semstreams/payloadregistry"
 
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
 const (
-	testWorldCharacter = "c360.semmachina.world1.starter.character.rook"
-	testWorldScene     = "c360.semmachina.world1.starter.scene.gatehouse"
-	testWorldItem      = "c360.semmachina.world1.starter.item.crowbar"
+	testWorldCharacter = "c360.dep1.world1.world.character.rook"
+	testWorldScene     = "c360.dep1.world1.world.scene.gatehouse"
+	testWorldItem      = "c360.dep1.world1.world.item.crowbar"
 )
 
 func validWorldEntity() *payload.WorldEntity {
@@ -127,6 +130,7 @@ func TestWorldEntity_TriplesProjectTheKindAndEveryFact(t *testing.T) {
 	}
 }
 
+// spec: world-loading / Materialization through graph-ingest only
 func TestWorldEntity_CanonicalIDShapedStringsRemainLiterals(t *testing.T) {
 	canonicalText := "other.semmachina.foreign.starter.character.rook"
 	entity := validWorldEntity()
@@ -143,6 +147,38 @@ func TestWorldEntity_CanonicalIDShapedStringsRemainLiterals(t *testing.T) {
 			t.Fatalf("%s canonical-ID-shaped authored text was inferred as an entity relationship", triple.Predicate)
 		}
 	}
+
+	// Prove the active legacy graph-ingest adapter preserves Datatype so
+	// beta.160's Triple.IsRelationship does not turn authored ID-shaped text
+	// into a graph edge.
+	legacyReg := legacypayloadregistry.New()
+	if err := payload.RegisterLegacyPayloads(legacyReg); err != nil {
+		t.Fatalf("RegisterLegacyPayloads: %v", err)
+	}
+	wire, err := json.Marshal(message.NewBaseMessage(entity.Schema(), entity, "test", message.WithTime(entity.RecordedAt)))
+	if err != nil {
+		t.Fatalf("marshal WorldEntity envelope: %v", err)
+	}
+	decoded, err := legacymsg.NewDecoder(legacyReg).Decode(wire)
+	if err != nil {
+		t.Fatalf("legacy decode WorldEntity: %v", err)
+	}
+	graphable, ok := decoded.Payload().(legacygraph.Graphable)
+	if !ok {
+		t.Fatalf("legacy payload %T does not implement semstreams/graph.Graphable", decoded.Payload())
+	}
+	legacyTriples := graphable.Triples()
+	if len(legacyTriples) != len(entity.Triples()) {
+		t.Fatalf("legacy triples count = %d, want %d", len(legacyTriples), len(entity.Triples()))
+	}
+	for _, triple := range legacyTriples[1:] {
+		if triple.Datatype != "xsd:string" {
+			t.Fatalf("legacy %s datatype = %q, want xsd:string", triple.Predicate, triple.Datatype)
+		}
+		if triple.IsRelationship() {
+			t.Fatalf("legacy %s canonical-ID-shaped authored text became a graph relationship", triple.Predicate)
+		}
+	}
 }
 
 // Every triple the payload can produce faces the ENTITY_STATES write gate. If
@@ -153,7 +189,6 @@ func TestWorldEntity_EveryProducedTripleSurvivesTheGraphContract(t *testing.T) {
 		ID:          entity.ID,
 		Triples:     entity.Triples(),
 		MessageType: entity.Schema(),
-		Version:     1,
 	}
 	if err := graph.ValidateEntityStateContract(state); err != nil {
 		t.Fatalf("graph rejected the projected entity state: %v", err)
@@ -185,7 +220,7 @@ func TestWorldEntity_ValidateRejectsStructuralViolations(t *testing.T) {
 		},
 		"id type position disagrees with the declared kind": {
 			mutate: func(e *payload.WorldEntity) {
-				e.ID = "c360.semmachina.world1.starter.item.rook"
+				e.ID = "c360.dep1.world1.world.item.rook"
 			},
 			names: "but the payload declares kind",
 		},
@@ -193,15 +228,11 @@ func TestWorldEntity_ValidateRejectsStructuralViolations(t *testing.T) {
 			mutate: func(e *payload.WorldEntity) { e.Template.LocalID = "wren" },
 			names:  "but the payload declares local id",
 		},
-		"id template position disagrees with the template id": {
-			mutate: func(e *payload.WorldEntity) { e.Template.ID = "other" },
-			names:  "but the payload declares",
-		},
-		"platform position is not semmachina": {
+		"id domain position disagrees with the declared kind": {
 			mutate: func(e *payload.WorldEntity) {
-				e.ID = "c360.elsewhere.world1.starter.character.rook"
+				e.ID = "c360.dep1.world1.mystery.character.rook"
 			},
-			names: "platform",
+			names: "belongs to domain",
 		},
 		"missing template version": {
 			mutate: func(e *payload.WorldEntity) { e.Template.Version = "" },
@@ -293,7 +324,7 @@ func TestWorldEntity_ValidateRejectsStructuralViolations(t *testing.T) {
 		},
 		"non-finite coordinate": {
 			mutate: func(e *payload.WorldEntity) {
-				e.ID = "c360.semmachina.world1.starter.location.gatehouse-place"
+				e.ID = "c360.dep1.world1.world.location.gatehouse-place"
 				e.Kind = vocabulary.EntityKindLocation
 				e.Template.LocalID = "gatehouse-place"
 				e.Facts = []payload.WorldFact{{Predicate: vocabulary.GeoLocationLatitude, Object: math.Inf(1)}}

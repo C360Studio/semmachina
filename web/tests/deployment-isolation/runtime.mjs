@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 
 import { cert, key } from '../tls-fixture.mjs';
 
-const CANARY_ID = 'c360.semmachina.isolation.isolation-world.location.canary';
+const CANARY_ID = 'c360.semmachina.isolation.world.location.canary';
 const MAX_REQUEST_BYTES = 16_384;
 const nonce = process.env.SEMMACHINA_ISOLATION_NONCE;
 if (!/^[a-f0-9]{24}$/.test(nonce ?? '')) throw new Error('invalid isolation nonce');

@@ -5,9 +5,9 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/payloadbuiltins"
-	"github.com/c360studio/semstreams/payloadregistry"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/storage/objectstore"
 
 	"github.com/c360studio/semmachina/internal/payload"
 )
@@ -132,10 +132,14 @@ func TestRegisterPayloads_RegistersEveryTypeUnderItsSchemaCoordinates(t *testing
 // The real bootstrap layers our payloads on top of the framework builtins.
 // A domain/category collision with an upstream payload would only surface at
 // boot, so it is proven here on the same composition the binary performs.
+// spec: runtime-composition / Activation barriers use registered upstream component managers
 func TestRegisterPayloads_ComposesWithTheFrameworkBuiltins(t *testing.T) {
 	reg := payloadregistry.New()
-	if err := payloadbuiltins.Register(reg); err != nil {
-		t.Fatalf("payloadbuiltins.Register: %v", err)
+	if err := message.RegisterPayloads(reg); err != nil {
+		t.Fatalf("message.RegisterPayloads: %v", err)
+	}
+	if err := objectstore.RegisterPayloads(reg); err != nil {
+		t.Fatalf("objectstore.RegisterPayloads: %v", err)
 	}
 	if err := payload.RegisterPayloads(reg); err != nil {
 		t.Fatalf("our payloads collide with the framework builtins: %v", err)

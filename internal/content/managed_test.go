@@ -6,8 +6,8 @@ import (
 	"io"
 	"testing"
 
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/storage"
+	"github.com/c360studio/semengine/component"
+	"github.com/c360studio/semengine/storage"
 )
 
 type managedLookup struct{ component component.Discoverable }
@@ -19,21 +19,17 @@ type managedProvider struct {
 }
 
 func (p *managedProvider) ProvidedStores() map[string]storage.StreamableStore { return p.stores }
-func (*managedProvider) Meta() component.Metadata                             { return component.Metadata{} }
 func (*managedProvider) InputPorts() []component.Port                         { return nil }
 func (*managedProvider) OutputPorts() []component.Port                        { return nil }
-func (*managedProvider) ConfigSchema() component.ConfigSchema                 { return component.ConfigSchema{} }
 func (*managedProvider) Health() component.HealthStatus                       { return component.HealthStatus{} }
 func (*managedProvider) DataFlow() component.FlowMetrics                      { return component.FlowMetrics{} }
 
 type managedNonProvider struct{}
 
-func (*managedNonProvider) Meta() component.Metadata             { return component.Metadata{} }
-func (*managedNonProvider) InputPorts() []component.Port         { return nil }
-func (*managedNonProvider) OutputPorts() []component.Port        { return nil }
-func (*managedNonProvider) ConfigSchema() component.ConfigSchema { return component.ConfigSchema{} }
-func (*managedNonProvider) Health() component.HealthStatus       { return component.HealthStatus{} }
-func (*managedNonProvider) DataFlow() component.FlowMetrics      { return component.FlowMetrics{} }
+func (*managedNonProvider) InputPorts() []component.Port    { return nil }
+func (*managedNonProvider) OutputPorts() []component.Port   { return nil }
+func (*managedNonProvider) Health() component.HealthStatus  { return component.HealthStatus{} }
+func (*managedNonProvider) DataFlow() component.FlowMetrics { return component.FlowMetrics{} }
 
 type memoryStreamStore struct{ values map[string][]byte }
 

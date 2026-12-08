@@ -9,8 +9,9 @@ import (
 	"time"
 
 	"github.com/c360studio/semstreams/agentic"
+	// shortcut: semstreams/agentic LoopFailedEvent decodes through semstreams/message.Decoder; remove in #6 when agentic migrates off semstreams
+	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/natsclient"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/persona"

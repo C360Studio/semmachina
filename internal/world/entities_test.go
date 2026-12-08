@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/pkg/types"
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/pkg/types"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 	"github.com/c360studio/semmachina/internal/world"
@@ -161,7 +161,7 @@ func TestParseEntities_RejectsAnOversizedLocalIDWithAFileAndALine(t *testing.T) 
 	// The pin: composition would NOT have caught this. If this ID ever becomes
 	// invalid upstream, the test has stopped proving that parse is the only
 	// place the fault is visible.
-	composed, composeErr := vocabulary.ComposeEntityID("c360", "world1", "starter", "item", oversized)
+	composed, composeErr := vocabulary.ComposeEntityID("c360", "dep1", "world1", vocabulary.DomainWorld, "item", oversized)
 	if composeErr != nil {
 		t.Fatalf("the oversized local_id fails composition too (%v); "+
 			"this test no longer proves parse is the earliest gate", composeErr)

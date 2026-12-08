@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/c360studio/semstreams/pkg/types"
+	"github.com/c360studio/semengine/pkg/types"
 )
 
 // EntityKind is the declared type of a world entity.
@@ -344,15 +344,61 @@ func RelationForPredicate(p Predicate) (Relation, bool) {
 	return "", false
 }
 
-// PlatformSegment is the platform position of every entity ID this engine
-// mints — position two of org.platform.domain.system.type.instance.
-//
-// It is a constant rather than a parameter because an instance-per-world
-// deployment has exactly one platform, and a caller that could choose it could
-// mint an ID no other component would find. It shares its spelling with the
-// payload-registry domain and is NOT the same contract: one addresses entities,
-// the other addresses message schemas.
-const PlatformSegment = "semmachina"
+// Canonical ADR-102 entity-ID domains (position 4 of
+// org.platform.system.domain.type.instance). Each EntityKind and engine
+// bookkeeping entity maps to one domain so pos 4-5 matches EntityTypeSpec.DomainType.
+const (
+	DomainWorld     = "world"
+	DomainMystery   = "mystery"
+	DomainEpistemic = "epistemic"
+	DomainCompanion = "companion"
+	DomainEngine    = "engine"
+)
+
+var entityKindDomains = map[EntityKind]string{
+	EntityKindCharacter:     DomainWorld,
+	EntityKindItem:          DomainWorld,
+	EntityKindScene:         DomainWorld,
+	EntityKindLocation:      DomainWorld,
+	EntityKindPlayer:        DomainWorld,
+	EntityKindCase:          DomainMystery,
+	EntityKindEvidence:      DomainMystery,
+	EntityKindEvent:         DomainMystery,
+	EntityKindBelief:        DomainEpistemic,
+	EntityKindKnowledge:     DomainEpistemic,
+	EntityKindRevelation:    DomainEpistemic,
+	EntityKindCompanionBond: DomainCompanion,
+}
+
+// DomainForKind returns the ADR-102 domain segment for a registered EntityKind.
+func DomainForKind(k EntityKind) (string, bool) {
+	domain, ok := entityKindDomains[k]
+	return domain, ok
+}
+
+// DomainTypeForKind returns the canonical "<domain>.<type>" EntityTypeSpec key
+// for a registered EntityKind.
+func DomainTypeForKind(k EntityKind) (string, bool) {
+	domain, ok := entityKindDomains[k]
+	if !ok {
+		return "", false
+	}
+	return domain + "." + string(k), true
+}
+
+// DomainForType returns the ADR-102 domain segment for either a world EntityKind
+// or an engine bookkeeping type segment ("campaign", "turn").
+func DomainForType(typeSegment string) (string, bool) {
+	if domain, ok := entityKindDomains[EntityKind(typeSegment)]; ok {
+		return domain, true
+	}
+	switch typeSegment {
+	case "campaign", "turn":
+		return DomainEngine, true
+	default:
+		return "", false
+	}
+}
 
 // MaxIDSegmentBytes bounds one position of a composed entity ID.
 //
@@ -413,62 +459,48 @@ func ValidateIDSegment(s string) error {
 	return nil
 }
 
-// ComposeEntityID builds the documented six-part ID and validates it against
-// the same contract the graph will apply.
+// ComposeEntityID builds the canonical ADR-102 six-part ID
+// (org.platform.system.domain.type.instance) and validates it against the same
+// contract the graph will apply.
 //
-// The type segment is a plain string, not an EntityKind, because the engine's
-// own entities are addressed the same way world entities are while carrying
-// type segments that are deliberately outside the world vocabulary — a turn is
-// not a thing in the fiction, and a campaign is not an entity kind a template
-// may declare. Composition is one rule for both, or the two grow apart.
-//
-// Position order is org.platform.domain.system.type.instance, which places the
-// WORLD NAMESPACE in the domain slot and the TEMPLATE in the system slot: two
-// campaigns from one template are disjoint at the domain level, and one
-// campaign's entities share a system.
-//
-// Validation happens on the COMPOSED id, not just on its parts, because the
-// 256-byte limit is a property of the whole string: six individually legal
-// positions can still compose an ID the graph refuses, and finding that out at
-// write time means finding it out after a partial import.
-func ComposeEntityID(org, worldNS, template, typeSegment, instance string) (string, error) {
-	id := strings.Join(
-		[]string{org, PlatformSegment, worldNS, template, typeSegment, instance}, ".")
+// Position 1-2 (org.platform) is the configured deployment authority (never a
+// hardcoded product name). Position 3 (system) is the world instance namespace
+// (<world_ns>). Positions 4-5 (domain.type) match EntityTypeSpec.DomainType
+// (e.g. world.character, mystery.case, engine.turn). Position 6 is the leaf
+// instance ID.
+func ComposeEntityID(org, platform, worldNS, domain, typeSegment, instance string) (string, error) {
+	id := types.EntityID{
+		Org:      org,
+		Platform: platform,
+		System:   worldNS,
+		Domain:   domain,
+		Type:     typeSegment,
+		Instance: instance,
+	}.Key()
 	if err := types.ValidateEntityID(id); err != nil {
 		return "", fmt.Errorf("composed entity id %q is not canonical: %w", id, err)
 	}
 	return id, nil
 }
 
-// SiblingTypePrefix returns the five-part entity-ID prefix shared by every
-// entity of typeSegment in the same world instance as entityID.
-//
-// It is the enumeration half of ComposeEntityID: composition fixes six
-// positions, and this drops the instance position to name the SET. Two boot
-// passes need it — the campaign ledger enumerating turns to archive, and the
-// stranded-turn reconciliation enumerating turns to rescue — and a second copy
-// of the arithmetic would be a second place for "which world's turns" to be
-// answered differently.
-//
-// Deriving it from a SIBLING entity's id rather than from configuration is the
-// point. Both callers already hold a validated campaign entity id and already
-// stamp it on what they write; deriving the scan prefix from the same value
-// makes it impossible to enumerate one world's turns on behalf of another,
-// which a second configuration field would make merely unlikely.
-func SiblingTypePrefix(entityID, typeSegment string) (string, error) {
+// SiblingTypePrefix returns the five-part ADR-102 entity-ID prefix
+// (org.platform.system.domain.type) shared by every entity of (domain,
+// typeSegment) in the same world instance as entityID.
+func SiblingTypePrefix(entityID, domain, typeSegment string) (string, error) {
 	if err := types.ValidateEntityID(entityID); err != nil {
-		return "", fmt.Errorf("cannot derive a %s prefix from %q: %w", typeSegment, entityID, err)
+		return "", fmt.Errorf("cannot derive a %s.%s prefix from %q: %w", domain, typeSegment, entityID, err)
+	}
+	if err := ValidateIDSegment(domain); err != nil {
+		return "", fmt.Errorf("cannot derive a sibling prefix for domain %q: %w", domain, err)
 	}
 	if err := ValidateIDSegment(typeSegment); err != nil {
 		return "", fmt.Errorf("cannot derive a sibling prefix for type %q: %w", typeSegment, err)
 	}
 	parts := strings.Split(entityID, ".")
-	// org.platform.domain.system + the requested type segment. The instance
-	// position is dropped, which is what makes this a prefix over every sibling
-	// rather than one id.
-	prefix := strings.Join(append(parts[:len(parts)-2:len(parts)-2], typeSegment), ".")
+	// org.platform.system + domain + typeSegment.
+	prefix := strings.Join(append(parts[:3:3], domain, typeSegment), ".")
 	if err := types.ValidateEntityIDPrefix(prefix); err != nil {
-		return "", fmt.Errorf("%s prefix %q derived from %q is not valid: %w", typeSegment, prefix, entityID, err)
+		return "", fmt.Errorf("%s.%s prefix %q derived from %q is not valid: %w", domain, typeSegment, prefix, entityID, err)
 	}
 	return prefix, nil
 }
