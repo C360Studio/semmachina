@@ -17,4 +17,4 @@
 ## 4. Verify & Close
 
 - [x] 4.1 Run `task verify` (`ateam:doctor`, `lint`, `build`, `spec:check`, `test:unit`, `frontend:test`), non-destructive mutation checks (`task mutate:check` reporting `detection`), and Docker Go test lanes (`test:integration`, `test:pipeline`, `test:recovery`, `test:e2e`) with zero skips.
-- [ ] 4.2 Archive `openspec/changes/semengine-persona-seam` to `openspec/changes/archive/<date>-semengine-persona-seam/` in one docs-only commit after approving review record and before arming auto-merge.
+- [x] 4.2 Archive `openspec/changes/semengine-persona-seam` to `openspec/changes/archive/<date>-semengine-persona-seam/` in one docs-only commit after approving review record and before arming auto-merge.
