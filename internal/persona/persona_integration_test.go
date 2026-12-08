@@ -61,7 +61,7 @@ func startLive(t *testing.T) *live {
 	harness := testinfra.Require(t)
 	namespace := fmt.Sprintf("w%d", namespaceCounter.Add(1))
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

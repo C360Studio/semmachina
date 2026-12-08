@@ -130,7 +130,7 @@ func startLoopWithAccusationGate(t *testing.T, gate *gatedDecisionStore) *loop {
 		[]string{rulepack.StageSubjectFilter}, "")
 	namespace := nextTestNamespace("w")
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

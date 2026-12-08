@@ -71,7 +71,7 @@ func newProductionObserver(
 	client *natsclient.Client,
 	details failureDetailReader,
 ) (*productionObserver, error) {
-	store, err := graphio.NewStore(client)
+	store, err := graphio.NewStore(client, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		return nil, err
 	}

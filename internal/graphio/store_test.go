@@ -73,6 +73,19 @@ func newStore(t *testing.T, requester graphio.Requester, provided ...*fakeMutati
 	return store
 }
 
+func newLegacyStore(t *testing.T, requester graphio.Requester, provided ...*fakeMutations) *graphio.Store {
+	t.Helper()
+	mutations := &fakeMutations{}
+	if len(provided) != 0 {
+		mutations = provided[0]
+	}
+	store, err := graphio.NewStoreWithMutationClient(requester, mutations, graphio.WithLegacyIngestCompatibility())
+	if err != nil {
+		t.Fatalf("NewStore(legacy): %v", err)
+	}
+	return store
+}
+
 func validEntity() *graph.EntityState {
 	return &graph.EntityState{
 		ID:          testEntityID,
@@ -371,7 +384,7 @@ func TestReconcile_CommitUnknownResolvesOnlyFromExactWholeGroupMatch(t *testing.
 	if err != nil || state.ID != testEntityID {
 		t.Fatalf("state=%+v err=%v", state, err)
 	}
-	if mutations.reconciles != 1 || mutations.reads != 1 {
+	if mutations.reconciles != 1 || mutations.reads != 2 {
 		t.Fatalf("reconciles=%d reads=%d", mutations.reconciles, mutations.reads)
 	}
 }
@@ -499,7 +512,7 @@ func TestLegacyExactRead_RejectsWrongEntityIDAndNativeStatementMetadataErrors(t 
 		mutations := &fakeMutations{
 			readErr: errors.New("decode entity: missing_statement_metadata"),
 		}
-		store := newStore(t, requester, mutations)
+		store := newLegacyStore(t, requester, mutations)
 		if _, _, err := store.GetEntityExact(t.Context(), campaignID); err == nil {
 			t.Fatal("GetEntityExact succeeded despite missing_statement_metadata")
 		}
@@ -521,7 +534,7 @@ func TestLegacyExactRead_RejectsWrongEntityIDAndNativeStatementMetadataErrors(t 
 		mutations := &fakeMutations{
 			readErr: errors.New("exact entity response has zero KV revision"),
 		}
-		store := newStore(t, requester, mutations)
+		store := newLegacyStore(t, requester, mutations)
 		if _, _, err := store.GetEntityExact(t.Context(), campaignID); err == nil {
 			t.Fatal("GetEntityExact accepted wrong entity ID in legacy reply")
 		}
@@ -540,7 +553,7 @@ func TestLegacyExactRead_RejectsWrongEntityIDAndNativeStatementMetadataErrors(t 
 		mutations := &fakeMutations{
 			readErr: errors.New("exact entity response has zero KV revision"),
 		}
-		store := newStore(t, requester, mutations)
+		store := newLegacyStore(t, requester, mutations)
 		if _, _, err := store.GetEntityExact(t.Context(), campaignID); err == nil {
 			t.Fatal("GetEntityExact accepted non-lifecycle triple missing Source")
 		}
@@ -558,7 +571,7 @@ func TestLegacyExactRead_RejectsWrongEntityIDAndNativeStatementMetadataErrors(t 
 		mutations := &fakeMutations{
 			readErr: errors.New("exact entity response has zero KV revision"),
 		}
-		store := newStore(t, requester, mutations)
+		store := newLegacyStore(t, requester, mutations)
 		entity, rev, err := store.GetEntityExact(t.Context(), campaignID)
 		if err != nil {
 			t.Fatalf("GetEntityExact: %v", err)
@@ -597,7 +610,7 @@ func TestLegacyReconcile_ValidatesResidentMessageTypeOnAutomaticAndExplicitRevis
 			mutations := &fakeMutations{
 				reconcileErr: errors.New("exact entity response has zero KV revision"),
 			}
-			store := newStore(t, requester, mutations)
+			store := newLegacyStore(t, requester, mutations)
 			_, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, tc.rev, desired)
 			var mutationErr *projection.MutationError
 			if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationInvalid || mutationErr.Commit != projection.CommitNotCommitted {
@@ -654,7 +667,7 @@ func TestLegacyReconcile_IncompleteReplyReturnsCommitUnknownAndRetryExecutesOnce
 			mutations := &fakeMutations{
 				reconcileErr: errors.New("exact entity response has zero KV revision"),
 			}
-			store := newStore(t, requester, mutations)
+			store := newLegacyStore(t, requester, mutations)
 			attempts := 0
 			err := graphio.RetryRevisionConflict(t.Context(), func() error {
 				attempts++
@@ -692,7 +705,7 @@ func TestLegacyReconcile_IncompleteReplyReturnsCommitUnknownAndRetryExecutesOnce
 		mutations := &fakeMutations{
 			reconcileErr: errors.New("exact entity response has zero KV revision"),
 		}
-		store := newStore(t, requester, mutations)
+		store := newLegacyStore(t, requester, mutations)
 		attempts := 0
 		err = graphio.RetryRevisionConflict(t.Context(), func() error {
 			attempts++
@@ -704,6 +717,136 @@ func TestLegacyReconcile_IncompleteReplyReturnsCommitUnknownAndRetryExecutesOnce
 		}
 		if attempts != 2 {
 			t.Fatalf("attempts = %d, want 2", attempts)
+		}
+	})
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestGetEntities_NativeRejectsMissingSourceLifecycleTripleWhileLegacyAcceptsKnownBeta160Case(t *testing.T) {
+	caseID := "c360.local.world1.mystery.case.bellweather-case"
+	caseEntity := graph.EntityState{
+		ID:          caseID,
+		MessageType: message.Type{Domain: "semmachina", Category: "world_entity", Version: "v1"},
+		UpdatedAt:   testTime,
+		Triples: []message.Triple{{
+			Subject:    caseID,
+			Predicate:  "case.lifecycle.phase",
+			Object:     "discovery",
+			Source:     "",
+			Timestamp:  testTime,
+			Confidence: 1,
+		}},
+	}
+	batchBody, err := json.Marshal(graph.EntityBatchResponse{Entities: []graph.EntityState{caseEntity}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("native store rejects missing-source lifecycle triple in batch", func(t *testing.T) {
+		store := newStore(t, &fakeRequester{reply: batchBody}, &fakeMutations{})
+		if _, err := store.GetEntities(t.Context(), []string{caseID}); err == nil {
+			t.Fatal("native GetEntities accepted missing-source case.lifecycle.phase triple")
+		}
+	})
+
+	t.Run("legacy store normalizes known beta.160 lifecycle triple", func(t *testing.T) {
+		store := newLegacyStore(t, &fakeRequester{reply: batchBody}, &fakeMutations{})
+		result, err := store.GetEntities(t.Context(), []string{caseID})
+		if err != nil {
+			t.Fatalf("legacy GetEntities: %v", err)
+		}
+		if len(result.Entities) != 1 || result.Entities[0].Triples[0].Source != "semstreams-lifecycle" {
+			t.Fatalf("unexpected legacy batch result: %+v", result)
+		}
+	})
+
+	t.Run("legacy store still rejects non-lifecycle triple missing source", func(t *testing.T) {
+		nonLifecycle := legacyCampaignEntity("c360.local.world1.engine.campaign.main")
+		nonLifecycle.Triples[0].Source = ""
+		body, err := json.Marshal(graph.EntityBatchResponse{Entities: []graph.EntityState{*nonLifecycle}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := newLegacyStore(t, &fakeRequester{reply: body}, &fakeMutations{})
+		if _, err := store.GetEntities(t.Context(), []string{nonLifecycle.ID}); err == nil {
+			t.Fatal("legacy GetEntities accepted non-lifecycle triple missing Source")
+		}
+	})
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestReconcile_EmptyClearUsesResidentSourceAndRefusesCrossSourceOrMultiSourceReplacement(t *testing.T) {
+	campaignID := "c360.local.world1.engine.campaign.main"
+
+	t.Run("empty clear adopts single resident source", func(t *testing.T) {
+		resident := legacyCampaignEntity(campaignID)
+		resident.Triples = append(resident.Triples, message.Triple{
+			Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-07T12:00:00Z",
+			Source: "writer-a", Context: campaignID, Timestamp: testTime, Confidence: 1,
+		})
+		cleared := legacyCampaignEntity(campaignID)
+		mutations := &fakeMutations{
+			exact:            &graph.ExactEntity{Entity: resident, KVRevision: 9},
+			reconcileReceipt: projection.MutationReceipt{Entity: cleared, KVRevision: 10},
+		}
+		store := newStore(t, &fakeRequester{}, mutations)
+		if _, err := store.Reconcile(t.Context(), projectioncontract.CampaignImport, campaignID, nil); err != nil {
+			t.Fatalf("Reconcile clear: %v", err)
+		}
+		if mutations.reconcile.Metadata.Source != "writer-a" {
+			t.Fatalf("clear Metadata.Source = %q, want writer-a", mutations.reconcile.Metadata.Source)
+		}
+		if mutations.reconcile.ExpectedRevision != 9 {
+			t.Fatalf("clear ExpectedRevision = %d, want 9", mutations.reconcile.ExpectedRevision)
+		}
+	})
+
+	t.Run("cross-source replacement fails closed before writing", func(t *testing.T) {
+		resident := legacyCampaignEntity(campaignID)
+		resident.Triples = append(resident.Triples, message.Triple{
+			Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-07T12:00:00Z",
+			Source: "writer-a", Context: campaignID, Timestamp: testTime, Confidence: 1,
+		})
+		mutations := &fakeMutations{
+			exact: &graph.ExactEntity{Entity: resident, KVRevision: 9},
+		}
+		store := newStore(t, &fakeRequester{}, mutations)
+		_, err := store.Reconcile(t.Context(), projectioncontract.CampaignImport, campaignID, []message.Triple{{
+			Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-07T12:00:01Z",
+			Source: "writer-b", Context: campaignID, Timestamp: testTime, Confidence: 1,
+		}})
+		var mutationErr *projection.MutationError
+		if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationInvalid || mutationErr.Commit != projection.CommitNotCommitted {
+			t.Fatalf("err = %v, want MutationInvalid/CommitNotCommitted", err)
+		}
+		if mutations.reconciles != 0 {
+			t.Fatalf("sent %d mutations despite cross-source conflict, want 0", mutations.reconciles)
+		}
+	})
+
+	t.Run("multi-source empty clear fails closed before writing", func(t *testing.T) {
+		resident := legacyCampaignEntity(campaignID)
+		resident.Triples = append(resident.Triples,
+			message.Triple{
+				Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-07T12:00:00Z",
+				Source: "writer-a", Context: campaignID, Timestamp: testTime, Confidence: 1,
+			},
+			message.Triple{
+				Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-07T12:00:01Z",
+				Source: "writer-b", Context: campaignID, Timestamp: testTime, Confidence: 1,
+			},
+		)
+		mutations := &fakeMutations{
+			exact: &graph.ExactEntity{Entity: resident, KVRevision: 9},
+		}
+		store := newStore(t, &fakeRequester{}, mutations)
+		_, err := store.Reconcile(t.Context(), projectioncontract.CampaignImport, campaignID, nil)
+		var mutationErr *projection.MutationError
+		if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationInvalid || mutationErr.Commit != projection.CommitNotCommitted {
+			t.Fatalf("err = %v, want MutationInvalid/CommitNotCommitted", err)
+		}
+		if mutations.reconciles != 0 {
+			t.Fatalf("sent %d mutations despite multi-source clear, want 0", mutations.reconciles)
 		}
 	})
 }

@@ -13,6 +13,7 @@ import (
 	semtypes "github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/projectioncontract"
+	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
 const subjectMutationReconcile = "graph.mutation.entity.reconcile"
@@ -36,9 +37,10 @@ func backfillLegacyLifecycleSource(entities []graph.EntityState) {
 	for i := range entities {
 		for j := range entities[i].Triples {
 			t := &entities[i].Triples[j]
-			if t.Source == "" && (strings.HasPrefix(t.Predicate, "lifecycle.") ||
-				strings.Contains(t.Predicate, ".lifecycle.") ||
-				strings.Contains(t.Predicate, ".transition.")) {
+			if t.Source == "" && !t.Timestamp.IsZero() &&
+				(t.Predicate == vocabulary.CaseLifecyclePhase.String() ||
+					strings.HasPrefix(t.Predicate, "lifecycle.") ||
+					strings.Contains(t.Predicate, ".transition.")) {
 				t.Source = "semstreams-lifecycle"
 			}
 		}

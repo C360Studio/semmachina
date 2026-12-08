@@ -209,7 +209,7 @@ export function isCanonicalPredicate(value: string): boolean {
 
 export function loadDeploymentConfig(environment: DeploymentEnvironment): DeploymentConfig {
 	const organization = component(environment, 'SEMMACHINA_WORLD_ORG');
-	const platform = optionalComponent(environment, 'SEMMACHINA_WORLD_PLATFORM', 'semmachina');
+	const platform = optionalComponent(environment, 'SEMMACHINA_WORLD_PLATFORM', 'local');
 	const worldNamespace = component(environment, 'SEMMACHINA_WORLD_NAMESPACE');
 	const template = component(environment, 'SEMMACHINA_WORLD_TEMPLATE');
 	const basePrefix = `${organization}.${platform}.${worldNamespace}`;

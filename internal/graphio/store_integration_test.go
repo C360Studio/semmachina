@@ -294,3 +294,115 @@ func TestIntegrationStore_ProtectedPredicateUnauthorizedWriteRefusedAndFactSurvi
 			vocabulary.CaseSolutionCulprit, got, ok, culpritID)
 	}
 }
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestIntegrationStore_EmptyClearSourceChangeAndSiblingPreservationAgainstRealSemEngineIngest(t *testing.T) {
+	store, _ := startRealSemEngineIngest(t)
+	ctx := t.Context()
+	at := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	campaignID, err := vocabulary.ComposeEntityID("c360", "dep1", "w3", vocabulary.DomainEngine, "campaign", "main")
+	if err != nil {
+		t.Fatalf("compose campaignID: %v", err)
+	}
+	birth := &graph.EntityState{
+		ID:          campaignID,
+		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion},
+		UpdatedAt:   at,
+		Triples: []message.Triple{
+			{Subject: campaignID, Predicate: vocabulary.CampaignSeedValue.String(), Object: "0011223344556677", Source: "campaign-instantiation", Timestamp: at, Confidence: 1, Context: campaignID},
+			{Subject: campaignID, Predicate: vocabulary.CampaignTemplateID.String(), Object: "starter", Source: "campaign-instantiation", Timestamp: at, Confidence: 1, Context: campaignID},
+			{Subject: campaignID, Predicate: vocabulary.CampaignExperiencePersonaPack.String(), Object: "voices", Source: "campaign-instantiation", Timestamp: at, Confidence: 1, Context: campaignID},
+			{Subject: campaignID, Predicate: vocabulary.CampaignExperienceMechanicsPack.String(), Object: "core-rules", Source: "campaign-instantiation", Timestamp: at, Confidence: 1, Context: campaignID},
+		},
+	}
+	if _, err := store.CreateEntity(ctx, projectioncontract.CampaignBirthContract, birth); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	// Write CampaignImport from writer-a.
+	firstInstant := "2026-12-07T12:00:01Z"
+	if _, err := store.Reconcile(ctx, projectioncontract.CampaignImport, campaignID, []message.Triple{
+		{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: firstInstant, Source: "writer-a", Timestamp: at, Confidence: 1, Context: campaignID},
+	}); err != nil {
+		t.Fatalf("Reconcile writer-a: %v", err)
+	}
+
+	// Cross-source replacement from writer-b while writer-a owns the group must fail closed
+	// on both Reconcile and ReconcileAt without leaving mixed sources behind.
+	_, currentRev, err := store.GetEntityExact(ctx, campaignID)
+	if err != nil {
+		t.Fatalf("GetEntityExact: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "Reconcile cross-source",
+			call: func() error {
+				_, err := store.Reconcile(ctx, projectioncontract.CampaignImport, campaignID, []message.Triple{
+					{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: "2026-12-07T12:00:02Z", Source: "writer-b", Timestamp: at, Confidence: 1, Context: campaignID},
+				})
+				return err
+			},
+		},
+		{
+			name: "ReconcileAt cross-source",
+			call: func() error {
+				_, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, currentRev, []message.Triple{
+					{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: "2026-12-07T12:00:02Z", Source: "writer-b", Timestamp: at, Confidence: 1, Context: campaignID},
+				})
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			var mutationErr *projection.MutationError
+			if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationInvalid || mutationErr.Commit != projection.CommitNotCommitted {
+				t.Fatalf("cross-source err = %v, want MutationInvalid/CommitNotCommitted", err)
+			}
+		})
+	}
+
+	// Empty clear via Reconcile must actually remove writer-a's fact while preserving siblings.
+	if _, err := store.Reconcile(ctx, projectioncontract.CampaignImport, campaignID, nil); err != nil {
+		t.Fatalf("Reconcile empty clear: %v", err)
+	}
+	afterClear, _, err := store.GetEntityExact(ctx, campaignID)
+	if err != nil {
+		t.Fatalf("GetEntityExact after clear: %v", err)
+	}
+	if val, ok := afterClear.GetPropertyValue(vocabulary.CampaignImportCompleted.String()); ok {
+		t.Fatalf("empty clear returned success but authority retained %v", val)
+	}
+	if seed, ok := afterClear.GetPropertyValue(vocabulary.CampaignSeedValue.String()); !ok || seed != "0011223344556677" {
+		t.Fatalf("sibling campaign.seed.value = (%v, %v), want untouched 0011223344556677", seed, ok)
+	}
+
+	// Once cleared, writer-b may own the group, and ReconcileAt(nil) clears it cleanly too.
+	secondInstant := "2026-12-07T12:00:03Z"
+	if _, err := store.Reconcile(ctx, projectioncontract.CampaignImport, campaignID, []message.Triple{
+		{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: secondInstant, Source: "writer-b", Timestamp: at, Confidence: 1, Context: campaignID},
+	}); err != nil {
+		t.Fatalf("Reconcile writer-b after clear: %v", err)
+	}
+	_, revB, err := store.GetEntityExact(ctx, campaignID)
+	if err != nil {
+		t.Fatalf("GetEntityExact writer-b: %v", err)
+	}
+	if _, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, revB, nil); err != nil {
+		t.Fatalf("ReconcileAt empty clear: %v", err)
+	}
+	afterClearB, _, err := store.GetEntityExact(ctx, campaignID)
+	if err != nil {
+		t.Fatalf("GetEntityExact after ReconcileAt clear: %v", err)
+	}
+	if val, ok := afterClearB.GetPropertyValue(vocabulary.CampaignImportCompleted.String()); ok {
+		t.Fatalf("ReconcileAt empty clear returned success but authority retained %v", val)
+	}
+	if tmpl, ok := afterClearB.GetPropertyValue(vocabulary.CampaignTemplateID.String()); !ok || tmpl != "starter" {
+		t.Fatalf("sibling campaign.template.id = (%v, %v), want untouched starter", tmpl, ok)
+	}
+}

@@ -99,7 +99,7 @@ func startArchive(t *testing.T) *archiveWorld {
 		ledger.DuplicateWindow.String())
 	namespace := fmt.Sprintf("w%d", worldCounter.Add(1))
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}

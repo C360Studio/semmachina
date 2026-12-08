@@ -178,7 +178,7 @@ type productionObserver struct {
 }
 
 func newProductionObserver(ctx context.Context, client *natsclient.Client) (*productionObserver, error) {
-	store, err := graphio.NewStore(client)
+	store, err := graphio.NewStore(client, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		return nil, err
 	}

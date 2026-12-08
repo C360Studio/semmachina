@@ -111,7 +111,7 @@ func startScene(t *testing.T) *liveScene {
 	harness := testinfra.Require(t)
 	harness.RequireIndex(t)
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

@@ -130,7 +130,7 @@ func startWorld(t *testing.T) *liveWorld {
 		harness.AwaitEntity(t, planned.ID)
 	}
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

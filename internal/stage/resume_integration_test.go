@@ -68,7 +68,7 @@ func startParkedWorld(t *testing.T) *parkedWorld {
 	harness := testinfra.Require(t)
 	namespace := nextTestNamespace("p")
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

@@ -8,6 +8,7 @@ const environment: DeploymentEnvironment = {
 	SEMMACHINA_GRAPHQL_URL: 'http://127.0.0.1:8080/graphql',
 	SEMMACHINA_GRAPHQL_POSTURE: 'loopback',
 	SEMMACHINA_WORLD_ORG: 'c360',
+	SEMMACHINA_WORLD_PLATFORM: 'semmachina',
 	SEMMACHINA_WORLD_NAMESPACE: 'bellweather',
 	SEMMACHINA_WORLD_TEMPLATE: 'bellweather-maze',
 	SEMMACHINA_PUBLIC_ORIGIN: 'https://play.example.test',

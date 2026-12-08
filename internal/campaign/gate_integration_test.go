@@ -30,7 +30,7 @@ func realGate(t *testing.T, worldNS string, opts ...campaign.GateOption) (*campa
 	t.Helper()
 	harness := testinfra.Require(t)
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -200,7 +200,7 @@ func TestIntegration_SeedSurvivesANewClientOverTheSameGraph(t *testing.T) {
 		t.Fatalf("Claim: %v", err)
 	}
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

@@ -759,7 +759,7 @@ func graphStore(t *testing.T) *graphio.Store {
 		defer cancel()
 		_ = seClient.Close(ctx)
 	})
-	store, err := graphio.NewStore(seClient)
+	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}

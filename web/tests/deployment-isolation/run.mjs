@@ -131,6 +131,8 @@ async function run() {
 		'-e',
 		'SEMMACHINA_WORLD_ORG=c360',
 		'-e',
+		'SEMMACHINA_WORLD_PLATFORM=semmachina',
+		'-e',
 		'SEMMACHINA_WORLD_NAMESPACE=isolation',
 		'-e',
 		'SEMMACHINA_WORLD_TEMPLATE=isolation-world',

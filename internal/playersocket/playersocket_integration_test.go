@@ -77,7 +77,7 @@ func startLive(t *testing.T, socketOpts ...playersocket.Option) *liveSocket {
 	h := testinfra.Require(t)
 	namespace := fmt.Sprintf("ws%d", worldCounter.Add(1))
 
-	store, err := graphio.NewStore(h.SEClient)
+	store, err := graphio.NewStore(h.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}

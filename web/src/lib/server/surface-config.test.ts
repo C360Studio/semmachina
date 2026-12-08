@@ -14,7 +14,7 @@ const safeEnvironment: DeploymentEnvironment = {
 	SEMMACHINA_CREATOR_CREDENTIAL: 'creator-secret-that-is-long',
 	SEMMACHINA_PLAYER_BEARER: 'player-bearer-that-is-distinct',
 	SEMMACHINA_PLAYER_WS_URL: 'ws://127.0.0.1:8081/play',
-	SEMMACHINA_PLAYER_ID: 'c360.semmachina.bellweather.world.player.detective'
+	SEMMACHINA_PLAYER_ID: 'c360.local.bellweather.world.player.detective'
 };
 
 function load(overrides: DeploymentEnvironment = {}) {
@@ -44,9 +44,10 @@ describe('surface deployment configuration', () => {
 		['SEMMACHINA_PLAYER_WS_URL', 'wss://player.example.test/play'],
 		['SEMMACHINA_PLAYER_WS_URL', 'ws://10.0.0.2/play'],
 		['SEMMACHINA_PLAYER_WS_URL', 'ws://127.0.0.1/play?player=other'],
-		['SEMMACHINA_PLAYER_ID', 'c360.semmachina.bellweather.world.npc.detective'],
-		['SEMMACHINA_PLAYER_ID', 'c360.semmachina.bellweather.engine.player.detective'],
-		['SEMMACHINA_PLAYER_ID', 'other.semmachina.bellweather.world.player.detective'],
+		['SEMMACHINA_PLAYER_ID', 'c360.local.bellweather.world.npc.detective'],
+		['SEMMACHINA_PLAYER_ID', 'c360.local.bellweather.engine.player.detective'],
+		['SEMMACHINA_PLAYER_ID', 'c360.semmachina.bellweather.world.player.detective'],
+		['SEMMACHINA_PLAYER_ID', 'other.local.bellweather.world.player.detective'],
 		['SEMMACHINA_SESSION_TTL_SECONDS', '59'],
 		['SEMMACHINA_SESSION_TTL_SECONDS', '3601'],
 		['HOST', '0.0.0.0'],
@@ -65,5 +66,14 @@ describe('surface deployment configuration', () => {
 	it('accepts only the configured TTL range', () => {
 		expect(load({ SEMMACHINA_SESSION_TTL_SECONDS: '60' }).sessionTtlSeconds).toBe(60);
 		expect(load({ SEMMACHINA_SESSION_TTL_SECONDS: '3600' }).sessionTtlSeconds).toBe(3600);
+	});
+
+	// spec: world-loading / Deterministic canonical entity ID derivation
+	it('accepts an explicit non-default platform when player ID matches it', () => {
+		const config = load({
+			SEMMACHINA_WORLD_PLATFORM: 'dep1',
+			SEMMACHINA_PLAYER_ID: 'c360.dep1.bellweather.world.player.rowan'
+		});
+		expect(config.player.id).toBe('c360.dep1.bellweather.world.player.rowan');
 	});
 });

@@ -66,7 +66,7 @@ func prepareLiveCompanion(t *testing.T) *liveCompanion {
 	namespace := fmt.Sprintf("companion%d", time.Now().UnixNano())
 	pkg, plan := importCompanionPlan(t, harness, namespace)
 	ids := companionIDs(plan)
-	graphStore, err := graphio.NewStore(harness.SEClient)
+	graphStore, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatal(err)
 	}

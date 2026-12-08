@@ -90,7 +90,7 @@ func startTurns(t *testing.T) *liveTurns {
 	harness := testinfra.Require(t)
 
 	namespace := fmt.Sprintf("turnw%d", integrationCounter.Add(1))
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

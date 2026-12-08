@@ -547,7 +547,7 @@ func (e *Engine) connect(ctx context.Context) error {
 	e.seClient = seClient
 	e.seDurable = graphio.NewDurableConsumer(seClient)
 
-	store, err := graphio.NewStore(seClient)
+	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		return err
 	}

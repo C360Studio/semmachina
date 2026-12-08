@@ -137,7 +137,7 @@ func startEgress(t *testing.T) *egressWorld {
 	harness := testinfra.Require(t)
 	namespace := fmt.Sprintf("e%d", worldCounter.Add(1))
 
-	store, err := graphio.NewStore(harness.SEClient)
+	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
