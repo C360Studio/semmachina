@@ -1,7 +1,6 @@
 # CI Draft/Concurrency/Merge-Check Guards and Contract Routing
 
 Approved-by:
-Judged-by: codex (gpt-6.2-astra, medium) sha256:cfc0c2331ea7
 
 ## Decisions you are making by approving
 
@@ -14,7 +13,8 @@ Approving accepts the recommended option of each decision unless you name anothe
 - **Run a separate merge-readiness workflow with an awaiting-review probe.** Triggered when a
   pull request is opened, updated, marked ready, or edited. Draft and unreviewed pull requests
   skip the merge gate cleanly without red-check noise, and once a review is recorded the gate
-  evaluates the pull request against the base branch policy and required status check.
+  evaluates the pull request against the base branch policy and tool pin (changes to the workflow
+  file itself remain governed by review because no separate gate-file check is installed).
 - **Run harness parity and specification checks inside the specification job.** Triggered on
   every non-draft pull request and main-branch push. The existing specification job installs the
   pinned harness tool and checks multi-agent parity and specification hygiene against the pull

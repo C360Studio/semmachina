@@ -4,10 +4,13 @@ name: Merge check
 # C360Studio/ateam:
 # - Triggers on `edited` too so a reviewer adding `reviewed-by:` to the PR
 #   description reaches the gate without rerunning CI.
-# - Queues one run per PR (`cancel-in-progress: false`) so no cancelled Merge
-#   check sits beside a passing one at the same head.
-# - Checks out `base.sha` so the policy and ateam pin come from the target
-#   branch, never from the PR under review.
+# - Queues per PR (`cancel-in-progress: false`): an active run finishes
+#   uncancelled, while a burst of newer events collapses to the latest pending
+#   run (safe because the probe and gate read live forge state when they run).
+# - Checks out `base.sha` so `.agents/review-policy.json` and `.agents/ateam.json`
+#   come from the target branch. Note: on `pull_request`, GitHub runs this
+#   workflow file itself from the PR merge ref; until a separate Gate files check
+#   is adopted, edits to this workflow file are governed by review.
 on:
   pull_request:
     branches: [main]

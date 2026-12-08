@@ -1,16 +1,22 @@
 ## ADDED Requirements
 
 ### Requirement: CI draft-PR skip, concurrency guard, and harness verification
-The primary CI workflow (`.github/workflows/ci.yml`) SHALL trigger on `ready_for_review` in
-addition to `opened`, `synchronize`, and `reopened`, cancel superseded non-`ready_for_review` PR
-runs without cancelling `main` pushes, skip and rename every job with `(draft, skipped)` on draft
-pull requests while preserving the aggregate required check name `CI Status Check` on non-draft
-runs, and run the pinned `ateam doctor --check` and `ateam state spec-check --base` checks.
+`.github/workflows/ci.yml` SHALL trigger on `ready_for_review`, cancel superseded
+non-`ready_for_review` PR runs in a per-PR group while giving each `main` push a unique
+concurrency group (`github.run_id`), skip draft PR jobs under a conditional name expression so
+`CI Status Check` is never published on drafts, and run pinned `ateam doctor --check` and `ateam
+state spec-check --base`.
 
 #### Scenario: Draft pull request skips heavy jobs without registering CI Status Check
 - **WHEN** a commit is pushed to a draft pull request targeting `main`
-- **THEN** every CI job including the aggregate status check is skipped under a `(draft, skipped)`
-  job name so GitHub does not record a passing `CI Status Check`
+- **THEN** every CI job including the aggregate status check concludes `skipped` under a
+  non-matching conditional job name (GitHub leaves skipped-job name expressions unevaluated) and
+  no check run named `CI Status Check` is published
+
+#### Scenario: Concurrent pushes to main never evict a pending run
+- **WHEN** three commits are pushed to `main` in rapid succession while the first run is active
+- **THEN** each `main` push receives a distinct concurrency group (`github.run_id`) so none of
+  the three runs cancels or evicts another
 
 #### Scenario: Marking a draft pull request ready runs full CI and harness checks
 - **WHEN** a draft pull request is marked ready for review
@@ -18,24 +24,23 @@ runs, and run the pinned `ateam doctor --check` and `ateam state spec-check --ba
   against the pull request base and reports the aggregate `CI Status Check`
 
 ### Requirement: Separate Merge check workflow with awaiting-review probe
-The repository SHALL provide `.github/workflows/merge-check.yml` triggered on `pull_request`
-events targeting `main` (including `edited`) with non-cancelling per-PR concurrency, evaluating
-from the pull request base commit (`base.sha`) so the PR cannot weaken its own gate, skipping
-under `(draft, skipped)` on drafts and `(awaiting review record, skipped)` while the `awaiting`
-probe reports no review record yet, and running `ateam review gate` against `CI Status Check` once
-reviewable.
+`.github/workflows/merge-check.yml` SHALL trigger on `main`-targeted `pull_request` events
+(including `edited`) with non-cancelling per-PR concurrency, check out `base.sha` for target
+policy and `ateam` pin inputs (workflow edits run from the PR merge ref and remain review-governed
+until a gate-file check exists), skip `merge-check` under a conditional name on drafts or
+`awaiting=true`, and run `ateam review gate` against `CI Status Check` once reviewable.
 
 #### Scenario: Unreviewed ready pull request skips Merge check without failing
 - **WHEN** a ready code pull request has no `reviewed-by:` line and no prior passing `Merge check`
   at head
-- **THEN** the `awaiting` probe outputs `awaiting=true` and `Merge check` is skipped under
-  `Merge check (awaiting review record, skipped)`
+- **THEN** the `awaiting` probe outputs `awaiting=true` and `merge-check` concludes `skipped`
+  under a non-matching conditional job name without publishing a `Merge check` check run
 
-#### Scenario: Reviewed pull request evaluates review gate from base commit
+#### Scenario: Reviewed pull request evaluates review gate with base-branch policy and pin
 - **WHEN** a reviewer posts a valid review record and updates the pull request description with
   `reviewed-by:`
-- **THEN** `merge-check.yml` runs `ateam review gate` from `base.sha` with
-  `ATEAM_REQUIRED_CHECKS` set to `CI Status Check`
+- **THEN** `merge-check.yml` runs `ateam review gate` using the base commit's review policy and
+  `ateam` pin with `ATEAM_REQUIRED_CHECKS` set to `CI Status Check`
 
 ### Requirement: Local merge-check default and agent contract routing
 `Taskfile.yml`'s `merge:check` SHALL default `ATEAM_REQUIRED_CHECKS` to `CI Status Check`. Base

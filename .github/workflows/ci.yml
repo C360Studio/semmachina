@@ -7,11 +7,13 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
 
-# Superseded PR runs are cancelled, except the run started by marking a draft
-# ready (it reuses the head SHA, so cancelling an in-flight run could leave a
-# failed CI Status Check on a clean head). Pushes to main are never cancelled.
+# Superseded PR runs share a per-PR group and cancel in-progress runs, except
+# ready_for_review (reuses the head SHA). Pushes to main use github.run_id so
+# every push gets a unique group and a burst of 3+ pushes never evicts a pending
+# main run (GitHub allows only one pending run per concurrency group even when
+# cancel-in-progress is false).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}
 
 permissions:

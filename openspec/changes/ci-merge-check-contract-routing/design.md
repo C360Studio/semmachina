@@ -28,33 +28,41 @@ Verified in this session against the worktree at `origin/main` (`85625da7`) and 
 
 ### D1. Draft PR skip, rename, and concurrency guard in `ci.yml`
 - **Option A (Recommended):** Add `types: [opened, synchronize, reopened, ready_for_review]` under
-  `pull_request: branches: [main]`, add `concurrency:` with `cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}`,
+  `pull_request: branches: [main]`, use `concurrency.group` keyed by PR number on `pull_request`
+  and `github.run_id` on `push` (so 3+ `main` pushes never evict a pending `main` run) with
+  `cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}`,
   and guard every job with `if: github.event_name != 'pull_request' || !github.event.pull_request.draft`
-  (with `always() && (...)` on `test_union` and `status-check`) plus `(draft, skipped)` job names.
+  (with `always() && (...)` on `test_union` and `status-check`) plus a conditional `name:` so
+  skipped draft jobs never publish `CI Status Check` (GitHub leaves skipped-job `name:` expressions
+  unevaluated, keeping the required context absent).
   - *Cost:* Minimal edits inside `.github/workflows/ci.yml`; preserves `CI Status Check` name.
-  - *Blast radius:* Draft PRs skip heavy runs without registering a passing `CI Status Check`;
-    ready PRs and `main` pushes run unchanged.
-  - *Forecloses:* Nothing; matches `ateam` and `semengine` semantics.
+  - *Blast radius:* Draft PRs skip heavy runs without registering `CI Status Check`; ready PRs and
+    `main` pushes run unchanged without pending-push eviction.
+  - *Forecloses:* Nothing; matches `ateam` and `semengine` semantics while protecting `main` bursts.
 - **Option B:** Leave `ci.yml` unguarded and rely on manual cancellation.
   - *Cost:* Continued 13-job waste on every draft commit. *Forecloses:* Fast draft iteration.
-- **Adopter seam:** Any new job added to `ci.yml` must copy the draft `if:` and `(draft, skipped)`
-  name pattern and be wired into `status-check`; omitting it will run on drafts or break the gate.
+- **Adopter seam:** Any new job added to `ci.yml` must copy the draft `if:` and conditional `name:`
+  pattern and be wired into `status-check`; omitting it will run on drafts or break the gate.
 
 ### D2. Dedicated `merge-check.yml` workflow with `awaiting` probe
 - **Option A (Recommended):** Add `.github/workflows/merge-check.yml` triggered on `pull_request`
   (`branches: [main]`, `types: [opened, synchronize, reopened, ready_for_review, edited]`) with
-  `cancel-in-progress: false`, an `awaiting` probe (`ateam review gate --awaiting "$PR_NUMBER"`,
-  `checks: read`, base-commit checkout), and a `merge-check` job that skips/renames on drafts or
-  `awaiting=true`, otherwise runs `ateam review gate "$PR_NUMBER"` from `base.sha` with
-  `ATEAM_REQUIRED_CHECKS: "CI Status Check"` (using `.agents/ateam.json`'s pinned version directly,
-  no extra `scripts/merge-check.sh` wrapper).
-  - *Cost:* One focused workflow file (~90 lines); avoids chicken-and-egg failure before ruleset
+  `cancel-in-progress: false` (active run finishes uncancelled; bursts of newer events collapse to
+  the latest pending run, which reads live forge state), an `awaiting` probe (`ateam review gate
+  --awaiting "$PR_NUMBER"`, `checks: read`, `base.sha` checkout), and a `merge-check` job that
+  skips under a conditional `name:` (never publishing `Merge check`) on drafts or `awaiting=true`,
+  otherwise runs `ateam review gate "$PR_NUMBER"` from `base.sha` with `ATEAM_REQUIRED_CHECKS:
+  "CI Status Check"`. Checking out `base.sha` protects the policy and `ateam` pin inputs; because
+  `pull_request` executes the workflow file from the PR merge ref and `scripts/gate-files.sh` is
+  absent, edits to `merge-check.yml` itself remain governed by review.
+  - *Cost:* One focused workflow file (~100 lines); avoids chicken-and-egg failure before ruleset
     `28945354` optionally adds `Merge check`.
   - *Blast radius:* Informational until added to ruleset; zero red-check spam while awaiting review.
-  - *Forecloses:* Nothing; adding `Merge check` to `ATEAM_REQUIRED_CHECKS` is a 1-line follow-up
-    once ruleset `28945354` requires it.
-- **Option B:** Run `ateam review gate` inside `ci.yml`.
-  - *Cost:* Forces full CI rerun on PR body `edited` events and fails `CI Status Check` before review.
+  - *Forecloses:* Nothing; adopting `Gate files` or adding `Merge check` to ruleset `28945354` are
+    independent follow-ups.
+- **Option B:** Run `ateam review gate` inside `ci.yml`, or switch to `pull_request_target`.
+  - *Cost:* `ci.yml` reruns full CI on PR body `edited`; `pull_request_target` complicates head
+    check attachment and security boundary without `Gate files`.
   - *Forecloses:* Clean separation of build verification from review attestation.
 - **Adopter seam:** Reviewers must edit the PR description to add `reviewed-by:` after posting
   their record comment; `edited` re-triggers `merge-check.yml` without rerunning `ci.yml`.
