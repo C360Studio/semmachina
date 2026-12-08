@@ -1,7 +1,7 @@
 ## 1. Approval
 
 - [x] 1.1 Proposal approved by judge (`sha256:cfc0c2331ea7`).
-- [ ] 1.2 Hold: OPEN-Q proposal awaits owner approval (re-approval for round-1 spec/design updates narrowing `merge-check.yml` base-checkout guarantee, protecting concurrent `main` pushes, and aligning skipped-job acceptance criteria to GitHub's observable invariant).
+- [x] 1.2 Revised proposal approved by judge (`sha256:ac4f29d36fc7`).
 
 ## 2. CI Guards and Merge Check Workflow
 
