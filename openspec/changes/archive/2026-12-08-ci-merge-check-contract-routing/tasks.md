@@ -1,0 +1,21 @@
+## 1. Approval
+
+- [x] 1.1 Proposal approved by judge (`sha256:cfc0c2331ea7`).
+- [x] 1.2 Revised proposal approved by judge (`sha256:ac4f29d36fc7`).
+
+## 2. CI Guards and Merge Check Workflow
+
+- [x] 2.1 Align `.github/workflows/ci.yml` (`.github/workflows/ci.yml:3-7,38-386`) with `ateam` & `semengine` guards: add `types: [opened, synchronize, reopened, ready_for_review]` under `pull_request`, add top-level `concurrency:` (`group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}`, `cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}`), skip every job on draft PRs under a conditional `name:` expression so `CI Status Check` is never published on drafts (keeping `always() && ...` on `test_union` and `status-check`), and extend `spec` (`ci.yml:234-255`) with `fetch-depth: 0`, `setup-go`, pinned `ateam` install from `.agents/ateam.json` (`GOTOOLCHAIN: auto`), `ateam doctor --check`, and `ateam state spec-check --base "origin/$PR_BASE_REF"` on PRs. Acceptance: YAML syntax is valid; draft PR runs conclude `skipped` with no `CI Status Check` context published; 3+ `main` pushes get distinct concurrency keys; ready PR runs pass `CI Status Check`.
+- [x] 2.2 Add `.github/workflows/merge-check.yml` modeled on `C360Studio/semengine` & `C360Studio/ateam`: trigger on `pull_request` (`branches: [main]`, `types: [opened, synchronize, reopened, ready_for_review, edited]`), `concurrency: group: merge-check-${{ github.event.pull_request.number }}`, `cancel-in-progress: false`, `awaiting` probe (`ateam review gate --awaiting "$PR_NUMBER"`, `checks: read`, `base.sha` checkout for policy/pin), and `merge-check` job that skips under a conditional `name:` expression on drafts or `awaiting=true`, otherwise runs `ateam review gate "$PR_NUMBER"` with `base.sha` policy/pin and `ATEAM_REQUIRED_CHECKS: "CI Status Check"`. Acceptance: On draft and unreviewed ready PRs, the merge-check job concludes `skipped` and publishes no check run named exactly `Merge check`. On a reviewed ready PR, the gate runs under the name `Merge check`.
+
+## 3. Harness & Contract Routing Gaps
+
+- [x] 3.1 Default `ATEAM_REQUIRED_CHECKS` to `"CI Status Check"` in `Taskfile.yml:64-68` (`merge:check` task). Acceptance: `task merge:check -- 17` exits 0 with zero inline env overrides.
+- [x] 3.2 Replace stale `init()` payload wording in `.agents/contracts/semmachina-developer.md:83-84` with `RegisterPayloads(reg)` + explicit binary bootstrap (matching `.agents/contracts/semmachina-reviewer.md:123-128`), and append a 1-line repository pointer paragraph at the end of `.agents/contracts/developer.md:23` and `.agents/contracts/reviewer.md:32` (preserving all `ateam`-generated paragraphs verbatim). Acceptance: `task ateam:doctor` passes cleanly and both base contracts route to `semmachina-{developer,reviewer}.md`.
+- [x] 3.3 Update `.agents/rules-index.md:23` (`test-spec` deferred via `Taskfile.yml` shortcut / `C360Studio/ateam#350`) and `AGENTS.md:22,103` (note ADR-102 target ID layout `org.platform.world_ns.domain.type.instance` alongside transitional layout, and `Approved-by:` / `Judged-by:` digest binding under `hold_my_beer: true`). Acceptance: `task ateam:doctor` confirms `AGENTS.md` < 24,000 bytes and matched rule row counts with `.agents/rules-index.md`.
+
+## 4. Verify & Close
+
+- [x] 4.1 Run `task verify` (`ateam:doctor`, `lint`, `build`, `spec:check`, `test:unit`, `frontend:test`) and `task merge:check -- 17` with zero inline env overrides, then verify PR checks after marking ready.
+- [x] 4.2 Address round-1 review findings (`#issuecomment-7523098400`): narrow `merge-check.yml` base-checkout guarantee to policy/pin inputs (workflow-file edits governed by review until `Gate files` is adopted), key `ci.yml` `main` push concurrency by `github.run_id` so 3+ pushes never evict pending runs, and align skipped-job acceptance criteria in `spec.md`/`design.md`/`tasks.md` to GitHub's observable invariant (concludes `skipped` without publishing required contexts).
+- [x] 4.3 Archive `openspec/changes/ci-merge-check-contract-routing` to `openspec/changes/archive/2026-12-08-ci-merge-check-contract-routing/` in one docs-only commit after approving review record.
