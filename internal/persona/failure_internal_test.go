@@ -2,6 +2,7 @@ package persona
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -9,7 +10,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/payloadregistry"
 
 	"github.com/c360studio/semmachina/internal/modelwire"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -118,6 +121,41 @@ func TestSpendEventSanitizationAndUniqueMsgID(t *testing.T) {
 	if evHugeErr.Status != "usage_invalid" || len(evHugeErr.Error) > maxUsageDiagnosticBytes {
 		t.Fatalf("huge UsageError event = status=%s errLen=%d, want usage_invalid and len <= %d",
 			evHugeErr.Status, len(evHugeErr.Error), maxUsageDiagnosticBytes)
+	}
+
+	// buildSpendEvents clips final combined attempt + usage diagnostics before marshaling.
+	reg := payloadregistry.New()
+	if err := payload.RegisterAllPayloads(reg); err != nil {
+		t.Fatalf("RegisterAllPayloads: %v", err)
+	}
+	dec := message.NewDecoder(reg)
+	r := &Runner{now: time.Now}
+	task := &payload.TaskMessage{TaskID: "task-clip", Role: "adjudicator", Model: CapabilityAdjudication}
+	spends, err := r.buildSpendEvents(task, task.TaskID, "m", 1, []modelwire.AttemptRecord{{
+		Attempt: 1,
+		Err:     errors.New(strings.Repeat("E", 4096)),
+		Response: &modelwire.ChatCompletionResponse{
+			UsageError: strings.Repeat("U", 4096),
+		},
+	}})
+	if err != nil || len(spends) != 1 {
+		t.Fatalf("buildSpendEvents = (%d, %v), want (1, nil)", len(spends), err)
+	}
+	decoded, err := dec.Decode(spends[0].Data)
+	if err != nil {
+		t.Fatalf("Decode spend: %v", err)
+	}
+	gotEv, ok := decoded.Payload().(*payload.ModelCallEvent)
+	if !ok {
+		t.Fatalf("decoded payload = %T, want *payload.ModelCallEvent", decoded.Payload())
+	}
+	if gotEv.Status != "error" || len(gotEv.Error) > maxUsageDiagnosticBytes || !utf8.ValidString(gotEv.Error) {
+		t.Fatalf("clipped spend event = status=%s errLen=%d, want error with valid UTF-8 len <= %d",
+			gotEv.Status, len(gotEv.Error), maxUsageDiagnosticBytes)
+	}
+	var rawCheck map[string]any
+	if err := json.Unmarshal(spends[0].Data, &rawCheck); err != nil {
+		t.Fatalf("spend JSON invalid: %v", err)
 	}
 }
 

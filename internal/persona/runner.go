@@ -727,6 +727,7 @@ func (r *Runner) buildSpendEvents(
 			event.Error = att.Err.Error()
 		}
 		applySanitizedUsage(event, att.Response)
+		event.Error = clip(event.Error, maxUsageDiagnosticBytes)
 		data, err := json.Marshal(message.NewBaseMessage(event.Schema(), event, RunnerSource))
 		if err != nil {
 			return nil, fmt.Errorf("encode model spend event for task %s iter %d attempt %d: %w",
@@ -901,7 +902,7 @@ func (r *Runner) publishFailure(
 		TaskID:     task.TaskID,
 		Role:       task.Role,
 		Reason:     reason,
-		Error:      errText,
+		Error:      clip(errText, maxUsageDiagnosticBytes),
 		Iterations: iterations,
 		Metadata:   cloneMetadata(task.Metadata),
 	}

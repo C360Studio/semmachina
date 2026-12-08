@@ -1102,6 +1102,135 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 			})
 		}
 	})
+
+	t.Run("oversized 1100 KiB HTTP 503 followed by 200 publishes two bounded spends and dispatches one verdict", func(t *testing.T) {
+		var hits atomic.Int32
+		hugeErrBody := `{"error":{"message":"` + strings.Repeat("E", 1100*1024) + `"}}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(hugeErrBody))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "after-huge-503",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-after-huge-503",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 90, "completion_tokens": 15, "total_tokens": 105}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("huge-503-retry")
+		runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook acts."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		if err := runner.ExecuteTask(ctx, &task); err != nil {
+			t.Fatalf("ExecuteTask failed on oversized 503 retry: %v", err)
+		}
+		if hits.Load() != 2 || artifacts.verdictPuts != 1 {
+			t.Fatalf("hits=%d verdicts=%d, want 2 and 1", hits.Load(), artifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("spend events = %d, want 2", len(events))
+		}
+		if events[0].Status != "error" || events[0].Attempt != 1 || events[0].Error == "" || len(events[0].Error) > 256 {
+			t.Fatalf("event[0] = %+v, want bounded error attempt=1 (<=256 bytes)", events[0])
+		}
+		if events[1].Status != "ok" || events[1].Attempt != 2 || events[1].TotalTokens != 105 {
+			t.Fatalf("event[1] = %+v, want ok attempt=2 total_tokens=105", events[1])
+		}
+	})
+
+	t.Run("terminal 1100 KiB HTTP 400 publishes bounded spend and LoopFailedEvent and acks delivery", func(t *testing.T) {
+		var hits atomic.Int32
+		huge400 := `{"error":{"message":"` + strings.Repeat("B", 1100*1024) + `"}}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(huge400))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("huge-400-term")
+		runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook acts."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		encoded, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "test"))
+		if err != nil {
+			t.Fatalf("marshal task: %v", err)
+		}
+		if err := runner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("HandleTask on terminal 1100 KiB HTTP 400 = %v, want nil (Ack)", err)
+		}
+		if hits.Load() != 1 || artifacts.verdictPuts != 0 {
+			t.Fatalf("hits=%d verdicts=%d, want 1 and 0", hits.Load(), artifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 1 || events[0].Status != "error" || events[0].Error == "" || len(events[0].Error) > 256 {
+			t.Fatalf("spend events = %+v, want 1 bounded error spend (<=256 bytes)", events)
+		}
+
+		stream, err := seClient.GetStream(ctx, persona.TaskStream)
+		if err != nil {
+			t.Fatalf("GetStream: %v", err)
+		}
+		cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+			FilterSubject: persona.LoopFailedSubjectPrefix + "*",
+			AckPolicy:     jetstream.AckNonePolicy,
+			DeliverPolicy: jetstream.DeliverAllPolicy,
+		})
+		if err != nil {
+			t.Fatalf("CreateOrUpdateConsumer: %v", err)
+		}
+		var failedEv *payload.LoopFailedEvent
+		for {
+			batch, err := cons.FetchNoWait(100)
+			if err != nil {
+				t.Fatalf("FetchNoWait: %v", err)
+			}
+			n := 0
+			for msg := range batch.Messages() {
+				n++
+				dec, decErr := decoder.Decode(msg.Data())
+				if decErr != nil {
+					t.Fatalf("decode failed event: %v", decErr)
+				}
+				if ev, ok := dec.Payload().(*payload.LoopFailedEvent); ok && ev.TaskID == task.TaskID {
+					failedEv = ev
+				}
+			}
+			if n == 0 {
+				break
+			}
+		}
+		if failedEv == nil {
+			t.Fatalf("expected LoopFailedEvent for task %s, found none", task.TaskID)
+		}
+		if failedEv.Reason != persona.FailureReasonModelError || failedEv.Error == "" || len(failedEv.Error) > 256 {
+			t.Fatalf("LoopFailedEvent = %+v, want reason=%s with bounded error (<=256 bytes)",
+				failedEv, persona.FailureReasonModelError)
+		}
+	})
 }
 
 // spec: runtime-composition / Owned bounded persona runner
