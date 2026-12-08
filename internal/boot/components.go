@@ -14,9 +14,6 @@ import (
 	"github.com/c360studio/semstreams/natsclient"
 	"github.com/c360studio/semstreams/pkg/lifecycle"
 	"github.com/c360studio/semstreams/pkg/projection"
-	agenticloop "github.com/c360studio/semstreams/processor/agentic-loop"
-	agenticmodel "github.com/c360studio/semstreams/processor/agentic-model"
-	agentictools "github.com/c360studio/semstreams/processor/agentic-tools"
 	graphindex "github.com/c360studio/semstreams/processor/graph-index"
 	graphingest "github.com/c360studio/semstreams/processor/graph-ingest"
 	"github.com/c360studio/semstreams/processor/rule"
@@ -30,7 +27,6 @@ import (
 	"github.com/c360studio/semmachina/internal/epistemic"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/scene"
-	"github.com/c360studio/semmachina/internal/stage"
 )
 
 const componentConfigVersion = "1.1.0"
@@ -64,29 +60,23 @@ func (e *Engine) prepareComponentBarriers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	graphManager, err := e.newComponentManager(ctx, "graph", graphRegistry, graphConfigs, nil)
+	graphManager, err := e.newComponentManager(ctx, "graph", graphRegistry, graphConfigs)
 	if err != nil {
 		return err
 	}
 	e.graphManager = graphManager
 
-	e.tools = agentictools.NewExecutorRegistry()
+	e.verdictContract = persona.DefaultVerdictContract()
+	e.tools = persona.NewToolRegistry()
 	agenticRegistry := component.NewRegistry(component.WithLogger(e.log()))
-	for name, register := range map[string]func(*component.Registry) error{
-		"objectstore":   objectstore.Register,
-		"agentic-tools": func(registry *component.Registry) error { return agentictools.Register(registry) },
-		"agentic-model": func(registry *component.Registry) error { return agenticmodel.Register(registry) },
-		"agentic-loop":  agenticloop.Register,
-	} {
-		if err := register(agenticRegistry); err != nil {
-			return fmt.Errorf("register %s: %w", name, err)
-		}
+	if err := objectstore.Register(agenticRegistry); err != nil {
+		return fmt.Errorf("register objectstore: %w", err)
 	}
 	agenticConfigs, err := e.agenticComponentConfigs()
 	if err != nil {
 		return err
 	}
-	agenticManager, err := e.newComponentManager(ctx, "agentic", agenticRegistry, agenticConfigs, e.tools)
+	agenticManager, err := e.newComponentManager(ctx, "agentic", agenticRegistry, agenticConfigs)
 	if err != nil {
 		return err
 	}
@@ -115,7 +105,7 @@ func (e *Engine) prepareComponentBarriers(ctx context.Context) error {
 	}
 	ruleManager, err := e.newComponentManager(ctx, "rule", ruleRegistry, ssconfig.ComponentConfigs{
 		"rule-processor": componentConfig("rule-processor", types.ComponentTypeProcessor, ruleRaw),
-	}, e.tools)
+	})
 	if err != nil {
 		return err
 	}
@@ -185,15 +175,13 @@ func (e *Engine) newComponentManager(
 	barrier string,
 	registry *component.Registry,
 	components ssconfig.ComponentConfigs,
-	tools component.ToolRegistryReader,
 ) (*service.ComponentManager, error) {
 	cfg := &ssconfig.Config{
 		Version: componentConfigVersion,
 		Platform: ssconfig.PlatformConfig{
 			Org: e.cfg.Org, ID: "semmachina-" + e.cfg.WorldNS, Type: "application", Environment: "runtime",
 		},
-		Components:    components,
-		ModelRegistry: e.cfg.Models,
+		Components: components,
 	}
 	managerConfig, err := ssconfig.NewConfigManager(cfg, e.client, e.log())
 	if err != nil {
@@ -202,7 +190,7 @@ func (e *Engine) newComponentManager(
 	constructed, err := service.NewComponentManager(json.RawMessage(`{"watch_config":false}`), &service.Dependencies{
 		NATSClient: e.client, Logger: e.log(),
 		Platform: types.PlatformMeta{Org: e.cfg.Org, Platform: "semmachina-" + e.cfg.WorldNS},
-		Manager:  managerConfig, ComponentRegistry: registry, ToolRegistry: tools,
+		Manager:  managerConfig, ComponentRegistry: registry,
 		PayloadRegistry: e.legacyPayloads, LifecycleManager: e.lifecycle,
 	})
 	if err != nil {
@@ -273,43 +261,13 @@ func (e *Engine) agenticComponentConfigs() (ssconfig.ComponentConfigs, error) {
 		return nil, fmt.Errorf("encode content objectstore configuration: %w", err)
 	}
 
-	tools := agentictools.DefaultConfig()
-	tools.StreamName = stage.TaskStream
-	tools.ApprovalRequired = nil
-	tools.AllowedTools = nil
-	toolsRaw, err := marshalComponentConfig(tools)
-	if err != nil {
-		return nil, fmt.Errorf("encode agentic-tools configuration: %w", err)
-	}
-
-	models := agenticmodel.DefaultConfig()
-	modelsRaw, err := marshalComponentConfig(models)
-	if err != nil {
-		return nil, fmt.Errorf("encode agentic-model configuration: %w", err)
-	}
-
-	loop := agenticloop.DefaultConfig()
-	loop.MaxIterations = maxPersonaIterations()
-	loop.Timeout = maxPersonaTimeout().String()
-	loop.StreamName = stage.TaskStream
-	loop.TrajectoryEvidenceStorageInstance = content.ManagedStorageInstance
-	loop.ToolCallGovernance = agenticloop.ToolCallGovernanceConfig{Mode: agenticloop.ToolCallGovernanceModeDisabled}
-	loop.SynthesizeTerminalOnCompletion = false
-	loopRaw, err := marshalComponentConfig(loop)
-	if err != nil {
-		return nil, fmt.Errorf("encode agentic-loop configuration: %w", err)
-	}
-
 	return ssconfig.ComponentConfigs{
 		content.ManagedStorageInstance: componentConfig("objectstore", types.ComponentTypeStorage, storageRaw),
-		"agentic-tools":                componentConfig("agentic-tools", types.ComponentTypeProcessor, toolsRaw),
-		"agentic-model":                componentConfig("agentic-model", types.ComponentTypeProcessor, modelsRaw),
-		"agentic-loop":                 componentConfig("agentic-loop", types.ComponentTypeProcessor, loopRaw),
 	}, nil
 }
 
 func (e *Engine) registerAgenticTools() error {
-	if err := persona.RegisterTools(e.tools, e.content, e.graph); err != nil {
+	if err := persona.RegisterTools(e.tools, e.verdictContract, e.content, e.graph); err != nil {
 		return err
 	}
 	authority, err := companion.NewAuthority(e.graph)

@@ -9,8 +9,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/payloadregistry"
-	"github.com/c360studio/semstreams/model"
 
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/content"

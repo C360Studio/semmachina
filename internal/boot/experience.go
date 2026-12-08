@@ -5,10 +5,10 @@ import (
 	"io/fs"
 	"strings"
 
-	sspersona "github.com/c360studio/semstreams/persona"
 	entitytypes "github.com/c360studio/semstreams/pkg/types"
 	"github.com/c360studio/semstreams/processor/rule"
 
+	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/world"
 )
 
@@ -21,8 +21,8 @@ type selectedMechanicsDefinition struct {
 // Runtime steps never return to the mutable package filesystem.
 func bindSelectedExperience(
 	fsys fs.FS, plan *world.Plan,
-) ([]sspersona.Persona, []selectedMechanicsDefinition, error) {
-	personas := make([]sspersona.Persona, 0, len(plan.Experience.PersonaFiles))
+) ([]persona.Record, []selectedMechanicsDefinition, error) {
+	personas := make([]persona.Record, 0, len(plan.Experience.PersonaFiles))
 	for _, name := range plan.Experience.PersonaFiles {
 		data, err := fs.ReadFile(fsys, name)
 		if err != nil {
@@ -61,7 +61,7 @@ func bindSelectedExperience(
 	return personas, mechanics, nil
 }
 
-func validateCachedPersonas(plan *world.Plan, records []sspersona.Persona) error {
+func validateCachedPersonas(plan *world.Plan, records []persona.Record) error {
 	if len(records) != len(plan.Experience.PersonaFiles) {
 		return fmt.Errorf("cached persona count %d does not match sealed selected file count %d",
 			len(records), len(plan.Experience.PersonaFiles))

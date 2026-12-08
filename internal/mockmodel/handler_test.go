@@ -10,9 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/c360studio/semstreams/model/wire"
-
 	"github.com/c360studio/semmachina/internal/mockmodel"
+	wire "github.com/c360studio/semmachina/internal/modelwire"
 )
 
 // Determinism is the property replay depends on, and a model endpoint is the

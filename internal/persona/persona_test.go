@@ -12,9 +12,7 @@ import (
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
-	"github.com/c360studio/semstreams/agentic"
-	"github.com/c360studio/semstreams/model"
-	agentictools "github.com/c360studio/semstreams/processor/agentic-tools"
+	"github.com/c360studio/semengine/model"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -377,8 +375,8 @@ func firstObject(t *testing.T, state *graph.EntityState, predicate vocabulary.Pr
 
 // call builds a tool call the way the agentic loop delivers one: arguments from
 // the model, metadata from the engine.
-func call(name string, arguments map[string]any, metadata map[string]any) agentic.ToolCall {
-	return agentic.ToolCall{ID: "call-1", Name: name, Arguments: arguments, Metadata: metadata, LoopID: "loop-1"}
+func call(name string, arguments map[string]any, metadata map[string]any) persona.ToolCall {
+	return persona.ToolCall{ID: "call-1", Name: name, Arguments: arguments, Metadata: metadata, LoopID: "loop-1"}
 }
 
 // injected is the metadata a spawner stamps, rendered the way it arrives after a
@@ -546,7 +544,7 @@ func TestAdjudicator_StartsOnTheMidSlotAndCarriesTheOnlySchemaBearingExit(t *tes
 
 // nestedProperties counts object-or-array properties at the top level of a tool
 // schema: the shape a small model loses track of.
-func nestedProperties(t *testing.T, tool agentic.ToolDefinition) int {
+func nestedProperties(t *testing.T, tool payload.ToolDefinition) int {
 	t.Helper()
 	properties, ok := tool.Parameters["properties"].(map[string]any)
 	if !ok {
@@ -578,7 +576,9 @@ func TestVerdictSchema_EnumeratesFromTheVocabularyAndNotFromLiterals(t *testing.
 	walkEnums(t, tool.Parameters, func(path string, values []string) {
 		matched := false
 		for kind, want := range sets {
-			if slices.Equal(values, want) {
+			sortedWant := slices.Clone(want)
+			slices.Sort(sortedWant)
+			if slices.Equal(values, sortedWant) {
 				found[kind] = true
 				matched = true
 				break
@@ -853,7 +853,7 @@ func TestResumedTaskID_FramingIsInjectiveAndWireCompatible(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal resumed task: %v", err)
 	}
-	var decoded agentic.TaskMessage
+	var decoded payload.TaskMessage
 	if err := json.Unmarshal(wire, &decoded); err != nil {
 		t.Fatalf("unmarshal resumed task: %v", err)
 	}
@@ -898,10 +898,7 @@ func TestNarratorTask_AdvertisesOneToolAndItCannotChangeTheWorld(t *testing.T) {
 	if len(task.Tools) != 1 || task.Tools[0].Name != persona.NarrationToolName {
 		t.Fatalf("the narrator may call %+v", task.Tools)
 	}
-	if err := agentic.ValidateToolsAllowed(
-		[]agentic.ToolCall{{Name: persona.VerdictToolName}},
-		[]string{task.Tools[0].Name},
-	); err == nil {
+	if task.Tools[0].Name == persona.VerdictToolName {
 		t.Fatal("the narrator's allowlist admits the adjudicator's exit, which proposes world changes")
 	}
 }
@@ -998,9 +995,9 @@ func TestIdentityFrom_RefusesWhatTheSpawnerDidNotStamp(t *testing.T) {
 // ------------------------------------------------------------- registration
 
 func TestRegisterTools_WiresBothExitsOrNeither(t *testing.T) {
-	registry := agentictools.NewExecutorRegistry()
+	registry := persona.NewToolRegistry()
 	artifacts := newFakeArtifacts(&journal{})
-	if err := persona.RegisterTools(registry, artifacts, newFakeGraph(&journal{})); err != nil {
+	if err := persona.RegisterTools(registry, persona.DefaultVerdictContract(), artifacts, newFakeGraph(&journal{})); err != nil {
 		t.Fatalf("RegisterTools: %v", err)
 	}
 
@@ -1014,25 +1011,25 @@ func TestRegisterTools_WiresBothExitsOrNeither(t *testing.T) {
 		if !names[want] {
 			t.Fatalf("the registry advertises %v, missing %q", names, want)
 		}
-		if registry.GetTool(want) == nil {
+		if !registry.HasTool(want) {
 			t.Fatalf("tool %q is advertised and does not dispatch", want)
 		}
 	}
 
 	// A second executor answering to one of these names is a second opinion
 	// about what a verdict is, and it must not be a silent last-wins.
-	if err := persona.RegisterTools(registry, artifacts, newFakeGraph(&journal{})); err == nil {
+	if err := persona.RegisterTools(registry, persona.DefaultVerdictContract(), artifacts, newFakeGraph(&journal{})); err == nil {
 		t.Fatal("registering the persona tools twice was accepted")
 	}
 }
 
 func TestRegisterTools_RefusesToBuildAnExitWithNowhereToWrite(t *testing.T) {
-	if err := persona.RegisterTools(agentictools.NewExecutorRegistry(), nil, newFakeGraph(&journal{})); err == nil {
+	if err := persona.RegisterTools(persona.NewToolRegistry(), persona.DefaultVerdictContract(), nil, newFakeGraph(&journal{})); err == nil {
 		t.Fatal("a terminal tool was built with no content store; its artifact would have nowhere to live but " +
 			"the graph's rule-matching surface")
 	}
 	if err := persona.RegisterTools(
-		agentictools.NewExecutorRegistry(), newFakeArtifacts(&journal{}), nil); err == nil {
+		persona.NewToolRegistry(), persona.DefaultVerdictContract(), newFakeArtifacts(&journal{}), nil); err == nil {
 		t.Fatal("a terminal tool was built with no graph surface")
 	}
 }

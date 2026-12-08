@@ -9,8 +9,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/c360studio/semstreams/model"
-	"github.com/c360studio/semstreams/model/wire"
+	"github.com/c360studio/semengine/model"
+
+	wire "github.com/c360studio/semmachina/internal/modelwire"
 )
 
 const (
@@ -159,7 +160,7 @@ func New(fixture *Fixture, scenario string) (*Handler, error) {
 	}, nil
 }
 
-// EndpointConfig returns the model_registry entry that points a SemStreams
+// EndpointConfig returns the model_registry entry that points a SemMachina
 // model client at a running stub.
 //
 // This is the whole "retarget, don't rewrite" claim in one function: the

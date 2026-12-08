@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 
-	sspersona "github.com/c360studio/semstreams/persona"
 	"gopkg.in/yaml.v3"
 
 	enginepersona "github.com/c360studio/semmachina/internal/persona"
@@ -297,12 +296,12 @@ func personaCoverageForFiles(fsys fs.FS, files []string) (personaRoleCoverage, e
 		if err != nil {
 			return 0, fmt.Errorf("%s: decode persona roles from %s: %w", PacksFile, file, err)
 		}
-		coverage |= personaCoverageForRecords([]sspersona.Persona{*record})
+		coverage |= personaCoverageForRecords([]enginepersona.Record{*record})
 	}
 	return coverage, nil
 }
 
-func personaCoverageForRecords(records []sspersona.Persona) personaRoleCoverage {
+func personaCoverageForRecords(records []enginepersona.Record) personaRoleCoverage {
 	var coverage personaRoleCoverage
 	for _, record := range records {
 		for _, role := range record.Roles {
@@ -319,7 +318,7 @@ func personaCoverageForRecords(records []sspersona.Persona) personaRoleCoverage 
 
 // ValidatePersonaRoleCoverage rechecks that construction-bound persona values
 // collectively serve both engine-required roles.
-func ValidatePersonaRoleCoverage(pack string, records []sspersona.Persona) error {
+func ValidatePersonaRoleCoverage(pack string, records []enginepersona.Record) error {
 	return validatePersonaCoverage(pack, personaCoverageForRecords(records))
 }
 

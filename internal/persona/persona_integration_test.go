@@ -14,7 +14,6 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
-	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -76,7 +75,7 @@ func startLive(t *testing.T) *live {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	verdict, err := persona.NewVerdictExecutor(artifacts, store)
+	verdict, err := persona.NewVerdictExecutor(persona.DefaultVerdictContract(), artifacts, store)
 	if err != nil {
 		t.Fatalf("NewVerdictExecutor: %v", err)
 	}
@@ -418,7 +417,7 @@ func TestIntegration_ARefusedExitLeavesTheWorldUntouched(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a correctable refusal returned a Go error: %v", err)
 	}
-	if result.ErrorKind != agentic.ToolErrorInvalidArgs {
+	if result.ErrorKind != persona.ToolErrorInvalidArgs {
 		t.Fatalf("the exit was answered with %q", result.ErrorKind)
 	}
 

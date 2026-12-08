@@ -12,7 +12,6 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/pkg/errs"
-	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -68,10 +67,11 @@ var _ VerdictStore = (*content.Store)(nil)
 // is a turn the dice and the applier cannot resolve, while a stored verdict no
 // turn points at is garbage the next attempt overwrites at the same derived key.
 type VerdictExecutor struct {
-	store  VerdictStore
-	graph  TurnWriter
-	logger *slog.Logger
-	now    func() time.Time
+	contract VerdictContract
+	store    VerdictStore
+	graph    TurnWriter
+	logger   *slog.Logger
+	now      func() time.Time
 }
 
 // ExecutorOption configures a terminal-tool executor.
@@ -109,8 +109,17 @@ func resolveDeps(opts []ExecutorOption) executorDeps {
 	return deps
 }
 
-// NewVerdictExecutor builds the adjudicator's terminal tool.
-func NewVerdictExecutor(store VerdictStore, writer TurnWriter, opts ...ExecutorOption) (*VerdictExecutor, error) {
+// NewVerdictExecutor builds the adjudicator's terminal tool against an
+// explicitly injected VerdictContract.
+func NewVerdictExecutor(
+	contract VerdictContract,
+	store VerdictStore,
+	writer TurnWriter,
+	opts ...ExecutorOption,
+) (*VerdictExecutor, error) {
+	if err := contract.Validate(); err != nil {
+		return nil, err
+	}
 	if store == nil {
 		return nil, errors.New("the verdict tool requires a content store; a verdict that cannot be stored " +
 			"cannot be referenced, and its banded intents have nowhere to live but the graph")
@@ -119,16 +128,18 @@ func NewVerdictExecutor(store VerdictStore, writer TurnWriter, opts ...ExecutorO
 		return nil, errors.New("the verdict tool requires a graph write surface")
 	}
 	deps := resolveDeps(opts)
-	return &VerdictExecutor{store: store, graph: writer, logger: deps.logger, now: deps.now}, nil
+	return &VerdictExecutor{
+		contract: contract, store: store, graph: writer, logger: deps.logger, now: deps.now,
+	}, nil
 }
 
 // ListTools implements the framework's tool-executor contract.
-func (e *VerdictExecutor) ListTools() []agentic.ToolDefinition {
-	return []agentic.ToolDefinition{verdictToolDefinition()}
+func (e *VerdictExecutor) ListTools() []payload.ToolDefinition {
+	return []payload.ToolDefinition{verdictToolDefinition(e.contract)}
 }
 
 // Execute implements the framework's tool-executor contract.
-func (e *VerdictExecutor) Execute(ctx context.Context, call agentic.ToolCall) (agentic.ToolResult, error) {
+func (e *VerdictExecutor) Execute(ctx context.Context, call ToolCall) (ToolResult, error) {
 	if call.Name != VerdictToolName {
 		return notFound(call, VerdictToolName)
 	}
@@ -141,13 +152,13 @@ func (e *VerdictExecutor) Execute(ctx context.Context, call agentic.ToolCall) (a
 		return internalFailure(call, "resolve the turn this verdict belongs to", err)
 	}
 
-	args, err := parseVerdictArgs(call.Arguments)
+	args, err := parseVerdictArgs(call.Arguments, e.contract)
 	if err != nil {
 		return correctable(call, err), nil
 	}
 
 	verdict := args.verdict(identity)
-	if err := verdict.Validate(); err != nil {
+	if err := e.contract.ValidateVerdict(verdict); err != nil {
 		return correctable(call, err), nil
 	}
 
@@ -182,7 +193,7 @@ func (e *VerdictExecutor) Execute(ctx context.Context, call agentic.ToolCall) (a
 		return internalFailure(call, "encode the verdict for the loop result", err)
 	}
 
-	return agentic.ToolResult{
+	return ToolResult{
 		CallID:   call.ID,
 		Name:     call.Name,
 		Content:  string(body),
@@ -193,8 +204,8 @@ func (e *VerdictExecutor) Execute(ctx context.Context, call agentic.ToolCall) (a
 			"requires_roll":     gate.Reported,
 			"gate_advised":      gate.Advised,
 			"gate_agrees":       gate.Agrees(),
-			"declared_bands":    bandNames(vocabulary.BandsForVerdict(gate.Reported)),
-			"intent_count":      countIntents(verdict.Bands),
+			"declared_bands":    e.contract.BandsForVerdict(gate.Reported),
+			"intent_count":      countIntents(verdict.Bands, e.contract),
 			"modifier_total":    payload.SumModifiers(verdict.Modifiers),
 			"rationale_present": verdict.Rationale != "",
 		},
@@ -221,7 +232,7 @@ func (e *VerdictExecutor) source() string { return sourceFor(RoleAdjudicator) }
 // recomputes the comparison exactly. What is added here is IMMEDIACY: a warn on
 // divergence and the comparison on the tool result, following upstream's own
 // signalling shape for decide's SAP coercions.
-func (e *VerdictExecutor) reportGate(call agentic.ToolCall, identity Identity, gate payload.RollGateExpectation) {
+func (e *VerdictExecutor) reportGate(call ToolCall, identity Identity, gate payload.RollGateExpectation) {
 	if gate.Agrees() {
 		return
 	}
@@ -298,7 +309,7 @@ func (a verdictArgs) verdict(identity Identity) *payload.Verdict {
 // path below has to produce a message that makes sense on its own: what reaches
 // here from a truncated or malformed tool call is not broken text, it is nothing
 // at all.
-func parseVerdictArgs(arguments map[string]any) (verdictArgs, error) {
+func parseVerdictArgs(arguments map[string]any, contract VerdictContract) (verdictArgs, error) {
 	var args verdictArgs
 	if err := decodeStrict(arguments, &args); err != nil {
 		return verdictArgs{}, err
@@ -307,7 +318,7 @@ func parseVerdictArgs(arguments map[string]any) (verdictArgs, error) {
 		return verdictArgs{}, fmt.Errorf(
 			"the verdict carries no `scalars` object; it must report plausibility (%v), risk (%v), "+
 				"consequence (%v) and requires_roll",
-			vocabulary.Plausibilities(), vocabulary.Risks(), vocabulary.Consequences())
+			contract.Plausibilities, contract.Risks, contract.Consequences)
 	}
 	if args.Scalars.RequiresRoll == nil {
 		return verdictArgs{}, errors.New(
@@ -318,7 +329,7 @@ func parseVerdictArgs(arguments map[string]any) (verdictArgs, error) {
 		return verdictArgs{}, fmt.Errorf(
 			"the verdict declares no `bands`; a verdict that requires a roll declares exactly %v and one that "+
 				"does not declares exactly [%s], and either may be empty",
-			vocabulary.RollBands(), vocabulary.BandAuto)
+			contract.RollBands, contract.AutoBand)
 	}
 	return args, nil
 }
@@ -352,22 +363,12 @@ func decodeStrict(arguments map[string]any, into any) error {
 	return nil
 }
 
-// bandNames renders a band list for tool-result metadata.
-func bandNames(bands []vocabulary.OutcomeBand) []string {
-	out := make([]string, 0, len(bands))
-	for _, band := range bands {
-		out = append(out, string(band))
-	}
-	return out
-}
-
-// countIntents totals the proposed intents across every declared band. It walks
-// the vocabulary's band order rather than the map so the number does not depend
-// on Go's randomized iteration.
-func countIntents(bands payload.EffectBands) int {
+// countIntents totals the proposed intents across every declared band in
+// contract order so the count does not depend on Go's map iteration order.
+func countIntents(bands payload.EffectBands, contract VerdictContract) int {
 	total := 0
-	for _, band := range vocabulary.OutcomeBands() {
-		total += len(bands[band])
+	for _, band := range contract.AllBands() {
+		total += len(bands[vocabulary.OutcomeBand(band)])
 	}
 	return total
 }
@@ -380,13 +381,13 @@ func sourceFor(role Role) string { return "persona-" + string(role) }
 
 // notFound is the routing-bug answer: this executor was handed a tool that is
 // not its own.
-func notFound(call agentic.ToolCall, want string) (agentic.ToolResult, error) {
+func notFound(call ToolCall, want string) (ToolResult, error) {
 	err := fmt.Errorf("tool %q routed to the %q executor", call.Name, want)
-	return agentic.ToolResult{
+	return ToolResult{
 		CallID:    call.ID,
 		Name:      call.Name,
 		Error:     err.Error(),
-		ErrorKind: agentic.ToolErrorNotFound,
+		ErrorKind: ToolErrorNotFound,
 	}, errs.WrapInvalid(err, "persona", "Execute", "route tool")
 }
 
@@ -397,35 +398,35 @@ func notFound(call agentic.ToolCall, want string) (agentic.ToolResult, error) {
 // conversation as a tool result, so the loop iterates and the model re-emits
 // within its budget; returning an error instead would surface it as an executor
 // failure and end the turn on the first thing a mid-tier model got wrong.
-func correctable(call agentic.ToolCall, cause error) agentic.ToolResult {
-	return agentic.ToolResult{
+func correctable(call ToolCall, cause error) ToolResult {
+	return ToolResult{
 		CallID: call.ID,
 		Name:   call.Name,
 		Error: fmt.Sprintf("%v. The vocabulary for this tool is closed: correct the call and emit it again.",
 			cause),
-		ErrorKind: agentic.ToolErrorInvalidArgs,
+		ErrorKind: ToolErrorInvalidArgs,
 	}
 }
 
 // transientFailure is a refusal NOTHING the model does can fix: infrastructure.
-func transientFailure(call agentic.ToolCall, what string, cause error) (agentic.ToolResult, error) {
+func transientFailure(call ToolCall, what string, cause error) (ToolResult, error) {
 	wrapped := fmt.Errorf("%s: %w", what, cause)
-	return agentic.ToolResult{
+	return ToolResult{
 		CallID:    call.ID,
 		Name:      call.Name,
 		Error:     wrapped.Error(),
-		ErrorKind: agentic.ToolErrorNetwork,
+		ErrorKind: ToolErrorNetwork,
 	}, errs.WrapTransient(wrapped, "persona", "Execute", what)
 }
 
 // internalFailure is a refusal that is the ENGINE's fault: a spawn that did not
 // stamp its identity, a projection that refused a validated payload.
-func internalFailure(call agentic.ToolCall, what string, cause error) (agentic.ToolResult, error) {
+func internalFailure(call ToolCall, what string, cause error) (ToolResult, error) {
 	wrapped := fmt.Errorf("%s: %w", what, cause)
-	return agentic.ToolResult{
+	return ToolResult{
 		CallID:    call.ID,
 		Name:      call.Name,
 		Error:     wrapped.Error(),
-		ErrorKind: agentic.ToolErrorInternal,
+		ErrorKind: ToolErrorInternal,
 	}, errs.WrapInvalid(wrapped, "persona", "Execute", what)
 }

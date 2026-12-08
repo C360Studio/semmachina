@@ -1,0 +1,1833 @@
+//go:build integration
+
+package persona_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/model"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/c360studio/semmachina/internal/mockmodel"
+	"github.com/c360studio/semmachina/internal/modelwire"
+	"github.com/c360studio/semmachina/internal/payload"
+	"github.com/c360studio/semmachina/internal/persona"
+	"github.com/c360studio/semmachina/internal/testinfra"
+	"github.com/c360studio/semmachina/internal/vocabulary"
+)
+
+// spec: runtime-composition / World-scoped persona fragment store
+func TestPersonaStore_IsolatesWorldsAndOrdersFragmentsDeterministically(t *testing.T) {
+	ctx := t.Context()
+	seClient := testinfra.Require(t).SEClient
+
+	storeA, err := persona.NewStore(seClient, "world-alpha")
+	if err != nil {
+		t.Fatalf("NewStore alpha: %v", err)
+	}
+	storeB, err := persona.NewStore(seClient, "world-beta")
+	if err != nil {
+		t.Fatalf("NewStore beta: %v", err)
+	}
+
+	// Insert out of order into world-alpha to prove deterministic (category, priority, id) ordering.
+	for _, rec := range []*persona.Record{
+		{ID: "alpha/z", Category: 200, Priority: 1, Roles: []string{"adjudicator"}, Content: "third"},
+		{ID: "alpha/b", Category: 100, Priority: 20, Roles: []string{"adjudicator"}, Content: "second"},
+		{ID: "alpha/a", Category: 100, Priority: 10, Roles: []string{"adjudicator"}, Content: "first"},
+		{ID: "alpha/narr", Category: 100, Priority: 10, Roles: []string{"narrator"}, Content: "narrator-only"},
+	} {
+		if err := storeA.Upsert(ctx, rec); err != nil {
+			t.Fatalf("Upsert alpha %s: %v", rec.ID, err)
+		}
+	}
+	if err := storeB.Upsert(ctx, &persona.Record{
+		ID: "beta/adj", Category: 100, Priority: 10, Roles: []string{"adjudicator"}, Content: "beta-voice",
+	}); err != nil {
+		t.Fatalf("Upsert beta: %v", err)
+	}
+
+	gotA, err := storeA.AssembleSystemPrompt(ctx, persona.RoleAdjudicator)
+	if err != nil {
+		t.Fatalf("AssembleSystemPrompt alpha: %v", err)
+	}
+	if gotA != "first\n\nsecond\n\nthird" {
+		t.Fatalf("alpha prompt = %q, want %q", gotA, "first\n\nsecond\n\nthird")
+	}
+
+	gotB, err := storeB.AssembleSystemPrompt(ctx, persona.RoleAdjudicator)
+	if err != nil {
+		t.Fatalf("AssembleSystemPrompt beta: %v", err)
+	}
+	if gotB != "beta-voice" {
+		t.Fatalf("beta prompt = %q, want %q", gotB, "beta-voice")
+	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_SelfCorrectionSpendAttributionAndCapExhaustion(t *testing.T) {
+	ctx := t.Context()
+	seClient := testinfra.Require(t).SEClient
+
+	if _, err := seClient.EnsureStream(ctx, jetstream.StreamConfig{
+		Name:      persona.TaskStream,
+		Subjects:  persona.AgentStreamSubjects(),
+		Storage:   jetstream.MemoryStorage,
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    time.Hour,
+		MaxBytes:  16 << 20,
+		Discard:   jetstream.DiscardOld,
+	}); err != nil {
+		t.Fatalf("EnsureStream AGENT: %v", err)
+	}
+
+	reg := payloadregistry.New()
+	if err := payload.RegisterAllPayloads(reg); err != nil {
+		t.Fatalf("RegisterAllPayloads: %v", err)
+	}
+	decoder := message.NewDecoder(reg)
+
+	store, err := persona.NewStore(seClient, "runner-world")
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Upsert(ctx, &persona.Record{
+		ID: "runner/adj", Category: 100, Priority: 10, Roles: []string{"adjudicator"}, Content: "Judge fairly.",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	t.Run("self-corrects ToolErrorInvalidArgs and emits spend events", func(t *testing.T) {
+		fixture, err := mockmodel.ParseFixture([]byte(`{
+			"roles": [{"name": "adjudicator", "match": {"model": "mock-adj"}}],
+			"scenarios": [{
+				"name": "correct-on-second",
+				"scripts": [{
+					"role": "adjudicator",
+					"steps": [
+						{
+							"kind": "tool_call",
+							"usage": {"prompt_tokens": 100, "completion_tokens": 20},
+							"tool_calls": [{"name": "submit_verdict", "arguments": {"scalars": {"plausibility": "vibes", "risk": "none", "consequence": "none", "requires_roll": false}, "bands": {"auto": []}, "rationale": "bad"}}]
+						},
+						{
+							"kind": "tool_call",
+							"usage": {"prompt_tokens": 150, "completion_tokens": 25},
+							"tool_calls": [{"name": "submit_verdict", "arguments": {"scalars": {"plausibility": "certain", "risk": "none", "consequence": "none", "requires_roll": false}, "bands": {"auto": []}, "rationale": "fixed"}}]
+						}
+					]
+				}]
+			}]
+		}`))
+		if err != nil {
+			t.Fatalf("ParseFixture: %v", err)
+		}
+		handler, err := mockmodel.New(fixture, "correct-on-second")
+		if err != nil {
+			t.Fatalf("mockmodel.New: %v", err)
+		}
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock-adj": mockmodel.EndpointConfig(srv.URL, "mock-adj"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock-adj"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock-adj"},
+		}
+
+		journal := &journal{}
+		artifacts := newFakeArtifacts(journal)
+		graph := newFakeGraph(journal)
+		graph.seedTurn()
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, graph); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client:  seClient,
+			Models:  models,
+			Decoder: decoder,
+			Tools:   tools,
+			Store:   store,
+			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{
+			Identity: testIdentity(),
+			Prompt:   "Rook opens the unlocked latch.",
+		})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		if err := runner.ExecuteTask(ctx, &task); err != nil {
+			t.Fatalf("ExecuteTask: %v", err)
+		}
+		if len(handler.Calls()) != 2 {
+			t.Fatalf("model calls = %d, want 2 (1 invalid + 1 corrected)", len(handler.Calls()))
+		}
+		if artifacts.verdictPuts != 1 || graph.merges != 1 {
+			t.Fatalf("writes = (%d puts, %d merges), want (1, 1)", artifacts.verdictPuts, graph.merges)
+		}
+
+		// Verify 2 attributable ModelCallEvents landed on agent.spend.adjudicator.
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("spend events for task = %d, want 2", len(events))
+		}
+	})
+
+	t.Run("cap exhaustion publishes LoopFailedEvent with max_iterations", func(t *testing.T) {
+		fixture, err := mockmodel.ParseFixture([]byte(`{
+			"roles": [{"name": "adjudicator", "match": {"model": "mock-adj"}}],
+			"scenarios": [{
+				"name": "exhaust",
+				"scripts": [{
+					"role": "adjudicator",
+					"steps": [
+						{
+							"kind": "text",
+							"repeat": true,
+							"content": "I refuse to call a tool.",
+							"usage": {"prompt_tokens": 50, "completion_tokens": 10}
+						}
+					]
+				}]
+			}]
+		}`))
+		if err != nil {
+			t.Fatalf("ParseFixture: %v", err)
+		}
+		handler, err := mockmodel.New(fixture, "exhaust")
+		if err != nil {
+			t.Fatalf("mockmodel.New: %v", err)
+		}
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock-adj": mockmodel.EndpointConfig(srv.URL, "mock-adj"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock-adj"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock-adj"},
+		}
+		tools := persona.NewToolRegistry()
+		j := &journal{}
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), newFakeArtifacts(j), newFakeGraph(j)); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client:  seClient,
+			Models:  models,
+			Decoder: decoder,
+			Tools:   tools,
+			Store:   store,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		id := testIdentity()
+		id.ActionID = "exhaust-1"
+		id.TurnID = "turn-exhaust-1"
+		id.TurnEntityID = "c360.local.runner-world.engine.turn." + id.TurnID
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{
+			Identity: id,
+			Prompt:   "Rook stalls.",
+		})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		if err := runner.ExecuteTask(ctx, &task); err != nil {
+			t.Fatalf("ExecuteTask: %v", err)
+		}
+		if len(handler.Calls()) != persona.AdjudicatorMaxIterations {
+			t.Fatalf("calls = %d, want %d", len(handler.Calls()), persona.AdjudicatorMaxIterations)
+		}
+
+		stream, err := seClient.GetStream(ctx, persona.TaskStream)
+		if err != nil {
+			t.Fatalf("GetStream: %v", err)
+		}
+		cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+			FilterSubject: persona.LoopFailedSubjectPrefix + "*",
+			AckPolicy:     jetstream.AckNonePolicy,
+			DeliverPolicy: jetstream.DeliverAllPolicy,
+		})
+		if err != nil {
+			t.Fatalf("CreateOrUpdateConsumer: %v", err)
+		}
+		batch, err := cons.FetchNoWait(10)
+		if err != nil {
+			t.Fatalf("FetchNoWait: %v", err)
+		}
+		var found *payload.LoopFailedEvent
+		for msg := range batch.Messages() {
+			decoded, decErr := decoder.Decode(msg.Data())
+			if decErr != nil {
+				t.Fatalf("decode loop failed: %v", decErr)
+			}
+			if ev, ok := decoded.Payload().(*payload.LoopFailedEvent); ok && ev.TaskID == task.TaskID {
+				found = ev
+			}
+		}
+		if found == nil {
+			t.Fatal("expected LoopFailedEvent on agent.failed.*, found none")
+		}
+		if found.Reason != persona.FailureReasonMaxIterations || found.Iterations != persona.AdjudicatorMaxIterations {
+			t.Fatalf("LoopFailedEvent = %+v, want reason=%s iterations=%d",
+				found, persona.FailureReasonMaxIterations, persona.AdjudicatorMaxIterations)
+		}
+		if _, err := persona.IdentityFrom(found.Metadata); err != nil {
+			t.Fatalf("LoopFailedEvent missing injected turn identity: %v", err)
+		}
+	})
+
+	t.Run("narrator task cannot dispatch verdict tool outside allowlist", func(t *testing.T) {
+		var mu sync.Mutex
+		dispatched := 0
+		stubExec := &recordingToolExecutor{
+			name: persona.VerdictToolName,
+			onExec: func() {
+				mu.Lock()
+				dispatched++
+				mu.Unlock()
+			},
+		}
+		tools := persona.NewToolRegistry()
+		if err := tools.RegisterExecutor(stubExec); err != nil {
+			t.Fatalf("RegisterExecutor verdict: %v", err)
+		}
+		if err := tools.RegisterExecutor(&recordingToolExecutor{name: persona.NarrationToolName, onExec: func() {}}); err != nil {
+			t.Fatalf("RegisterExecutor narration: %v", err)
+		}
+
+		fixture, err := mockmodel.ParseFixture([]byte(`{
+			"roles": [{"name": "narrator", "match": {"model": "mock-narr"}}],
+			"scenarios": [{
+				"name": "wrong-tool",
+				"scripts": [{
+					"role": "narrator",
+					"steps": [{
+						"kind": "tool_call",
+						"repeat": true,
+						"usage": {"prompt_tokens": 50, "completion_tokens": 10},
+						"tool_calls": [{"name": "submit_verdict", "arguments": {}}]
+					}]
+				}]
+			}]
+		}`))
+		if err != nil {
+			t.Fatalf("ParseFixture: %v", err)
+		}
+		handler, err := mockmodel.New(fixture, "wrong-tool")
+		if err != nil {
+			t.Fatalf("mockmodel.New: %v", err)
+		}
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock-narr": mockmodel.EndpointConfig(srv.URL, "mock-narr"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityNarration: {Preferred: []string{"mock-narr"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock-narr"},
+		}
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client:  seClient,
+			Models:  models,
+			Decoder: decoder,
+			Tools:   tools,
+			Store:   store,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		id := testIdentity()
+		id.ActionID = "allowlist-1"
+		id.TurnID = "turn-allowlist-1"
+		id.TurnEntityID = "c360.local.runner-world.engine.turn." + id.TurnID
+		task, err := persona.Narrator().Task(persona.TaskRequest{
+			Identity: id,
+			Band:     vocabulary.BandAuto,
+			Prompt:   "Narrate the turn.",
+		})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		if err := runner.ExecuteTask(ctx, &task); err != nil {
+			t.Fatalf("ExecuteTask: %v", err)
+		}
+		mu.Lock()
+		gotDispatched := dispatched
+		mu.Unlock()
+		if gotDispatched != 0 {
+			t.Fatalf("verdict tool was dispatched %d times from a narrator task, want 0", gotDispatched)
+		}
+	})
+}
+
+type recordingToolExecutor struct {
+	name   string
+	onExec func()
+}
+
+func (r *recordingToolExecutor) ListTools() []payload.ToolDefinition {
+	return []payload.ToolDefinition{{Name: r.name, Description: "test tool"}}
+}
+
+func (r *recordingToolExecutor) Execute(_ context.Context, call persona.ToolCall) (persona.ToolResult, error) {
+	r.onExec()
+	return persona.ToolResult{CallID: call.ID, Name: call.Name, StopLoop: true}, nil
+}
+
+// spec: runtime-composition / World-scoped persona fragment store
+func TestPersonaStore_RejectsMalformedKVRecordsOnRead(t *testing.T) {
+	ctx := t.Context()
+	seClient := testinfra.Require(t).SEClient
+
+	t.Run("unknown field in KV record is rejected", func(t *testing.T) {
+		store, err := persona.NewStore(seClient, "bad-unknown-world")
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		bucket, err := seClient.CreateKeyValueBucket(ctx, jetstream.KeyValueConfig{Bucket: store.BucketName()})
+		if err != nil {
+			t.Fatalf("CreateKeyValueBucket: %v", err)
+		}
+		if _, err := bucket.Put(ctx, "rogue", []byte(`{"id":"rogue","content":"Voice","roles":["adjudicator"],"model":"gpt-4"}`)); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if _, err := store.ListForRole(ctx, persona.RoleAdjudicator); err == nil {
+			t.Fatal("expected unknown field in KV persona record to fail ListForRole")
+		}
+		if _, err := store.AssembleSystemPrompt(ctx, persona.RoleAdjudicator); err == nil {
+			t.Fatal("expected unknown field in KV persona record to fail AssembleSystemPrompt")
+		}
+	})
+
+	t.Run("role-less KV record is rejected", func(t *testing.T) {
+		store, err := persona.NewStore(seClient, "bad-roleless-world")
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		bucket, err := seClient.CreateKeyValueBucket(ctx, jetstream.KeyValueConfig{Bucket: store.BucketName()})
+		if err != nil {
+			t.Fatalf("CreateKeyValueBucket: %v", err)
+		}
+		if _, err := bucket.Put(ctx, "roleless", []byte(`{"id":"roleless","content":"Global leak","roles":[]}`)); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if _, err := store.ListForRole(ctx, persona.RoleAdjudicator); err == nil {
+			t.Fatal("expected role-less KV persona record to fail ListForRole")
+		}
+	})
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_PreservesGeminiThoughtSignatureAcrossCorrection(t *testing.T) {
+	ctx := t.Context()
+	seClient, decoder, store := setupRunnerInfra(t, "gemini-sig-world")
+
+	var mu sync.Mutex
+	var capturedBodies [][]byte
+	var reqNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		mu.Lock()
+		capturedBodies = append(capturedBodies, raw)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if reqNum.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{
+				"id": "gemini-1",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"content": null,
+						"tool_calls": [{
+							"id": "call-sig-1",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"vibes\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"bad\"}"
+							},
+							"extra_content": {
+								"google": {
+									"thought_signature": "SIG_ROUNDTRIP_TOKEN_123"
+								}
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 90, "completion_tokens": 15, "total_tokens": 105}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"id": "gemini-2",
+			"choices": [{
+				"index": 0,
+				"message": {
+					"role": "assistant",
+					"content": null,
+					"tool_calls": [{
+						"id": "call-sig-2",
+						"type": "function",
+						"function": {
+							"name": "submit_verdict",
+							"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"fixed\"}"
+						}
+					}]
+				},
+				"finish_reason": "tool_calls"
+			}],
+			"usage": {"prompt_tokens": 140, "completion_tokens": 20, "total_tokens": 160}
+		}`))
+	}))
+	defer srv.Close()
+
+	id := uniqueIdentity("gemini-sig")
+	runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+	task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook tests the latch."})
+	if err != nil {
+		t.Fatalf("Task: %v", err)
+	}
+	if err := runner.ExecuteTask(ctx, &task); err != nil {
+		t.Fatalf("ExecuteTask: %v", err)
+	}
+	if artifacts.verdictPuts != 1 {
+		t.Fatalf("verdict puts = %d, want 1", artifacts.verdictPuts)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedBodies) != 2 {
+		t.Fatalf("HTTP requests = %d, want 2", len(capturedBodies))
+	}
+	var second struct {
+		Messages []struct {
+			Role      string `json:"role"`
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				ID           string `json:"id"`
+				ExtraContent struct {
+					Google struct {
+						ThoughtSignature string `json:"thought_signature"`
+					} `json:"google"`
+				} `json:"extra_content"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(capturedBodies[1], &second); err != nil {
+		t.Fatalf("unmarshal second body: %v", err)
+	}
+	foundSigned := false
+	for _, m := range second.Messages {
+		if m.Role == "assistant" && len(m.ToolCalls) == 1 {
+			if m.Content != " " {
+				t.Fatalf("second request assistant content = %q, want single space", m.Content)
+			}
+			if m.ToolCalls[0].ExtraContent.Google.ThoughtSignature == "SIG_ROUNDTRIP_TOKEN_123" {
+				foundSigned = true
+			}
+		}
+	}
+	if !foundSigned {
+		t.Fatalf("second request dropped Gemini thought_signature: %s", string(capturedBodies[1]))
+	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_DiscardsTruncatedToolCallFromCorrectionHistory(t *testing.T) {
+	ctx := t.Context()
+	seClient, decoder, store := setupRunnerInfra(t, "trunc-world")
+
+	var mu sync.Mutex
+	var secondReq modelwire.ChatCompletionRequest
+	var reqNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelwire.ChatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		n := reqNum.Add(1)
+		if n == 2 {
+			mu.Lock()
+			secondReq = req
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{
+				"id": "trunc-1",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"content": "",
+						"tool_calls": [{
+							"id": "call-partial",
+							"type": "function",
+							"function": {"name": "submit_verdict", "arguments": "{\"scalars\":{\"plaus"}
+						}]
+					},
+					"finish_reason": "length"
+				}],
+				"usage": {"prompt_tokens": 80, "completion_tokens": 50, "total_tokens": 130}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"id": "trunc-2",
+			"choices": [{
+				"index": 0,
+				"message": {
+					"role": "assistant",
+					"tool_calls": [{
+						"id": "call-complete",
+						"type": "function",
+						"function": {
+							"name": "submit_verdict",
+							"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"clean\"}"
+						}
+					}]
+				},
+				"finish_reason": "tool_calls"
+			}],
+			"usage": {"prompt_tokens": 90, "completion_tokens": 30, "total_tokens": 120}
+		}`))
+	}))
+	defer srv.Close()
+
+	id := uniqueIdentity("trunc")
+	runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+	task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook opens the gate."})
+	if err != nil {
+		t.Fatalf("Task: %v", err)
+	}
+	if err := runner.ExecuteTask(ctx, &task); err != nil {
+		t.Fatalf("ExecuteTask: %v", err)
+	}
+	if artifacts.verdictPuts != 1 {
+		t.Fatalf("verdict puts = %d, want 1", artifacts.verdictPuts)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, msg := range secondReq.Messages {
+		if len(msg.ToolCalls) > 0 {
+			t.Fatalf("second request message[%d] kept truncated assistant tool_calls without tool result: %+v", i, msg)
+		}
+		if i > 0 && secondReq.Messages[i-1].Role == msg.Role {
+			t.Fatalf("second request has consecutive %q messages at [%d,%d]", msg.Role, i-1, i)
+		}
+	}
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.T) {
+	ctx := t.Context()
+	seClient, decoder, store := setupRunnerInfra(t, "spend-attempt-world")
+
+	t.Run("503 followed by 200 records two ModelCallEvents", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"transient 503"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "retry-ok",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-ok",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("retry-spend")
+		runner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook tries."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		if err := runner.ExecuteTask(ctx, &task); err != nil {
+			t.Fatalf("ExecuteTask: %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("HTTP hits = %d, want 2", hits.Load())
+		}
+
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("spend events = %d, want 2 (1 error + 1 ok)", len(events))
+		}
+		if events[0].Status != "error" || events[0].Attempt != 1 {
+			t.Fatalf("event[0] = %+v, want status=error attempt=1", events[0])
+		}
+		if events[1].Status != "ok" || events[1].Attempt != 2 || events[1].TotalTokens != 120 {
+			t.Fatalf("event[1] = %+v, want status=ok attempt=2 total_tokens=120", events[1])
+		}
+	})
+
+	t.Run("isolated spend-subject refusal blocks tool and recovers on redelivery without second HTTP call", func(t *testing.T) {
+		// Temporarily remove agent.spend.* from AGENT stream subjects so spend
+		// publication fails while agent.task.* and agent.failed.* stay valid.
+		js, err := seClient.JetStream()
+		if err != nil {
+			t.Fatalf("JetStream: %v", err)
+		}
+		stream, err := seClient.GetStream(ctx, persona.TaskStream)
+		if err != nil {
+			t.Fatalf("GetStream: %v", err)
+		}
+		origCfg := stream.CachedInfo().Config
+		noSpendCfg := origCfg
+		noSpendCfg.Subjects = []string{"agent.task.*", "agent.failed.*"}
+		if _, err := js.UpdateStream(ctx, noSpendCfg); err != nil {
+			t.Fatalf("update stream without spend subject: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = js.UpdateStream(context.Background(), origCfg)
+		})
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "paid-once",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-paid-once",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"paid once\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 200, "completion_tokens": 40, "total_tokens": 240}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("spend-outage")
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock-adj": mockmodel.EndpointConfig(srv.URL, "mock-adj"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock-adj"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock-adj"},
+		}
+		j := &journal{}
+		artifacts := newFakeArtifacts(j)
+		fakeG := newFakeGraph(j)
+		seedTurnEntity(fakeG, id.TurnEntityID)
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, fakeG); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		var failClientFactory atomic.Bool
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				if failClientFactory.Load() {
+					return nil, errors.New("replay must not call ModelClientFactory")
+				}
+				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook opens the vault."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		encoded, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "test"))
+		if err != nil {
+			t.Fatalf("marshal task: %v", err)
+		}
+
+		// Delivery 1: spend subject refused -> must return error (nak) and NOT execute terminal tool.
+		if err := runner.HandleTask(ctx, encoded); err == nil {
+			t.Fatal("expected HandleTask to fail when agent.spend.* is refused")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("HTTP hits after delivery 1 = %d, want 1", hits.Load())
+		}
+		if artifacts.verdictPuts != 0 {
+			t.Fatalf("verdict puts after spend refusal = %d, want 0", artifacts.verdictPuts)
+		}
+
+		// Restore agent.spend.* and redeliver on the same runner with a failing
+		// ModelClientFactory: buffered spend must flush before provider setup and
+		// the buffered response must replay without calling ModelClientFactory or
+		// repeating the paid HTTP request.
+		if _, err := js.UpdateStream(ctx, origCfg); err != nil {
+			t.Fatalf("restore stream subjects: %v", err)
+		}
+		failClientFactory.Store(true)
+		if err := runner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("same-runner HandleTask redelivery after spend restored: %v", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("HTTP hits after redelivery = %d, want 1 (must not repeat paid request)", hits.Load())
+		}
+		if artifacts.verdictPuts != 1 {
+			t.Fatalf("verdict puts after recovery = %d, want 1", artifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 1 || events[0].TotalTokens != 240 {
+			t.Fatalf("recovered spend events = %+v, want 1 event with 240 total tokens", events)
+		}
+	})
+
+	t.Run("repeated physical delivery and tool-network retry record distinct spend events", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "repeat-call",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-repeat",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 60, "completion_tokens": 15, "total_tokens": 75}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("repeat-ack-loss")
+		runner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook opens the door."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		encoded, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "test"))
+		if err != nil {
+			t.Fatalf("marshal task: %v", err)
+		}
+
+		// Simulate lost final ack: same encoded task delivered twice (same runner + fresh runner) -> three physical HTTP calls.
+		if err := runner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("delivery 1: %v", err)
+		}
+		if err := runner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("delivery 2: %v", err)
+		}
+		freshRunner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		if err := freshRunner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("delivery 3 (fresh runner): %v", err)
+		}
+		if hits.Load() != 3 {
+			t.Fatalf("HTTP hits = %d, want 3", hits.Load())
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 3 {
+			t.Fatalf("HTTP hits=%d spend records=%d, want 3 distinct spend records", hits.Load(), len(events))
+		}
+
+		// Simulate terminal-tool ToolErrorNetwork forcing a redelivery -> two physical HTTP calls.
+		netID := uniqueIdentity("tool-net-retry")
+		netRunner, netArtifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, netID.TurnEntityID)
+		netArtifacts.verdictErr = errors.New("objectstore temporarily unavailable")
+		netTask, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: netID, Prompt: "Rook pushes."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		netEncoded, err := json.Marshal(message.NewBaseMessage(netTask.Schema(), &netTask, "test"))
+		if err != nil {
+			t.Fatalf("marshal netTask: %v", err)
+		}
+		if err := netRunner.HandleTask(ctx, netEncoded); err == nil {
+			t.Fatal("expected ToolErrorNetwork to return error for redelivery")
+		}
+		netArtifacts.verdictErr = nil
+		if err := netRunner.HandleTask(ctx, netEncoded); err != nil {
+			t.Fatalf("redelivery after ObjectStore recovery: %v", err)
+		}
+		netEvents := readSpendEventsForTask(t, ctx, seClient, decoder, netTask.TaskID)
+		if len(netEvents) != 2 {
+			t.Fatalf("tool-network retry spend records = %d, want 2", len(netEvents))
+		}
+	})
+
+	t.Run("parent cancellation after observed HTTP attempt retains spend across fresh runner", func(t *testing.T) {
+		parentCtx, cancelParent := context.WithCancel(ctx)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"503 before shutdown"}}`))
+				cancelParent()
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "after-restart",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-after-restart",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"recovered\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 70, "completion_tokens": 14, "total_tokens": 84}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("cancel-after-503")
+		runner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook leaps."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		encoded, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "test"))
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		if err := runner.HandleTask(parentCtx, encoded); !errors.Is(err, context.Canceled) {
+			t.Fatalf("HandleTask err = %v, want context.Canceled", err)
+		}
+		// Fresh runner picks up redelivery on a live context.
+		freshRunner, freshArtifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		if err := freshRunner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("fresh runner HandleTask: %v", err)
+		}
+		if freshArtifacts.verdictPuts != 1 {
+			t.Fatalf("verdict puts = %d, want 1", freshArtifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("spend events = %d, want 2 (canceled 503 attempt + recovered 200 attempt)", len(events))
+		}
+		if events[0].Status != "error" || events[1].Status != "ok" {
+			t.Fatalf("statuses = [%s, %s], want [error, ok]", events[0].Status, events[1].Status)
+		}
+	})
+
+	t.Run("malformed, omitted, and valid provider usage all dispatch once and sanitize invalid counters", func(t *testing.T) {
+		usageCases := []struct {
+			name        string
+			usageJSON   string
+			wantStatus  string
+			wantTokens  int
+			wantDiagErr bool
+		}{
+			{
+				name:        "negative-total",
+				usageJSON:   `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":-1}`,
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:        "string-total",
+				usageJSON:   `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":"bad"}`,
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:        "null-total-field",
+				usageJSON:   `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":null}`,
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:        "overflow-total",
+				usageJSON:   fmt.Sprintf(`,"usage":{"prompt_tokens":%d,"completion_tokens":1,"total_tokens":1}`, math.MaxInt),
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:        "oversized-string-total",
+				usageJSON:   `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":"` + strings.Repeat("a", 1100*1024) + `"}`,
+				wantStatus:  "usage_invalid",
+				wantTokens:  0,
+				wantDiagErr: true,
+			},
+			{
+				name:       "omitted-usage",
+				usageJSON:  ``,
+				wantStatus: "ok",
+				wantTokens: 0,
+			},
+			{
+				name:       "valid-usage",
+				usageJSON:  `,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}`,
+				wantStatus: "ok",
+				wantTokens: 120,
+			},
+		}
+
+		for _, tc := range usageCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if hits.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"error":{"message":"transient 503"}}`))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{
+						"id": "usage-case",
+						"choices": [{
+							"index": 0,
+							"message": {
+								"role": "assistant",
+								"tool_calls": [{
+									"id": "call-usage",
+									"type": "function",
+									"function": {
+										"name": "submit_verdict",
+										"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+									}
+								}]
+							},
+							"finish_reason": "tool_calls"
+						}]` + tc.usageJSON + `}`))
+				}))
+				defer srv.Close()
+
+				id := uniqueIdentity("usage-" + tc.name)
+				runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+				task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook checks."})
+				if err != nil {
+					t.Fatalf("Task: %v", err)
+				}
+				if err := runner.ExecuteTask(ctx, &task); err != nil {
+					t.Fatalf("ExecuteTask: %v", err)
+				}
+				if artifacts.verdictPuts != 1 {
+					t.Fatalf("verdict puts = %d, want 1", artifacts.verdictPuts)
+				}
+				events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+				if len(events) != 2 {
+					t.Fatalf("spend events = %d, want 2 (1 error + 1 %s)", len(events), tc.wantStatus)
+				}
+				if events[0].Status != "error" {
+					t.Fatalf("event[0].Status = %q, want error", events[0].Status)
+				}
+				if events[1].Status != tc.wantStatus || events[1].TotalTokens != tc.wantTokens {
+					t.Fatalf("event[1] = %+v, want status=%s total_tokens=%d", events[1], tc.wantStatus, tc.wantTokens)
+				}
+				if tc.wantDiagErr && (events[1].Error == "" || len(events[1].Error) > 256 || events[1].PromptTokens != 0 || events[1].CompletionTokens != 0) {
+					t.Fatalf("event[1] = %+v, want bounded non-empty diagnostic error (<=256 bytes) and zeroed token counts", events[1])
+				}
+			})
+		}
+	})
+
+	t.Run("oversized 1100 KiB HTTP 503 followed by 200 publishes two bounded spends and dispatches one verdict", func(t *testing.T) {
+		var hits atomic.Int32
+		hugeErrBody := `{"error":{"message":"` + strings.Repeat("E", 1100*1024) + `"}}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if hits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(hugeErrBody))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "after-huge-503",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-after-huge-503",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 90, "completion_tokens": 15, "total_tokens": 105}
+			}`))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("huge-503-retry")
+		runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook acts."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		if err := runner.ExecuteTask(ctx, &task); err != nil {
+			t.Fatalf("ExecuteTask failed on oversized 503 retry: %v", err)
+		}
+		if hits.Load() != 2 || artifacts.verdictPuts != 1 {
+			t.Fatalf("hits=%d verdicts=%d, want 2 and 1", hits.Load(), artifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 2 {
+			t.Fatalf("spend events = %d, want 2", len(events))
+		}
+		if events[0].Status != "error" || events[0].Attempt != 1 || events[0].Error == "" || len(events[0].Error) > 256 {
+			t.Fatalf("event[0] = %+v, want bounded error attempt=1 (<=256 bytes)", events[0])
+		}
+		if events[1].Status != "ok" || events[1].Attempt != 2 || events[1].TotalTokens != 105 {
+			t.Fatalf("event[1] = %+v, want ok attempt=2 total_tokens=105", events[1])
+		}
+	})
+
+	t.Run("terminal 1100 KiB HTTP 400 publishes bounded spend and LoopFailedEvent and acks delivery", func(t *testing.T) {
+		var hits atomic.Int32
+		huge400 := `{"error":{"message":"` + strings.Repeat("B", 1100*1024) + `"}}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(huge400))
+		}))
+		defer srv.Close()
+
+		id := uniqueIdentity("huge-400-term")
+		runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook acts."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		encoded, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "test"))
+		if err != nil {
+			t.Fatalf("marshal task: %v", err)
+		}
+		if err := runner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("HandleTask on terminal 1100 KiB HTTP 400 = %v, want nil (Ack)", err)
+		}
+		if hits.Load() != 1 || artifacts.verdictPuts != 0 {
+			t.Fatalf("hits=%d verdicts=%d, want 1 and 0", hits.Load(), artifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(events) != 1 || events[0].Status != "error" || events[0].Error == "" || len(events[0].Error) > 256 {
+			t.Fatalf("spend events = %+v, want 1 bounded error spend (<=256 bytes)", events)
+		}
+
+		stream, err := seClient.GetStream(ctx, persona.TaskStream)
+		if err != nil {
+			t.Fatalf("GetStream: %v", err)
+		}
+		cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+			FilterSubject: persona.LoopFailedSubjectPrefix + "*",
+			AckPolicy:     jetstream.AckNonePolicy,
+			DeliverPolicy: jetstream.DeliverAllPolicy,
+		})
+		if err != nil {
+			t.Fatalf("CreateOrUpdateConsumer: %v", err)
+		}
+		var failedEv *payload.LoopFailedEvent
+		for {
+			batch, err := cons.FetchNoWait(100)
+			if err != nil {
+				t.Fatalf("FetchNoWait: %v", err)
+			}
+			n := 0
+			for msg := range batch.Messages() {
+				n++
+				dec, decErr := decoder.Decode(msg.Data())
+				if decErr != nil {
+					t.Fatalf("decode failed event: %v", decErr)
+				}
+				if ev, ok := dec.Payload().(*payload.LoopFailedEvent); ok && ev.TaskID == task.TaskID {
+					failedEv = ev
+				}
+			}
+			if n == 0 {
+				break
+			}
+		}
+		if failedEv == nil {
+			t.Fatalf("expected LoopFailedEvent for task %s, found none", task.TaskID)
+		}
+		if failedEv.Reason != persona.FailureReasonModelError || failedEv.Error == "" || len(failedEv.Error) > 256 {
+			t.Fatalf("LoopFailedEvent = %+v, want reason=%s with bounded error (<=256 bytes)",
+				failedEv, persona.FailureReasonModelError)
+		}
+	})
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_PendingSlotAdmissionCapAndTaskDigestBinding(t *testing.T) {
+	ctx := t.Context()
+	seClient, decoder, store := setupRunnerInfra(t, "cap-bind-world")
+	if err := store.Upsert(ctx, &persona.Record{
+		ID: "cap-bind-world/narr", Category: 100, Priority: 10, Roles: []string{"narrator"}, Content: "Narrate.",
+	}); err != nil {
+		t.Fatalf("Upsert narrator: %v", err)
+	}
+
+	js, err := seClient.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	stream, err := seClient.GetStream(ctx, persona.TaskStream)
+	if err != nil {
+		t.Fatalf("GetStream: %v", err)
+	}
+	origCfg := stream.CachedInfo().Config
+	setSpendEnabled := func(enabled bool) {
+		cfg := origCfg
+		if !enabled {
+			cfg.Subjects = []string{"agent.task.*", "agent.failed.*"}
+		}
+		if _, err := js.UpdateStream(ctx, cfg); err != nil {
+			t.Fatalf("UpdateStream(enabled=%v): %v", enabled, err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = js.UpdateStream(context.Background(), origCfg)
+	})
+
+	t.Run("fixed pending slot cap refuses new tasks including overlapping last-slot admissions and recovers capacity on drain", func(t *testing.T) {
+		var hits atomic.Int32
+		gateEntered := make(chan struct{}, 1)
+		gateRelease := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := hits.Add(1)
+			if n == 2 {
+				select {
+				case gateEntered <- struct{}{}:
+				default:
+				}
+				<-gateRelease
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "cap-resp",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-cap",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"cap ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}
+			}`))
+		}))
+		defer srv.Close()
+
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock-adj": mockmodel.EndpointConfig(srv.URL, "mock-adj"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock-adj"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock-adj"},
+		}
+		j := &journal{}
+		artifacts := newFakeArtifacts(j)
+		fakeG := newFakeGraph(j)
+		ids := []persona.Identity{uniqueIdentity("cap-1"), uniqueIdentity("cap-2"), uniqueIdentity("cap-3")}
+		for _, id := range ids {
+			seedTurnEntity(fakeG, id.TurnEntityID)
+		}
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, fakeG); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			MaxPendingTurns: 2,
+			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		tasks := make([]payload.TaskMessage, len(ids))
+		for i, id := range ids {
+			tk, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook acts."})
+			if err != nil {
+				t.Fatalf("Task %d: %v", i, err)
+			}
+			tasks[i] = tk
+		}
+
+		// Refuse spend: task 1 occupies slot 1/2.
+		setSpendEnabled(false)
+		if err := runner.ExecuteTask(ctx, &tasks[0]); err == nil {
+			t.Fatal("expected task 1 to fail on spend refusal")
+		}
+
+		// Task 2 enters slot 2/2 and pauses in-flight; concurrent task 3 MUST be
+		// refused BEFORE inference (0 HTTP calls) with ErrPendingCapacityFull.
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runner.ExecuteTask(ctx, &tasks[1])
+		}()
+		<-gateEntered
+		if err := runner.ExecuteTask(ctx, &tasks[2]); !errors.Is(err, persona.ErrPendingCapacityFull) {
+			t.Fatalf("overlapping task 3 err = %v, want ErrPendingCapacityFull", err)
+		}
+		close(gateRelease)
+		if err := <-errCh; err == nil {
+			t.Fatal("expected task 2 to fail on spend refusal")
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("HTTP hits at capacity = %d, want 2 (refused task 3 must make 0 calls)", hits.Load())
+		}
+
+		// Restore spend, drain retained task 1 at capacity (0 extra HTTP calls), then admit task 3!
+		setSpendEnabled(true)
+		if err := runner.ExecuteTask(ctx, &tasks[0]); err != nil {
+			t.Fatalf("drain task 1 at capacity: %v", err)
+		}
+		if hits.Load() != 2 || artifacts.verdictPuts != 1 {
+			t.Fatalf("after drain task 1: hits=%d puts=%d, want 2 and 1", hits.Load(), artifacts.verdictPuts)
+		}
+		if err := runner.ExecuteTask(ctx, &tasks[2]); err != nil {
+			t.Fatalf("task 3 after slot freed: %v", err)
+		}
+		if hits.Load() != 3 || artifacts.verdictPuts != 2 {
+			t.Fatalf("after task 3: hits=%d puts=%d, want 3 and 2", hits.Load(), artifacts.verdictPuts)
+		}
+		// Drain task 2 as well so zero slots remain.
+		if err := runner.ExecuteTask(ctx, &tasks[1]); err != nil {
+			t.Fatalf("drain task 2: %v", err)
+		}
+		if hits.Load() != 3 || artifacts.verdictPuts != 3 {
+			t.Fatalf("after drain task 2: hits=%d puts=%d, want 3 and 3", hits.Load(), artifacts.verdictPuts)
+		}
+	})
+
+	t.Run("conflicting metadata or alternate valid role delivery is termed while exact redelivery completes once", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id": "bound-resp",
+				"choices": [{
+					"index": 0,
+					"message": {
+						"role": "assistant",
+						"tool_calls": [{
+							"id": "call-bound",
+							"type": "function",
+							"function": {
+								"name": "submit_verdict",
+								"arguments": "{\"scalars\":{\"plausibility\":\"certain\",\"risk\":\"none\",\"consequence\":\"none\",\"requires_roll\":false},\"bands\":{\"auto\":[]},\"rationale\":\"bound ok\"}"
+							}
+						}]
+					},
+					"finish_reason": "tool_calls"
+				}],
+				"usage": {"prompt_tokens": 80, "completion_tokens": 15, "total_tokens": 95}
+			}`))
+		}))
+		defer srv.Close()
+
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock": mockmodel.EndpointConfig(srv.URL, "mock"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock"}, RequiresTools: true},
+				persona.CapabilityNarration:    {Preferred: []string{"mock"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock"},
+		}
+		origID := uniqueIdentity("bind-orig")
+		altID := uniqueIdentity("bind-alt")
+		j := &journal{}
+		artifacts := newFakeArtifacts(j)
+		fakeG := newFakeGraph(j)
+		seedTurnEntity(fakeG, origID.TurnEntityID)
+		seedTurnEntity(fakeG, altID.TurnEntityID)
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, fakeG); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		origTask, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: origID, Prompt: "Rook opens the gate."})
+		if err != nil {
+			t.Fatalf("origTask: %v", err)
+		}
+		// Buffer origTask during spend outage.
+		setSpendEnabled(false)
+		if err := runner.ExecuteTask(ctx, &origTask); err == nil {
+			t.Fatal("expected origTask to fail during spend outage")
+		}
+		setSpendEnabled(true)
+
+		// Conflict 1: same TaskID, valid adjudicator role, different turn/entity metadata -> Term, zero side effects.
+		altMetaTask, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: altID, Prompt: "Rook opens the gate."})
+		if err != nil {
+			t.Fatalf("altMetaTask: %v", err)
+		}
+		altMetaTask.TaskID = origTask.TaskID
+		err = runner.ExecuteTask(ctx, &altMetaTask)
+		var permErr *natsclient.PermanentDeliveryError
+		if !errors.As(err, &permErr) {
+			t.Fatalf("conflicting metadata err = %v, want PermanentDeliveryError", err)
+		}
+
+		// Conflict 2: same TaskID, valid alternate narrator role/tool pair -> Term, zero side effects.
+		altRoleTask, err := persona.Narrator().Task(persona.TaskRequest{
+			Identity: origID, Band: vocabulary.BandAuto, Prompt: "Rook opens the gate.",
+		})
+		if err != nil {
+			t.Fatalf("altRoleTask: %v", err)
+		}
+		altRoleTask.TaskID = origTask.TaskID
+		err = runner.ExecuteTask(ctx, &altRoleTask)
+		if !errors.As(err, &permErr) {
+			t.Fatalf("conflicting role/tool err = %v, want PermanentDeliveryError", err)
+		}
+
+		if hits.Load() != 1 || artifacts.verdictPuts != 0 || artifacts.narrationPuts != 0 {
+			t.Fatalf("conflicts caused side effects: hits=%d verdicts=%d narrations=%d",
+				hits.Load(), artifacts.verdictPuts, artifacts.narrationPuts)
+		}
+		if events := readSpendEventsForTask(t, ctx, seClient, decoder, origTask.TaskID); len(events) != 0 {
+			t.Fatalf("conflicts flushed %d spend events, want 0", len(events))
+		}
+
+		// Exact redelivery completes once for the original turn with 0 extra HTTP calls.
+		if err := runner.ExecuteTask(ctx, &origTask); err != nil {
+			t.Fatalf("exact redelivery failed: %v", err)
+		}
+		if hits.Load() != 1 || artifacts.verdictPuts != 1 {
+			t.Fatalf("after exact redelivery: hits=%d verdicts=%d, want 1 and 1", hits.Load(), artifacts.verdictPuts)
+		}
+		events := readSpendEventsForTask(t, ctx, seClient, decoder, origTask.TaskID)
+		if len(events) != 1 || events[0].Role != string(persona.RoleAdjudicator) || events[0].TurnID != origID.TurnID {
+			t.Fatalf("recovered spend = %+v, want 1 adjudicator spend for turn %s", events, origID.TurnID)
+		}
+	})
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_AppliesTimeoutPerModelCallAndRedeliversOnParentCancel(t *testing.T) {
+	ctx := t.Context()
+	seClient, decoder, store := setupRunnerInfra(t, "timeout-world")
+
+	models := &model.Registry{
+		Endpoints: map[string]*model.EndpointConfig{
+			"mock-adj": {Provider: "openai", URL: "http://127.0.0.1:1/v1", Model: "mock-adj", SupportsTools: true},
+		},
+		Capabilities: map[string]*model.CapabilityConfig{
+			persona.CapabilityAdjudication: {Preferred: []string{"mock-adj"}, RequiresTools: true},
+		},
+		Defaults: model.DefaultsConfig{Model: "mock-adj"},
+	}
+
+	t.Run("two consecutive 60ms calls succeed under 90ms per-call timeout", func(t *testing.T) {
+		var calls atomic.Int32
+		fakeClient := chatClientFunc(func(callCtx context.Context, _ modelwire.ChatCompletionRequest) (*modelwire.ChatCompletionResponse, error) {
+			n := calls.Add(1)
+			select {
+			case <-time.After(60 * time.Millisecond):
+			case <-callCtx.Done():
+				return nil, callCtx.Err()
+			}
+			args := `{"scalars":{"plausibility":"vibes","risk":"none","consequence":"none","requires_roll":false},"bands":{"auto":[]},"rationale":"bad"}`
+			if n == 2 {
+				args = `{"scalars":{"plausibility":"certain","risk":"none","consequence":"none","requires_roll":false},"bands":{"auto":[]},"rationale":"ok"}`
+			}
+			return &modelwire.ChatCompletionResponse{
+				Choices: []modelwire.Choice{{
+					Message: &modelwire.Message{
+						Role: "assistant",
+						ToolCalls: []modelwire.ToolCall{{
+							ID:       "tc",
+							Type:     "function",
+							Function: modelwire.Function{Name: persona.VerdictToolName, Arguments: args},
+						}},
+					},
+					FinishReason: "tool_calls",
+				}},
+			}, nil
+		})
+
+		id := uniqueIdentity("per-call-ok")
+		j := &journal{}
+		artifacts := newFakeArtifacts(j)
+		fakeG := newFakeGraph(j)
+		seedTurnEntity(fakeG, id.TurnEntityID)
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, fakeG); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			ModelClientFactory: func(*model.ResolvedEndpoint, *model.EndpointConfig) (persona.ChatClient, error) {
+				return fakeClient, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook acts."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		task.Timeout = "90ms"
+		if err := runner.ExecuteTask(ctx, &task); err != nil {
+			t.Fatalf("ExecuteTask: %v", err)
+		}
+		if calls.Load() != 2 || artifacts.verdictPuts != 1 {
+			t.Fatalf("calls=%d puts=%d, want 2 and 1", calls.Load(), artifacts.verdictPuts)
+		}
+	})
+
+	t.Run("parent cancellation returns error for redelivery without LoopFailedEvent", func(t *testing.T) {
+		parentCtx, cancelParent := context.WithCancel(ctx)
+		fakeClient := chatClientFunc(func(callCtx context.Context, _ modelwire.ChatCompletionRequest) (*modelwire.ChatCompletionResponse, error) {
+			cancelParent()
+			<-callCtx.Done()
+			return nil, callCtx.Err()
+		})
+		j := &journal{}
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), newFakeArtifacts(j), newFakeGraph(j)); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			ModelClientFactory: func(*model.ResolvedEndpoint, *model.EndpointConfig) (persona.ChatClient, error) {
+				return fakeClient, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		id := uniqueIdentity("parent-cancel")
+		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook acts."})
+		if err != nil {
+			t.Fatalf("Task: %v", err)
+		}
+		task.Timeout = "5s"
+		err = runner.ExecuteTask(parentCtx, &task)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ExecuteTask err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_EnforcesSingleRoleToolBoundaryOnDecodedDelivery(t *testing.T) {
+	ctx := t.Context()
+	seClient, decoder, store := setupRunnerInfra(t, "boundary-world")
+
+	var providerHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		providerHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	runner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, testIdentity().TurnEntityID)
+	verdictDef := persona.Adjudicator().Tool
+	narrationDef := persona.Narrator().Tool
+	budget := 2
+
+	cases := []struct {
+		name string
+		task payload.TaskMessage
+	}{
+		{
+			name: "zero tools",
+			task: payload.TaskMessage{
+				TaskID: "bad-zero", Role: string(persona.RoleAdjudicator), Model: persona.CapabilityAdjudication,
+				Prompt: "hi", Tools: nil, MaxIterations: &budget,
+			},
+		},
+		{
+			name: "multiple registered tools",
+			task: payload.TaskMessage{
+				TaskID: "bad-multi", Role: string(persona.RoleAdjudicator), Model: persona.CapabilityAdjudication,
+				Prompt: "hi", Tools: []payload.ToolDefinition{verdictDef, narrationDef}, MaxIterations: &budget,
+			},
+		},
+		{
+			name: "wrong-role tool",
+			task: payload.TaskMessage{
+				TaskID: "bad-role", Role: string(persona.RoleNarrator), Model: persona.CapabilityNarration,
+				Prompt: "hi", Tools: []payload.ToolDefinition{verdictDef}, MaxIterations: &budget,
+			},
+		},
+		{
+			name: "mismatched tool_choice",
+			task: payload.TaskMessage{
+				TaskID: "bad-choice", Role: string(persona.RoleAdjudicator), Model: persona.CapabilityAdjudication,
+				Prompt: "hi", Tools: []payload.ToolDefinition{verdictDef},
+				ToolChoice:    &payload.ToolChoice{Mode: "function", FunctionName: persona.NarrationToolName},
+				MaxIterations: &budget,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Build a raw wire envelope directly so invalid payloads reach
+			// HandleTask's decode + boundary-validation path as an untrusted
+			// NATS message would.
+			payloadJSON, err := json.Marshal(&tc.task)
+			if err != nil {
+				t.Fatalf("marshal payload: %v", err)
+			}
+			env := map[string]any{
+				"id":      "msg-" + tc.task.TaskID,
+				"type":    map[string]any{"domain": payload.Domain, "category": payload.CategoryPersonaTask, "version": payload.SchemaVersion},
+				"payload": json.RawMessage(payloadJSON),
+				"meta":    map[string]any{"created_at": time.Now().UnixMilli(), "received_at": time.Now().UnixMilli(), "source": "test"},
+			}
+			raw, err := json.Marshal(env)
+			if err != nil {
+				t.Fatalf("marshal envelope: %v", err)
+			}
+			err = runner.HandleTask(ctx, raw)
+			var permErr *natsclient.PermanentDeliveryError
+			if !errors.As(err, &permErr) {
+				t.Fatalf("HandleTask err = %v, want PermanentDeliveryError", err)
+			}
+		})
+	}
+	if providerHits.Load() != 0 {
+		t.Fatalf("provider received %d calls for invalid tasks, want 0", providerHits.Load())
+	}
+}
+
+type chatClientFunc func(context.Context, modelwire.ChatCompletionRequest) (*modelwire.ChatCompletionResponse, error)
+
+func (f chatClientFunc) ChatCompletion(ctx context.Context, req modelwire.ChatCompletionRequest) (*modelwire.ChatCompletionResponse, error) {
+	return f(ctx, req)
+}
+
+func setupRunnerInfra(t *testing.T, worldNS string) (*natsclient.Client, *message.Decoder, *persona.Store) {
+	t.Helper()
+	ctx := t.Context()
+	seClient := testinfra.Require(t).SEClient
+	if _, err := seClient.EnsureStream(ctx, jetstream.StreamConfig{
+		Name:      persona.TaskStream,
+		Subjects:  persona.AgentStreamSubjects(),
+		Storage:   jetstream.MemoryStorage,
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    time.Hour,
+		MaxBytes:  16 << 20,
+		Discard:   jetstream.DiscardOld,
+	}); err != nil {
+		t.Fatalf("EnsureStream AGENT: %v", err)
+	}
+	reg := payloadregistry.New()
+	if err := payload.RegisterAllPayloads(reg); err != nil {
+		t.Fatalf("RegisterAllPayloads: %v", err)
+	}
+	store, err := persona.NewStore(seClient, worldNS)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Upsert(ctx, &persona.Record{
+		ID: worldNS + "/adj", Category: 100, Priority: 10, Roles: []string{"adjudicator"}, Content: "Judge fairly.",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	return seClient, message.NewDecoder(reg), store
+}
+
+func newTestAdjudicatorRunner(
+	t *testing.T,
+	seClient *natsclient.Client,
+	decoder *message.Decoder,
+	store *persona.Store,
+	serverURL string,
+	turnEntityID string,
+) (*persona.Runner, *fakeArtifacts, *fakeGraph) {
+	t.Helper()
+	models := &model.Registry{
+		Endpoints: map[string]*model.EndpointConfig{
+			"mock-adj": mockmodel.EndpointConfig(serverURL, "mock-adj"),
+		},
+		Capabilities: map[string]*model.CapabilityConfig{
+			persona.CapabilityAdjudication: {Preferred: []string{"mock-adj"}, RequiresTools: true},
+			persona.CapabilityNarration:    {Preferred: []string{"mock-adj"}, RequiresTools: true},
+		},
+		Defaults: model.DefaultsConfig{Model: "mock-adj"},
+	}
+	j := &journal{}
+	artifacts := newFakeArtifacts(j)
+	fakeG := newFakeGraph(j)
+	seedTurnEntity(fakeG, turnEntityID)
+	tools := persona.NewToolRegistry()
+	if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, fakeG); err != nil {
+		t.Fatalf("RegisterTools: %v", err)
+	}
+	runner, err := persona.NewRunner(persona.RunnerConfig{
+		Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+		ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+			return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	return runner, artifacts, fakeG
+}
+
+func seedTurnEntity(g *fakeGraph, entityID string) {
+	g.entities[entityID] = &graph.EntityState{
+		ID:          entityID,
+		MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: "v1"},
+	}
+}
+
+func uniqueIdentity(suffix string) persona.Identity {
+	id := testIdentity()
+	id.ActionID = suffix
+	id.TurnID = "turn-" + suffix
+	id.TurnEntityID = "c360.local.runner-world.engine.turn." + id.TurnID
+	return id
+}
+
+func readSpendEventsForTask(
+	t *testing.T,
+	ctx context.Context,
+	seClient *natsclient.Client,
+	decoder *message.Decoder,
+	taskID string,
+) []*payload.ModelCallEvent {
+	t.Helper()
+	stream, err := seClient.GetStream(ctx, persona.TaskStream)
+	if err != nil {
+		t.Fatalf("GetStream: %v", err)
+	}
+	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		FilterSubject: persona.SpendSubjectPrefix + "adjudicator",
+		AckPolicy:     jetstream.AckNonePolicy,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	if err != nil {
+		t.Fatalf("CreateOrUpdateConsumer: %v", err)
+	}
+	var out []*payload.ModelCallEvent
+	for {
+		batch, err := cons.FetchNoWait(100)
+		if err != nil {
+			t.Fatalf("FetchNoWait: %v", err)
+		}
+		n := 0
+		for msg := range batch.Messages() {
+			n++
+			decoded, decErr := decoder.Decode(msg.Data())
+			if decErr != nil {
+				t.Fatalf("decode spend: %v", decErr)
+			}
+			if ev, ok := decoded.Payload().(*payload.ModelCallEvent); ok && ev.TaskID == taskID {
+				out = append(out, ev)
+			}
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return out
+}

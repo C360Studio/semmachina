@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/stage"
 	"github.com/c360studio/semmachina/internal/testinfra"
@@ -77,7 +77,7 @@ func TestSpawner_AckLostAfterStoreAndRedeliveryProducesOneTask(t *testing.T) {
 			t.Fatalf("read AGENT sequence %d: %v", seq, getErr)
 		}
 		var envelope struct {
-			Payload agentic.TaskMessage `json:"payload"`
+			Payload payload.TaskMessage `json:"payload"`
 		}
 		if json.Unmarshal(raw.Data, &envelope) == nil && envelope.Payload.TaskID == wantTaskID {
 			stored++
@@ -107,7 +107,7 @@ func TestSpawner_AckLostAfterStoreAndRedeliveryProducesOneTask(t *testing.T) {
 	delivered := 0
 	for msg := range batch.Messages() {
 		var envelope struct {
-			Payload agentic.TaskMessage `json:"payload"`
+			Payload payload.TaskMessage `json:"payload"`
 		}
 		if json.Unmarshal(msg.Data(), &envelope) == nil && envelope.Payload.TaskID == wantTaskID {
 			delivered++

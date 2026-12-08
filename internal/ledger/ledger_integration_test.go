@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/c360studio/semengine/message"
-	"github.com/c360studio/semstreams/agentic"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/campaign"
@@ -213,7 +212,7 @@ func (w *archiveWorld) createEntity(t *testing.T, id string, facts map[string]an
 func (w *archiveWorld) buildStages(t *testing.T, instantiation campaign.Instantiation) {
 	t.Helper()
 	var err error
-	if w.verdictTool, err = persona.NewVerdictExecutor(w.content, w.graph); err != nil {
+	if w.verdictTool, err = persona.NewVerdictExecutor(persona.DefaultVerdictContract(), w.content, w.graph); err != nil {
 		t.Fatalf("NewVerdictExecutor: %v", err)
 	}
 	if w.narrationTool, err = persona.NewNarrationExecutor(w.content, w.graph); err != nil {
@@ -345,7 +344,7 @@ func (w *archiveWorld) resolvedTurn(t *testing.T, actionID string, verdict map[s
 	// Adjudication: the real terminal tool, a scripted exit.
 	w.advance(t, turnID, entityID, vocabulary.PhaseInterpreting)
 	w.advance(t, turnID, entityID, vocabulary.PhaseAdjudicating)
-	w.execute(t, w.verdictTool, agentic.ToolCall{
+	w.execute(t, w.verdictTool, persona.ToolCall{
 		ID: "call-" + actionID, Name: persona.VerdictToolName,
 		Arguments: verdict, Metadata: w.metadata(turnID, entityID, actionID, ""),
 	})
@@ -368,7 +367,7 @@ func (w *archiveWorld) resolvedTurn(t *testing.T, actionID string, verdict map[s
 	band := w.bandOf(t, entityID, rolls)
 	w.advance(t, turnID, entityID, vocabulary.PhaseCompanion)
 	w.advance(t, turnID, entityID, vocabulary.PhaseNarrating)
-	w.execute(t, w.narrationTool, agentic.ToolCall{
+	w.execute(t, w.narrationTool, persona.ToolCall{
 		ID: "call-" + actionID, Name: persona.NarrationToolName,
 		Arguments: map[string]any{"prose": "Rook shoulders the gate open and the hinges scream."},
 		Metadata:  w.metadata(turnID, entityID, actionID, band),
@@ -402,10 +401,10 @@ func (w *archiveWorld) metadata(turnID, entityID, actionID string, band vocabula
 }
 
 type toolExecutor interface {
-	Execute(ctx context.Context, call agentic.ToolCall) (agentic.ToolResult, error)
+	Execute(ctx context.Context, call persona.ToolCall) (persona.ToolResult, error)
 }
 
-func (w *archiveWorld) execute(t *testing.T, tool toolExecutor, call agentic.ToolCall) {
+func (w *archiveWorld) execute(t *testing.T, tool toolExecutor, call persona.ToolCall) {
 	t.Helper()
 	result, err := tool.Execute(t.Context(), call)
 	if err != nil {

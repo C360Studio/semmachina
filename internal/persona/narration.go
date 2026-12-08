@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/c360studio/semengine/message"
-	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -65,8 +64,8 @@ func NewNarrationExecutor(
 }
 
 // ListTools implements the framework's tool-executor contract.
-func (e *NarrationExecutor) ListTools() []agentic.ToolDefinition {
-	return []agentic.ToolDefinition{narrationToolDefinition()}
+func (e *NarrationExecutor) ListTools() []payload.ToolDefinition {
+	return []payload.ToolDefinition{narrationToolDefinition()}
 }
 
 // Execute implements the framework's tool-executor contract.
@@ -78,7 +77,7 @@ func (e *NarrationExecutor) ListTools() []agentic.ToolDefinition {
 // object no turn points at is garbage that the next attempt overwrites at the
 // identical derived key. The two failures are not symmetric, so the order is
 // fixed rather than convenient.
-func (e *NarrationExecutor) Execute(ctx context.Context, call agentic.ToolCall) (agentic.ToolResult, error) {
+func (e *NarrationExecutor) Execute(ctx context.Context, call ToolCall) (ToolResult, error) {
 	if call.Name != NarrationToolName {
 		return notFound(call, NarrationToolName)
 	}
@@ -136,7 +135,7 @@ func (e *NarrationExecutor) Execute(ctx context.Context, call agentic.ToolCall) 
 		return internalFailure(call, "encode the narration for the loop result", err)
 	}
 
-	return agentic.ToolResult{
+	return ToolResult{
 		CallID:   call.ID,
 		Name:     call.Name,
 		Content:  string(body),

@@ -8,8 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
-
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -108,7 +106,7 @@ func TestCaseDecisionExecutor_InjectsIdentityStoresBeforeGraphAndStops(t *testin
 	if err != nil {
 		t.Fatalf("Task: %v", err)
 	}
-	result, err := executor.Execute(context.Background(), agentic.ToolCall{
+	result, err := executor.Execute(context.Background(), persona.ToolCall{
 		ID: "call-case", Name: persona.CaseDecisionToolName, Metadata: task.Metadata,
 		Arguments: map[string]any{
 			"kind":        "question",
@@ -164,10 +162,10 @@ func TestCaseDecisionExecutor_InvalidArgumentsWriteNothing(t *testing.T) {
 			"culprit_ref": "", "method_ref": "", "motive_ref": "", "prose": "secret"},
 	} {
 		before := append([]string(nil), j.entries...)
-		result, execErr := executor.Execute(context.Background(), agentic.ToolCall{
+		result, execErr := executor.Execute(context.Background(), persona.ToolCall{
 			ID: "bad", Name: persona.CaseDecisionToolName, Metadata: task.Metadata, Arguments: args,
 		})
-		if execErr != nil || result.ErrorKind != agentic.ToolErrorInvalidArgs || result.StopLoop {
+		if execErr != nil || result.ErrorKind != persona.ToolErrorInvalidArgs || result.StopLoop {
 			t.Fatalf("invalid result = %+v, err=%v", result, execErr)
 		}
 		if !reflect.DeepEqual(j.entries, before) || graph.merges != 0 {
@@ -188,7 +186,7 @@ func TestCaseDecisionExecutor_DuplicateDeliveryConvergesOnOneLogicalDecision(t *
 	task, _ := persona.Casekeeper().Task(persona.TaskRequest{
 		Identity: casekeeperIdentity(), Prompt: "private case projection",
 	})
-	call := agentic.ToolCall{
+	call := persona.ToolCall{
 		ID: "duplicate", Name: persona.CaseDecisionToolName, Metadata: task.Metadata,
 		Arguments: map[string]any{
 			"kind": "observe", "target_refs": []any{}, "reveal_refs": []any{},

@@ -10,7 +10,6 @@ import (
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
-	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/persona"
@@ -60,7 +59,7 @@ func fact(predicate vocabulary.Predicate, object any) message.Triple {
 	}
 }
 
-func (h *narrationHarness) exit(t *testing.T, literal string) (agentic.ToolResult, error) {
+func (h *narrationHarness) exit(t *testing.T, literal string) (persona.ToolResult, error) {
 	t.Helper()
 	return h.executor.Execute(context.Background(),
 		call(persona.NarrationToolName, arguments(t, literal), h.metadata))
@@ -186,9 +185,9 @@ func TestNarration_RefusesAnythingThatIsNotProse(t *testing.T) {
 			if err != nil {
 				t.Fatalf("a correctable refusal returned a Go error: %v", err)
 			}
-			if result.ErrorKind != agentic.ToolErrorInvalidArgs {
+			if result.ErrorKind != persona.ToolErrorInvalidArgs {
 				t.Fatalf("the exit was answered with %q (%s), want %q",
-					result.ErrorKind, result.Error, agentic.ToolErrorInvalidArgs)
+					result.ErrorKind, result.Error, persona.ToolErrorInvalidArgs)
 			}
 			if h.artifacts.narrationPuts != 0 || h.graph.merges != 0 {
 				t.Fatal("a refused narration wrote something")
@@ -211,7 +210,7 @@ func TestNarration_RefusesAnEmptyOrAbsentProse(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Execute: %v", err)
 			}
-			if result.ErrorKind != agentic.ToolErrorInvalidArgs {
+			if result.ErrorKind != persona.ToolErrorInvalidArgs {
 				t.Fatalf("the exit was answered with %q, want a correction", result.ErrorKind)
 			}
 			if h.graph.merges != 0 {
@@ -231,7 +230,7 @@ func TestNarration_RefusesProseBeyondItsBudget(t *testing.T) {
 	if execErr != nil {
 		t.Fatalf("Execute: %v", execErr)
 	}
-	if result.ErrorKind != agentic.ToolErrorInvalidArgs {
+	if result.ErrorKind != persona.ToolErrorInvalidArgs {
 		t.Fatalf("prose past the budget was answered with %q", result.ErrorKind)
 	}
 	if h.artifacts.narrationPuts != 0 {
@@ -249,9 +248,9 @@ func TestNarration_TreatsAMissingBandAsAnEngineFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("a narrator spawned without the band it is voicing produced a narration anyway")
 	}
-	if result.ErrorKind != agentic.ToolErrorInternal {
+	if result.ErrorKind != persona.ToolErrorInternal {
 		t.Fatalf("the failure is %q, want %q — the model cannot correct a spawn",
-			result.ErrorKind, agentic.ToolErrorInternal)
+			result.ErrorKind, persona.ToolErrorInternal)
 	}
 	if h.artifacts.narrationPuts != 0 || h.graph.merges != 0 {
 		t.Fatal("a narration with no band to be filed under was written somewhere")
@@ -266,8 +265,8 @@ func TestNarration_LeavesTheProseRecoverableWhenTheReferenceCannotBeCommitted(t 
 	if err == nil {
 		t.Fatal("a graph failure was reported as success")
 	}
-	if result.ErrorKind != agentic.ToolErrorNetwork {
-		t.Fatalf("the failure is %q, want %q", result.ErrorKind, agentic.ToolErrorNetwork)
+	if result.ErrorKind != persona.ToolErrorNetwork {
+		t.Fatalf("the failure is %q, want %q", result.ErrorKind, persona.ToolErrorNetwork)
 	}
 	if len(h.artifacts.narrations) != 1 {
 		t.Fatal("the prose was not stored, so the retry has to regenerate it — a second billed call for words " +
@@ -286,8 +285,8 @@ func TestNarration_RefusesAToolThatIsNotItsOwn(t *testing.T) {
 	if err == nil {
 		t.Fatal("a foreign tool name was executed")
 	}
-	if result.ErrorKind != agentic.ToolErrorNotFound {
-		t.Fatalf("the failure is %q, want %q", result.ErrorKind, agentic.ToolErrorNotFound)
+	if result.ErrorKind != persona.ToolErrorNotFound {
+		t.Fatalf("the failure is %q, want %q", result.ErrorKind, persona.ToolErrorNotFound)
 	}
 }
 

@@ -15,7 +15,6 @@ import (
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semstreams/component"
-	legacymsg "github.com/c360studio/semstreams/message"
 	"github.com/c360studio/semstreams/processor/rule"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -1198,7 +1197,7 @@ func TestResume_ReadsTheTaskConsumersFloorAndNotTheFailureWatchers(t *testing.T)
 	// filter is the whole point.
 	watcher, err := stage.NewLoopFailureWatcher(
 		world.harness.Durable, world.harness.SEClient,
-		legacymsg.NewDecoder(world.harness.Registry), world.recorder, world.content,
+		message.NewDecoder(world.harness.SERegistry), world.recorder, world.content,
 		stage.WithLoopFailureConsumerName("test-loop-failures-"+world.namespace),
 	)
 	if err != nil {

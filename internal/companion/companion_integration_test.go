@@ -8,8 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
-
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/companion"
@@ -38,11 +36,11 @@ func TestIntegration_ArbitraryNonMysteryCompanionUsesImporterAudienceAndRejectsU
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := executor.Execute(t.Context(), agentic.ToolCall{
+	result, err := executor.Execute(t.Context(), persona.ToolCall{
 		ID: "call-companion", Name: persona.CompanionDecisionToolName, Metadata: task.Metadata,
 		Arguments: map[string]any{"kind": "silent", "hint_level": "", "evidence_refs": []any{}, "target_ref": ""},
 	})
-	if err == nil || result.StopLoop || result.ErrorKind != agentic.ToolErrorInternal {
+	if err == nil || result.StopLoop || result.ErrorKind != persona.ToolErrorInternal {
 		t.Fatalf("untriggered companion execution result=%+v err=%v", result, err)
 	}
 	assertNoCompanionDecisionReference(t, live)
@@ -252,7 +250,7 @@ func awaitCompanionProjection(t *testing.T, live *liveCompanion) *epistemic.Proj
 
 func buildCompanionTask(
 	t *testing.T, artifacts *content.Store, projection *epistemic.Projection,
-) agentic.TaskMessage {
+) payload.TaskMessage {
 	t.Helper()
 	builder, err := persona.NewBuilder(artifacts)
 	if err != nil {

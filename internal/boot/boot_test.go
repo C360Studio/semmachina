@@ -6,9 +6,9 @@ import (
 	"testing/fstest"
 
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semengine/storage/objectstore"
-	"github.com/c360studio/semstreams/model"
 
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/boot"

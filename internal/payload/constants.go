@@ -45,6 +45,15 @@ const (
 	// writing a component that consumes the canonical message, never by changing
 	// the engine.
 	CategoryTurnResult = "turn_result"
+	// CategoryPersonaTask is a bounded persona execution request published onto
+	// the AGENT stream.
+	CategoryPersonaTask = "persona_task"
+	// CategoryLoopFailed is a terminal persona loop failure or iteration-cap
+	// exhaustion event published onto agent.failed.*.
+	CategoryLoopFailed = "loop_failed"
+	// CategoryModelCall is an attributable per-HTTP-call spend event published
+	// onto agent.spend.* for every model invocation (M7).
+	CategoryModelCall = "model_call"
 
 	// CategorySubmitAction is the untrusted client's submission, and it is
 	// deliberately NOT registered — for a different reason than the entity-only

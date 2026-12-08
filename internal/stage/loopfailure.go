@@ -8,12 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/c360studio/semstreams/agentic"
-	// shortcut: semstreams/agentic LoopFailedEvent decodes through semstreams/message.Decoder; remove in #6 when agentic migrates off semstreams
+	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
-	"github.com/c360studio/semstreams/message"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
 )
 
@@ -441,7 +440,7 @@ func (w *LoopFailureWatcher) recordCapExhaustion(
 	ctx context.Context,
 	identity persona.Identity,
 	role persona.Role,
-	event *agentic.LoopFailedEvent,
+	event *payload.LoopFailedEvent,
 ) error {
 	transition, err := persona.RecordCapExhausted(ctx, w.failer, w.details, identity, persona.CapExhaustion{
 		Role:       role,
@@ -463,7 +462,7 @@ func (w *LoopFailureWatcher) recordLoopFailure(
 	ctx context.Context,
 	identity persona.Identity,
 	role persona.Role,
-	event *agentic.LoopFailedEvent,
+	event *payload.LoopFailedEvent,
 ) error {
 	transition, err := persona.RecordLoopFailed(ctx, w.failer, w.details, identity, persona.LoopFailure{
 		Role:       role,
@@ -499,12 +498,12 @@ func (w *LoopFailureWatcher) reportRecordError(err error, identity persona.Ident
 
 // decode reads a loop-failure event off the wire, reporting anything else as a
 // nil event rather than an error.
-func (w *LoopFailureWatcher) decode(data []byte) (*agentic.LoopFailedEvent, error) {
+func (w *LoopFailureWatcher) decode(data []byte) (*payload.LoopFailedEvent, error) {
 	msg, err := w.decoder.Decode(data)
 	if err != nil {
 		return nil, fmt.Errorf("decode loop failure: %w", err)
 	}
-	event, ok := msg.Payload().(*agentic.LoopFailedEvent)
+	event, ok := msg.Payload().(*payload.LoopFailedEvent)
 	if !ok {
 		w.logger.Debug("message on the loop-failure subject is not a loop failure",
 			"payload", fmt.Sprintf("%T", msg.Payload()))

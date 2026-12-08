@@ -10,7 +10,6 @@ import (
 
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/pkg/errs"
-	"github.com/c360studio/semstreams/agentic"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -54,8 +53,8 @@ func NewExecutor(
 }
 
 // ListTools implements the agentic executor contract.
-func (e *Executor) ListTools() []agentic.ToolDefinition {
-	return []agentic.ToolDefinition{persona.Companion().Tool}
+func (e *Executor) ListTools() []payload.ToolDefinition {
+	return []payload.ToolDefinition{persona.Companion().Tool}
 }
 
 type decisionArgs struct {
@@ -67,16 +66,16 @@ type decisionArgs struct {
 
 // Execute revalidates identity and bond, authorizes evidence, then stores first
 // and lands the turn reference last.
-func (e *Executor) Execute(ctx context.Context, call agentic.ToolCall) (agentic.ToolResult, error) {
+func (e *Executor) Execute(ctx context.Context, call persona.ToolCall) (persona.ToolResult, error) {
 	if call.Name != persona.CompanionDecisionToolName {
 		cause := fmt.Errorf("tool %q routed to %q", call.Name, persona.CompanionDecisionToolName)
-		return failed(call, agentic.ToolErrorNotFound, cause), errs.WrapInvalid(cause, "companion", "Execute", "route tool")
+		return failed(call, persona.ToolErrorNotFound, cause), errs.WrapInvalid(cause, "companion", "Execute", "route tool")
 	}
 	identity, err := persona.CompanionIdentityFrom(call.Metadata)
 	if err != nil {
 		return permanent(call, "resolve injected companion identity", err)
 	}
-	var result agentic.ToolResult
+	var result persona.ToolResult
 	var executeErr error
 	err = e.authority.WithBondTransaction(ctx, identity.BondID, identity.PlayerID, identity.CompanionID,
 		func(transaction *LadderTransaction) error {
@@ -93,9 +92,9 @@ func (e *Executor) Execute(ctx context.Context, call agentic.ToolCall) (agentic.
 }
 
 func (e *Executor) executeTransaction(
-	ctx context.Context, call agentic.ToolCall, identity persona.Identity,
+	ctx context.Context, call persona.ToolCall, identity persona.Identity,
 	transaction *LadderTransaction,
-) (agentic.ToolResult, error) {
+) (persona.ToolResult, error) {
 	bondValue := transaction.Bond()
 	bond := &bondValue
 
@@ -202,7 +201,7 @@ func (e *Executor) executeTransaction(
 	if err != nil {
 		return permanent(call, "encode companion decision result", err)
 	}
-	return agentic.ToolResult{
+	return persona.ToolResult{
 		CallID: call.ID, Name: call.Name, Content: string(body), StopLoop: true,
 		Metadata: map[string]any{"turn_id": identity.TurnID, "companion_decision_ref": ref.String(),
 			"companion_id": identity.CompanionID, "kind": string(decision.Kind)},
@@ -265,21 +264,21 @@ func (e *Executor) exhaustTransaction(ctx context.Context, identity persona.Iden
 	return err
 }
 
-func failed(call agentic.ToolCall, kind agentic.ToolErrorKind, cause error) agentic.ToolResult {
-	return agentic.ToolResult{CallID: call.ID, Name: call.Name, Error: cause.Error(), ErrorKind: kind}
+func failed(call persona.ToolCall, kind persona.ToolErrorKind, cause error) persona.ToolResult {
+	return persona.ToolResult{CallID: call.ID, Name: call.Name, Error: cause.Error(), ErrorKind: kind}
 }
 
-func correctable(call agentic.ToolCall, cause error) agentic.ToolResult {
-	return failed(call, agentic.ToolErrorInvalidArgs, fmt.Errorf(
+func correctable(call persona.ToolCall, cause error) persona.ToolResult {
+	return failed(call, persona.ToolErrorInvalidArgs, fmt.Errorf(
 		"%v. Correct the closed structural call and emit it again", cause))
 }
 
-func transient(call agentic.ToolCall, what string, cause error) (agentic.ToolResult, error) {
+func transient(call persona.ToolCall, what string, cause error) (persona.ToolResult, error) {
 	wrapped := fmt.Errorf("%s: %w", what, cause)
-	return failed(call, agentic.ToolErrorNetwork, wrapped), errs.WrapTransient(wrapped, "companion", "Execute", what)
+	return failed(call, persona.ToolErrorNetwork, wrapped), errs.WrapTransient(wrapped, "companion", "Execute", what)
 }
 
-func permanent(call agentic.ToolCall, what string, cause error) (agentic.ToolResult, error) {
+func permanent(call persona.ToolCall, what string, cause error) (persona.ToolResult, error) {
 	wrapped := fmt.Errorf("%s: %w", what, cause)
-	return failed(call, agentic.ToolErrorInternal, wrapped), errs.WrapInvalid(wrapped, "companion", "Execute", what)
+	return failed(call, persona.ToolErrorInternal, wrapped), errs.WrapInvalid(wrapped, "companion", "Execute", what)
 }
