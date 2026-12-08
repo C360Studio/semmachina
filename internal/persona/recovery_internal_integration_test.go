@@ -604,10 +604,37 @@ func TestRunnerRecovery_InterruptionsLargeNarratorFailClosedAndBoundedStorage(t 
 		if err := rawStore.Retire(ctx, task1, v2); err != nil {
 			t.Fatalf("Retire v2: %v", err)
 		}
-		// Clean up v1's orphaned immutable body if still present, then confirm v2 retired cleanly.
-		_, loc1, _ := parseVersionToken(v1)
-		if obs, obsErr := js.ObjectStore(ctx, RunnerRecoveryBucket); obsErr == nil {
-			_ = rawStore.deleteImmutableBody(ctx, js, obs, loc1.Body)
+		// Production calls alone must reclaim both v1 and v2 with zero orphaned objects or locators.
+		if got := recoveryStreamCount(t); got != 0 {
+			t.Fatalf("recovery stream entries after pre-CAS replacement + retirement = %d, want 0", got)
+		}
+
+		// Repeated replacements followed by stale Retires + final Retire must leave 0 entries via production calls alone.
+		taskRep := "cas-repeated-replacements"
+		var versions []string
+		for i := range 5 {
+			ver, saveErr := rawStore.Save(ctx, taskRep, []byte(fmt.Sprintf(`{"rep":%d}`, i)))
+			if saveErr != nil {
+				t.Fatalf("Save rep %d: %v", i, saveErr)
+			}
+			versions = append(versions, ver)
+		}
+		for _, stale := range versions[:len(versions)-1] {
+			if err := rawStore.Retire(ctx, taskRep, stale); err != nil {
+				t.Fatalf("stale Retire %q: %v", stale, err)
+			}
+		}
+		latest := versions[len(versions)-1]
+		repData, repVer, repRetiring, repFound, err := rawStore.Load(ctx, taskRep)
+		if err != nil || !repFound || repRetiring || repVer != latest || string(repData) != `{"rep":4}` {
+			t.Fatalf("latest replacement lost: found=%v retiring=%v ver=%q data=%q err=%v",
+				repFound, repRetiring, repVer, string(repData), err)
+		}
+		if err := rawStore.Retire(ctx, taskRep, latest); err != nil {
+			t.Fatalf("Retire latest: %v", err)
+		}
+		if got := recoveryStreamCount(t); got != 0 {
+			t.Fatalf("recovery stream entries after repeated replacements = %d, want 0", got)
 		}
 
 		// Boundary 2: replacement Save lands AFTER locator CAS, right BEFORE marker cleanup.

@@ -240,9 +240,18 @@ func (s *objectRecoveryStore) Save(ctx context.Context, taskID string, data []by
 		return "", fmt.Errorf("put recovery body %q for %s: %w", bodyName, taskID, err)
 	}
 
-	if _, err := s.ensureIndexStream(ctx, js); err != nil {
+	idxStream, err := s.ensureIndexStream(ctx, js)
+	if err != nil {
 		_ = s.deleteImmutableBody(ctx, js, obs, bodyName)
 		return "", fmt.Errorf("open recovery index %s: %w", s.indexStream, err)
+	}
+
+	subj := recoveryIndexSubject(taskID)
+	var supersededBody string
+	if prevMsg, prevErr := idxStream.GetLastMsgForSubject(ctx, subj); prevErr == nil {
+		if prevLoc, decErr := decodeLocator(prevMsg.Data); decErr == nil && prevLoc.Body != bodyName {
+			supersededBody = prevLoc.Body
+		}
 	}
 
 	loc := recoveryLocator{Body: bodyName, Version: versionID}
@@ -251,10 +260,15 @@ func (s *objectRecoveryStore) Save(ctx context.Context, taskID string, data []by
 		_ = s.deleteImmutableBody(ctx, js, obs, bodyName)
 		return "", fmt.Errorf("marshal recovery locator for %s: %w", taskID, err)
 	}
-	ack, err := js.Publish(ctx, recoveryIndexSubject(taskID), locBytes)
+	ack, err := js.Publish(ctx, subj, locBytes)
 	if err != nil {
 		_ = s.deleteImmutableBody(ctx, js, obs, bodyName)
 		return "", fmt.Errorf("put recovery locator for %s: %w", taskID, err)
+	}
+	if supersededBody != "" {
+		if cleanErr := s.deleteImmutableBody(ctx, js, obs, supersededBody); cleanErr != nil {
+			return formatVersionToken(ack.Sequence, loc), fmt.Errorf("reclaim superseded recovery body %q: %w", supersededBody, cleanErr)
+		}
 	}
 	return formatVersionToken(ack.Sequence, loc), nil
 }
@@ -300,7 +314,16 @@ func (s *objectRecoveryStore) Retire(ctx context.Context, taskID, expectedVersio
 		ack, err := js.Publish(ctx, subj, retiringBytes, jetstream.WithExpectLastSequencePerSubject(expectedRev))
 		if err != nil {
 			if isCASMismatch(err) {
-				// Superseded by a newer replacement Save; leave the replacement intact.
+				// Superseded by a newer replacement Save: leave the replacement
+				// locator and its body untouched, and reclaim only our own
+				// superseded immutable body.
+				if obs, obsErr := js.ObjectStore(ctx, s.bucket); obsErr == nil {
+					if cleanErr := s.deleteImmutableBody(ctx, js, obs, loc.Body); cleanErr != nil {
+						return fmt.Errorf("reclaim superseded recovery body %q: %w", loc.Body, cleanErr)
+					}
+				} else if !errors.Is(obsErr, jetstream.ErrBucketNotFound) {
+					return fmt.Errorf("open recovery object store %s for superseded cleanup: %w", s.bucket, obsErr)
+				}
 				return nil
 			}
 			return fmt.Errorf("cas-retire recovery locator for %s: %w", taskID, err)
