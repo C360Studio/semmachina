@@ -49,8 +49,23 @@ const (
 	defaultRunnerRetryDelay    = 2 * time.Second
 	defaultSpendPublishRetries = 2
 	defaultSpendRetryDelay     = 50 * time.Millisecond
-	recoverySaveTimeout        = 3 * time.Second
+	spendCancelFlushTimeout    = 3 * time.Second
 )
+
+type pendingSpend struct {
+	MsgID string
+	Data  []byte
+}
+
+// shortcut: in-process pending-spend retry only, upgrade to durable cross-restart dispatch/spend fencing in openspec/changes/mystery-companion-hardening §3
+type bufferedTurn struct {
+	iteration int
+	messages  []modelwire.Message
+	resp      *modelwire.ChatCompletionResponse
+	callErr   error
+	spendOnly bool
+	spends    []pendingSpend
+}
 
 type modelInvocation struct {
 	resp    *modelwire.ChatCompletionResponse
@@ -81,11 +96,6 @@ type RunnerConfig struct {
 	ModelClientFactory func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error)
 }
 
-type unpersistedRecovery struct {
-	rec         *recoveryRecord
-	expectedRev uint64
-}
-
 // Runner consumes persona tasks from AGENT (agent.task.*), executes bounded
 // model+tool loops in process, emits attributable spend events (M7), and
 // publishes LoopFailedEvent before acking any terminal failure (M5).
@@ -104,11 +114,9 @@ type Runner struct {
 	now           func() time.Time
 	newClient     func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error)
 
-	mu          sync.Mutex
-	handle      interface{ Stop() }
-	recovery    recoveryStore
-	unpersisted map[string]*unpersistedRecovery
-	beforeSpend func(idx int, msgID string) error
+	mu      sync.Mutex
+	handle  interface{ Stop() }
+	pending map[string]*bufferedTurn
 }
 
 // NewRunner validates cfg and constructs an idle Runner.
@@ -165,8 +173,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		logger:        cfg.Logger,
 		now:           cfg.Clock,
 		newClient:     cfg.ModelClientFactory,
-		recovery:      newObjectRecoveryStore(cfg.Client),
-		unpersisted:   make(map[string]*unpersistedRecovery),
+		pending:       make(map[string]*bufferedTurn),
 	}, nil
 }
 
@@ -305,44 +312,36 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	perCallTimeout := parsePerCallTimeout(task.Timeout)
 	spendSubject := SpendSubjectPrefix + sanitizeSubjectToken(task.Role)
 
-	// Non-destructive, fail-closed recovery lookup BEFORE any provider setup,
-	// provider call, tool execution, or publication. Always reconciles against
-	// the broker so memory can never override a committed broker record.
-	loaded, err := r.loadRecovery(ctx, task, budget, spendSubject)
-	if err != nil {
-		return err
-	}
-	if loaded != nil && loaded.retiring {
-		// Retiring is set ONLY after a terminal outcome (terminal tool StopLoop
-		// or confirmed LoopFailedEvent publication), so finishing cleanup here
-		// safely acknowledges the delivery.
-		return r.retireLoadedRecovery(ctx, task.TaskID, loaded)
+	// Flush any buffered in-process pending spend BEFORE any provider setup,
+	// provider call, tool execution, or LoopFailedEvent publication.
+	buf := r.getBufferedTurn(task.TaskID)
+	if buf != nil && len(buf.spends) > 0 {
+		if err := r.flushSpends(ctx, spendSubject, buf.spends); err != nil {
+			return fmt.Errorf("publish pending model spend events: %w", err)
+		}
+		r.clearBufferedSpends(task.TaskID)
 	}
 
 	wireTools, allowedTools, err := buildWireTools(task.Tools)
 	if err != nil {
-		return r.publishFailure(ctx, task, loopID, FailureReasonToolError, 0, err.Error())
+		if pubErr := r.publishFailure(ctx, task, loopID, FailureReasonToolError, 0, err.Error()); pubErr != nil {
+			return pubErr
+		}
+		r.clearBufferedTurn(task.TaskID)
+		return nil
 	}
 	toolChoice := buildWireToolChoice(task.ToolChoice)
 
 	startIter := 1
 	var (
-		messages     []modelwire.Message
-		replayLoaded *loadedRecovery
-		liveRecovery *loadedRecovery
+		messages  []modelwire.Message
+		replayBuf *bufferedTurn
 	)
-	if loaded != nil {
-		// Flush validated pending spend BEFORE any provider setup branch can
-		// publishFailure or acknowledge the task.
-		if err := r.flushLoadedSpends(ctx, task.TaskID, spendSubject, loaded); err != nil {
-			return err
-		}
-		// Keep liveRecovery replayable (never retiring before a terminal outcome!).
-		liveRecovery = loaded
-		startIter = loaded.record.Iteration
-		messages = cloneMessages(loaded.record.Messages)
-		if !loaded.record.SpendOnly {
-			replayLoaded = loaded
+	if buf != nil {
+		startIter = buf.iteration
+		messages = cloneMessages(buf.messages)
+		if !buf.spendOnly {
+			replayBuf = buf
 		}
 	}
 
@@ -360,9 +359,9 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 			resp    *modelwire.ChatCompletionResponse
 			callErr error
 		)
-		if replayLoaded != nil {
-			resp, callErr = replayLoaded.record.Resp, replayLoaded.record.reconstructErr()
-			replayLoaded = nil
+		if replayBuf != nil {
+			resp, callErr = replayBuf.resp, replayBuf.callErr
+			replayBuf = nil
 		} else {
 			if chatClient == nil {
 				var ready bool
@@ -371,17 +370,13 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 					return err
 				}
 				if !ready {
-					// initProvider confirmed LoopFailedEvent publication; now safe
-					// to perform terminal retirement of any live recovery record.
-					return r.retireLoadedRecovery(ctx, task.TaskID, liveRecovery)
+					// initProvider confirmed LoopFailedEvent publication.
+					r.clearBufferedTurn(task.TaskID)
+					return nil
 				}
 			}
-			var expectedRev uint64
-			if liveRecovery != nil {
-				expectedRev = liveRecovery.rev
-			}
 			resp, callErr, err = r.runModelStep(ctx, chatClient, resolved.Model, task, loopID, iteration,
-				perCallTimeout, spendSubject, expectedRev, messages, wireTools, toolChoice)
+				perCallTimeout, spendSubject, messages, wireTools, toolChoice)
 			if err != nil {
 				return err
 			}
@@ -394,9 +389,8 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 			return fatalErr
 		}
 		if done {
-			// Terminal outcome (terminal tool StopLoop or confirmed LoopFailedEvent)
-			// is now durable; perform terminal retirement.
-			return r.retireLoadedRecovery(ctx, task.TaskID, liveRecovery)
+			r.clearBufferedTurn(task.TaskID)
+			return nil
 		}
 		if errMsg != "" {
 			lastErr = errMsg
@@ -410,23 +404,7 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	if err := r.publishFailure(ctx, task, loopID, FailureReasonMaxIterations, budget, lastErr); err != nil {
 		return err
 	}
-	return r.retireLoadedRecovery(ctx, task.TaskID, liveRecovery)
-}
-
-func (r *Runner) flushLoadedSpends(ctx context.Context, taskID, spendSubject string, loaded *loadedRecovery) error {
-	if err := r.flushSpends(ctx, spendSubject, loaded.record.Spends); err != nil {
-		if loaded.unpersisted {
-			if ver, rev, saveErr := r.persistRecovery(ctx, loaded.rev, loaded.record); saveErr == nil {
-				r.clearUnpersisted(taskID)
-				loaded.version = ver
-				loaded.rev = rev
-				loaded.unpersisted = false
-			} else {
-				return fmt.Errorf("publish pending model spend events: %w; persist recovery record: %w", err, saveErr)
-			}
-		}
-		return fmt.Errorf("publish pending model spend events: %w", err)
-	}
+	r.clearBufferedTurn(task.TaskID)
 	return nil
 }
 
@@ -468,7 +446,6 @@ func (r *Runner) runModelStep(
 	iteration int,
 	perCallTimeout time.Duration,
 	spendSubject string,
-	expectedRev uint64,
 	messages []modelwire.Message,
 	wireTools []modelwire.Tool,
 	toolChoice any,
@@ -480,18 +457,38 @@ func (r *Runner) runModelStep(
 	}
 	if ctx.Err() != nil {
 		if len(inv.spends) > 0 {
-			rec := newRecoveryRecord(task, iteration, messages, inv.resp, inv.callErr, inv.resp == nil, inv.spends)
-			if err := r.retainRecovery(ctx, expectedRev, rec); err != nil {
-				return nil, nil, fmt.Errorf("%w (persist recovery record: %w)", ctx.Err(), err)
+			flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), spendCancelFlushTimeout)
+			flushErr := r.flushSpends(flushCtx, spendSubject, inv.spends)
+			cancel()
+			switch {
+			case flushErr != nil:
+				r.setBufferedTurn(task.TaskID, &bufferedTurn{
+					iteration: iteration,
+					messages:  cloneMessages(messages),
+					resp:      inv.resp,
+					callErr:   inv.callErr,
+					spendOnly: inv.resp == nil,
+					spends:    inv.spends,
+				})
+			case inv.resp != nil:
+				r.setBufferedTurn(task.TaskID, &bufferedTurn{
+					iteration: iteration,
+					messages:  cloneMessages(messages),
+					resp:      inv.resp,
+					callErr:   inv.callErr,
+				})
 			}
 		}
 		return nil, nil, ctx.Err()
 	}
 	if err := r.flushSpends(ctx, spendSubject, inv.spends); err != nil {
-		rec := newRecoveryRecord(task, iteration, messages, inv.resp, inv.callErr, false, inv.spends)
-		if saveErr := r.retainRecovery(ctx, expectedRev, rec); saveErr != nil {
-			return nil, nil, fmt.Errorf("publish model spend events: %w; persist recovery record: %w", err, saveErr)
-		}
+		r.setBufferedTurn(task.TaskID, &bufferedTurn{
+			iteration: iteration,
+			messages:  cloneMessages(messages),
+			resp:      inv.resp,
+			callErr:   inv.callErr,
+			spends:    inv.spends,
+		})
 		return nil, nil, fmt.Errorf("publish model spend events: %w", err)
 	}
 	return inv.resp, inv.callErr, nil
@@ -743,12 +740,7 @@ func newSpendMsgID(loopID string, iteration, attempt int) string {
 }
 
 func (r *Runner) flushSpends(ctx context.Context, subject string, spends []pendingSpend) error {
-	for i, sp := range spends {
-		if r.beforeSpend != nil {
-			if err := r.beforeSpend(i, sp.MsgID); err != nil {
-				return err
-			}
-		}
+	for _, sp := range spends {
 		if err := r.publishSpendWithRetry(ctx, subject, sp); err != nil {
 			return err
 		}
@@ -777,241 +769,30 @@ func (r *Runner) publishSpendWithRetry(ctx context.Context, subject string, sp p
 	return lastErr
 }
 
-func (r *Runner) loadRecovery(ctx context.Context, task *payload.TaskMessage, budget int, spendSubject string) (*loadedRecovery, error) {
-	validate := func(raw []byte) error {
-		_, err := decodeAndValidateRecovery(raw, task, budget, r.decoder)
-		return err
-	}
-	// Always read the broker first so memory is never a second source of
-	// committed recovery and a losing local candidate cannot override a winner.
-	data, version, rev, retiring, found, err := r.recovery.Load(ctx, task.TaskID, validate)
-	if err != nil {
-		return nil, err
-	}
-
+func (r *Runner) getBufferedTurn(taskID string) *bufferedTurn {
 	r.mu.Lock()
-	mem := r.unpersisted[task.TaskID]
-	r.mu.Unlock()
-
-	if !found {
-		return r.reconcileMissingBrokerRecovery(ctx, task, budget, spendSubject, mem, validate)
-	}
-
-	var brokerRec *recoveryRecord
-	if !retiring {
-		brokerRec, err = decodeAndValidateRecovery(data, task, budget, r.decoder)
-		if err != nil {
-			return nil, fmt.Errorf("invalid recovery record for %s (preserved intact): %w", task.TaskID, err)
-		}
-	}
-
-	// If a same-runner replacement was refused before modifying the broker,
-	// the predecessor still sits at mem.expectedRev. Validate and retry its
-	// conditional Save against that exact active predecessor before replay so
-	// we do not discard the completed response and repeat a billable model call.
-	if mem != nil && !retiring && mem.expectedRev == rev {
-		return r.retryUnpersistedAgainstPredecessor(ctx, task, budget, spendSubject, mem, validate)
-	}
-
-	// Reconcile any genuinely uncommitted local attempt data against a different
-	// broker winner or retiring locator: flush distinct local spend events with
-	// their original MsgIDs, then discard the losing local candidate.
-	if mem != nil {
-		if err := r.flushDistinctUnpersisted(ctx, task.TaskID, spendSubject, mem.rec, brokerRec); err != nil {
-			return nil, err
-		}
-	}
-
-	if retiring {
-		return &loadedRecovery{version: version, rev: rev, retiring: true}, nil
-	}
-	return &loadedRecovery{record: brokerRec, version: version, rev: rev}, nil
+	defer r.mu.Unlock()
+	return r.pending[taskID]
 }
 
-func (r *Runner) reconcileMissingBrokerRecovery(
-	ctx context.Context,
-	task *payload.TaskMessage,
-	budget int,
-	spendSubject string,
-	mem *unpersistedRecovery,
-	validate func([]byte) error,
-) (*loadedRecovery, error) {
-	if mem == nil {
-		return nil, nil
-	}
-	if err := validateRecoveryRecord(mem.rec, task, budget, r.decoder); err != nil {
-		return nil, fmt.Errorf("validate retained recovery record for %s: %w", task.TaskID, err)
-	}
-	// If mem expected a predecessor (expectedRev > 0) that has since been
-	// retired by a competing winner, flush distinct local spends and clear memory.
-	if mem.expectedRev > 0 {
-		if err := r.flushDistinctUnpersisted(ctx, task.TaskID, spendSubject, mem.rec, nil); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	}
-	ver, savedRev, saveErr := r.persistRecovery(ctx, 0, mem.rec)
-	if saveErr == nil {
-		r.clearUnpersisted(task.TaskID)
-		return &loadedRecovery{record: mem.rec, version: ver, rev: savedRev}, nil
-	}
-	if ver != "" || savedRev > 0 {
-		r.clearUnpersisted(task.TaskID)
-		return nil, saveErr
-	}
-	if errors.Is(saveErr, ErrRecoveryConflict) {
-		return r.reloadWinnerAndReconcile(ctx, task, budget, spendSubject, mem, validate)
-	}
-	// Broker recovery stream is still unavailable and no predecessor exists on
-	// the broker: replay from memory and retry persistence if spend flush fails.
-	return &loadedRecovery{record: mem.rec, rev: 0, unpersisted: true}, nil
-}
-
-func (r *Runner) retryUnpersistedAgainstPredecessor(
-	ctx context.Context,
-	task *payload.TaskMessage,
-	budget int,
-	spendSubject string,
-	mem *unpersistedRecovery,
-	validate func([]byte) error,
-) (*loadedRecovery, error) {
-	if err := validateRecoveryRecord(mem.rec, task, budget, r.decoder); err != nil {
-		return nil, fmt.Errorf("validate retained recovery record for %s: %w", task.TaskID, err)
-	}
-	ver, savedRev, saveErr := r.persistRecovery(ctx, mem.expectedRev, mem.rec)
-	if saveErr == nil {
-		r.clearUnpersisted(task.TaskID)
-		return &loadedRecovery{record: mem.rec, version: ver, rev: savedRev}, nil
-	}
-	if ver != "" || savedRev > 0 {
-		// Committed on the broker; only predecessor cleanup failed. Clear
-		// memory so the next retry reloads the committed winner from broker.
-		r.clearUnpersisted(task.TaskID)
-		return nil, saveErr
-	}
-	if errors.Is(saveErr, ErrRecoveryConflict) {
-		return r.reloadWinnerAndReconcile(ctx, task, budget, spendSubject, mem, validate)
-	}
-	return nil, saveErr
-}
-
-func (r *Runner) reloadWinnerAndReconcile(
-	ctx context.Context,
-	task *payload.TaskMessage,
-	budget int,
-	spendSubject string,
-	mem *unpersistedRecovery,
-	validate func([]byte) error,
-) (*loadedRecovery, error) {
-	data, version, rev, retiring, found, err := r.recovery.Load(ctx, task.TaskID, validate)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		if err := r.flushDistinctUnpersisted(ctx, task.TaskID, spendSubject, mem.rec, nil); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	}
-	var brokerRec *recoveryRecord
-	if !retiring {
-		brokerRec, err = decodeAndValidateRecovery(data, task, budget, r.decoder)
-		if err != nil {
-			return nil, fmt.Errorf("invalid recovery record for %s (preserved intact): %w", task.TaskID, err)
-		}
-	}
-	if err := r.flushDistinctUnpersisted(ctx, task.TaskID, spendSubject, mem.rec, brokerRec); err != nil {
-		return nil, err
-	}
-	if retiring {
-		return &loadedRecovery{version: version, rev: rev, retiring: true}, nil
-	}
-	return &loadedRecovery{record: brokerRec, version: version, rev: rev}, nil
-}
-
-func (r *Runner) flushDistinctUnpersisted(
-	ctx context.Context,
-	taskID, spendSubject string,
-	local, broker *recoveryRecord,
-) error {
-	distinct := distinctLocalSpends(local, broker)
-	if len(distinct) > 0 {
-		if err := r.flushSpends(ctx, spendSubject, distinct); err != nil {
-			return fmt.Errorf("flush retained uncommitted spend before broker replay: %w", err)
-		}
-	}
-	r.clearUnpersisted(taskID)
-	return nil
-}
-
-func distinctLocalSpends(local, broker *recoveryRecord) []pendingSpend {
-	if local == nil || len(local.Spends) == 0 {
-		return nil
-	}
-	brokerIDs := make(map[string]bool)
-	if broker != nil {
-		for _, sp := range broker.Spends {
-			brokerIDs[sp.MsgID] = true
-		}
-	}
-	var out []pendingSpend
-	for _, sp := range local.Spends {
-		if !brokerIDs[sp.MsgID] {
-			out = append(out, sp)
-		}
-	}
-	return out
-}
-
-func (r *Runner) persistRecovery(ctx context.Context, expectedRev uint64, rec *recoveryRecord) (string, uint64, error) {
-	data, err := json.Marshal(rec)
-	if err != nil {
-		return "", 0, fmt.Errorf("marshal recovery record for %s: %w", rec.TaskID, err)
-	}
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoverySaveTimeout)
-	defer cancel()
-	return r.recovery.Save(saveCtx, rec.TaskID, expectedRev, data)
-}
-
-func (r *Runner) retainRecovery(ctx context.Context, expectedRev uint64, rec *recoveryRecord) error {
-	ver, rev, err := r.persistRecovery(ctx, expectedRev, rec)
-	if err == nil {
-		r.clearUnpersisted(rec.TaskID)
-		return nil
-	}
-	// If Save returned a committed identity/revision alongside a cleanup error
-	// (e.g. predecessor purge failed), the record IS already committed on the
-	// broker: do NOT cache it in memory — clear unpersisted and let retry reload
-	// through the broker.
-	if ver != "" || rev > 0 {
-		r.clearUnpersisted(rec.TaskID)
-		return err
-	}
-	// Genuinely uncommitted write (refusal or CAS conflict): retain in memory
-	// so distinct observed spend is reconciled on retry.
+func (r *Runner) setBufferedTurn(taskID string, turn *bufferedTurn) {
 	r.mu.Lock()
-	r.unpersisted[rec.TaskID] = &unpersistedRecovery{rec: rec, expectedRev: expectedRev}
-	r.mu.Unlock()
-	return err
-}
-
-func (r *Runner) clearUnpersisted(taskID string) {
-	r.mu.Lock()
-	delete(r.unpersisted, taskID)
+	r.pending[taskID] = turn
 	r.mu.Unlock()
 }
 
-func (r *Runner) retireLoadedRecovery(ctx context.Context, taskID string, loaded *loadedRecovery) error {
-	if loaded == nil {
-		return nil
+func (r *Runner) clearBufferedSpends(taskID string) {
+	r.mu.Lock()
+	if turn := r.pending[taskID]; turn != nil {
+		turn.spends = nil
 	}
-	if loaded.unpersisted {
-		r.clearUnpersisted(taskID)
-		return nil
-	}
-	retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoverySaveTimeout)
-	defer cancel()
-	return r.recovery.Retire(retireCtx, taskID, loaded.version)
+	r.mu.Unlock()
+}
+
+func (r *Runner) clearBufferedTurn(taskID string) {
+	r.mu.Lock()
+	delete(r.pending, taskID)
+	r.mu.Unlock()
 }
 
 func cloneMessages(in []modelwire.Message) []modelwire.Message {

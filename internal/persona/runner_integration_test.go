@@ -765,7 +765,36 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 		defer srv.Close()
 
 		id := uniqueIdentity("spend-outage")
-		runner, artifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock-adj": mockmodel.EndpointConfig(srv.URL, "mock-adj"),
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock-adj"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock-adj"},
+		}
+		j := &journal{}
+		artifacts := newFakeArtifacts(j)
+		fakeG := newFakeGraph(j)
+		seedTurnEntity(fakeG, id.TurnEntityID)
+		tools := persona.NewToolRegistry()
+		if err := persona.RegisterTools(tools, persona.DefaultVerdictContract(), artifacts, fakeG); err != nil {
+			t.Fatalf("RegisterTools: %v", err)
+		}
+		var failClientFactory atomic.Bool
+		runner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				if failClientFactory.Load() {
+					return nil, errors.New("replay must not call ModelClientFactory")
+				}
+				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
 		task, err := persona.Adjudicator().Task(persona.TaskRequest{Identity: id, Prompt: "Rook opens the vault."})
 		if err != nil {
 			t.Fatalf("Task: %v", err)
@@ -786,20 +815,22 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 			t.Fatalf("verdict puts after spend refusal = %d, want 0", artifacts.verdictPuts)
 		}
 
-		// Restore agent.spend.* and redeliver the task to a FRESH runner
-		// (simulating a process restart during the spend outage).
+		// Restore agent.spend.* and redeliver on the same runner with a failing
+		// ModelClientFactory: buffered spend must flush before provider setup and
+		// the buffered response must replay without calling ModelClientFactory or
+		// repeating the paid HTTP request.
 		if _, err := js.UpdateStream(ctx, origCfg); err != nil {
 			t.Fatalf("restore stream subjects: %v", err)
 		}
-		freshRunner, freshArtifacts, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
-		if err := freshRunner.HandleTask(ctx, encoded); err != nil {
-			t.Fatalf("fresh runner HandleTask redelivery after spend restored: %v", err)
+		failClientFactory.Store(true)
+		if err := runner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("same-runner HandleTask redelivery after spend restored: %v", err)
 		}
 		if hits.Load() != 1 {
-			t.Fatalf("HTTP hits after redelivery = %d, want 1 (must not repeat paid request across restart)", hits.Load())
+			t.Fatalf("HTTP hits after redelivery = %d, want 1 (must not repeat paid request)", hits.Load())
 		}
-		if freshArtifacts.verdictPuts != 1 {
-			t.Fatalf("verdict puts after recovery = %d, want 1", freshArtifacts.verdictPuts)
+		if artifacts.verdictPuts != 1 {
+			t.Fatalf("verdict puts after recovery = %d, want 1", artifacts.verdictPuts)
 		}
 		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
 		if len(events) != 1 || events[0].TotalTokens != 240 {
@@ -845,19 +876,23 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 			t.Fatalf("marshal task: %v", err)
 		}
 
-		// Simulate lost final ack: same encoded task delivered twice -> two physical HTTP calls.
+		// Simulate lost final ack: same encoded task delivered twice (same runner + fresh runner) -> three physical HTTP calls.
 		if err := runner.HandleTask(ctx, encoded); err != nil {
 			t.Fatalf("delivery 1: %v", err)
 		}
 		if err := runner.HandleTask(ctx, encoded); err != nil {
 			t.Fatalf("delivery 2: %v", err)
 		}
-		if hits.Load() != 2 {
-			t.Fatalf("HTTP hits = %d, want 2", hits.Load())
+		freshRunner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, id.TurnEntityID)
+		if err := freshRunner.HandleTask(ctx, encoded); err != nil {
+			t.Fatalf("delivery 3 (fresh runner): %v", err)
+		}
+		if hits.Load() != 3 {
+			t.Fatalf("HTTP hits = %d, want 3", hits.Load())
 		}
 		events := readSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
-		if len(events) != 2 {
-			t.Fatalf("HTTP hits=%d spend records=%d, want 2 distinct spend records", hits.Load(), len(events))
+		if len(events) != 3 {
+			t.Fatalf("HTTP hits=%d spend records=%d, want 3 distinct spend records", hits.Load(), len(events))
 		}
 
 		// Simulate terminal-tool ToolErrorNetwork forcing a redelivery -> two physical HTTP calls.
