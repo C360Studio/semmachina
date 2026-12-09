@@ -307,6 +307,8 @@ func TestImport_RejectsAnEmptyPlan(t *testing.T) {
 	}
 }
 
+// spec: world-loading / Deterministic template-to-instance ID mapping
+// spec: world-loading / Mystery package records are validated before materialization
 func TestImport_RejectsAnUnvalidatedOrAlteredSeedPlan(t *testing.T) {
 	publisher := &recordingPublisher{}
 	importer, err := world.NewImporter(publisher)
@@ -341,6 +343,11 @@ func TestImport_RejectsAnUnvalidatedOrAlteredSeedPlan(t *testing.T) {
 	selectionAltered.Experience.PersonaPack = "changed-after-resolution"
 	if _, err := importer.Import(t.Context(), selectionAltered); err == nil {
 		t.Fatal("Import accepted an experience selection altered after Package.Resolve sealed it")
+	}
+	platformAltered := importedPlan(t)
+	platformAltered.Platform = "changed-after-resolution"
+	if _, err := importer.Import(t.Context(), platformAltered); err == nil {
+		t.Fatal("Import accepted a deployment platform altered after Package.Resolve sealed it")
 	}
 	if len(publisher.messages) != 0 {
 		t.Fatalf("import published %d messages before refusing unvalidated seed data", len(publisher.messages))

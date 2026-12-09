@@ -398,10 +398,10 @@ func (q *WorkQueues) taskAckFloor(ctx context.Context) (uint64, error) {
 	}
 	if !found {
 		return 0, fmt.Errorf(
-			"no DURABLE consumer on the %s stream filters %q, so this pass cannot tell whether a persona task "+
-				"is still in flight. Upstream's task consumers deliver only NEW messages, so nothing bound to "+
-				"that subject means no persona can ever run — and answering 'nothing queued' would re-trigger "+
-				"every turn whose persona is mid-flight into a second billed spawn",
+			"no DURABLE consumer on the %s stream filters %q, so this pass has no ack floor to tell "+
+				"which retained persona tasks are still in flight (persona.Runner binds with DeliverAll). "+
+				"Refusing rather than answering 'nothing queued', which would risk re-triggering turns "+
+				"whose persona tasks are still pending into a second billed spawn",
 			persona.TaskStream, persona.TaskSubjectFilter)
 	}
 	return floor, nil
