@@ -1,3 +1,3 @@
 # mystery-companion-hardening
 
-Upstream-dependent canonical-truth, hint-reset, and companion-dispatch hardening.
+Canonical-truth write-seam, revision-safe hint-reset, and `SemMachina` persona-layer durable companion-dispatch hardening.

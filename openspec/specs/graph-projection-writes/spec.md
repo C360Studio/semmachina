@@ -1,7 +1,8 @@
 # graph-projection-writes Specification
 
 ## Purpose
-TBD - created by archiving change semstreams-beta160-migration. Update Purpose after archive.
+Defines projection-contract ownership, revision-aware reconciliation, and strict `SemEngine`
+statement-metadata validation on native graph reads and writes.
 ## Requirements
 ### Requirement: Every production graph writer declares projection ownership
 Every SemMachina graph write SHALL use a typed mutation with an explicit projection contract and

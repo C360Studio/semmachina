@@ -14,9 +14,10 @@ Approving accepts the recommended option of each decision unless you name anothe
 
 The archived mystery-companion acceptance proves the complete Bellweather path, secret-safe
 projection, reusable companion behavior, deterministic hint progression, and logical redelivery
-convergence. Three stronger guarantees depend on substrate primitives (`SemEngine` write-seam
-predicates, revision-fenced mutations, and durable persona-dispatch fencing) and stay tracked here
-without local substrate workarounds.
+convergence. Three stronger guarantees remain tracked here: `SemEngine` write-seam protected-predicate
+wiring, `SemEngine` `pkg/projection` conditional reconcile wiring, and durable dispatch fencing in
+`SemMachina`'s persona layer — wired cleanly at existing boundaries without local substrate
+workarounds.
 
 ## What Changes
 
@@ -25,7 +26,7 @@ without local substrate workarounds.
 - Reset a companion hint ladder once per newly committed companion knowledge grant using
   `SemEngine`'s revision-fenced conditional mutation (formerly SemStreams #851).
 - Guarantee at most one initial companion provider call across process crashes using durable
-  dispatch identity and idempotent publication (formerly SemStreams #807) in the `SemEngine`
+  dispatch identity and idempotent publication (formerly SemStreams #807) in `SemMachina`'s
   persona layer.
 
 ## Capabilities
@@ -42,8 +43,9 @@ without local substrate workarounds.
 - Reopen or rerun the completed Bellweather acceptance proof or its paid Gemini evidence.
 - Add a SemMachina-local graph CAS, request ledger, or competing substrate workaround.
 - Change hint selection, companion voice, initiative caps, or one-world-per-broker deployment.
-- Claim these guarantees before the `SemEngine` cutover and integration tests pass.
+- Claim these guarantees before the `SemMachina` wiring and integration tests pass.
 
 ## Classification
 
-Blocked game-repo integration work over `SemEngine` write-seam and persona-dispatch contracts.
+Blocked game-repo integration work over `SemEngine` write-seam/projection contracts and `SemMachina`'s
+persona-dispatch layer.

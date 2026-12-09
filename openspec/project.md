@@ -4,9 +4,9 @@
 
 SemMachina is a **fiction-first AI RPG** (PbtA-style: narrative positioning dictates
 mechanics) built **framework-native on C360's graph and durable-execution substrate**:
-`SemEngine` (`github.com/c360studio/semengine`) is the target, migrating off the
-transitional `SemStreams` pin (milestone "SemEngine & Agentic Cutover", #4–#9; boundary
-in `docs/adr/001-semengine-and-persona-boundary.md`). The substrate is the connective
+`SemEngine` (`github.com/c360studio/semengine v0.1.0-alpha.15` on NATS `2.15.3`; boundary in
+`docs/adr/001-semengine-and-persona-boundary.md`, cutover runbook in
+`docs/runbooks/semengine-cutover.md`). The substrate is the connective
 tissue between the LLM (storyteller) and authoritative game state (facts).
 The genre's known failure mode — narrative drift when one LLM holds world state and
 fiction simultaneously — is exactly the problem shape an authoritative-state graph
@@ -172,9 +172,11 @@ vision but are NOT on the active MVP path.
    proves the capability is not case-specific. The case lifecycle and exact-ID accusation
    verifier complete one mock-model E2E; Gemini is an opt-in smoke, never a CI dependency.
    This stage does not complete the full epistemic or NPC-cognition roadmap stages. The focused
-   `mystery-companion-hardening` follow-up is active but blocked on the SemEngine cutover and the
-   substrate capabilities formerly tracked as SemStreams #818, #851, and #807. It owns post-import truth-write enforcement, revision-safe hint reset, and
-   crash-safe provider dispatch without reopening the completed acceptance proof.
+   `mystery-companion-hardening` follow-up is active on the completed `SemEngine v0.1.0-alpha.15`
+   substrate, awaiting `SemMachina` wiring and verification for post-import truth-write enforcement
+   (formerly SemStreams #818), revision-safe hint reset (formerly SemStreams #851), and `SemMachina`
+   persona-layer durable dispatch fencing (formerly SemStreams #807) without reopening the completed
+   acceptance proof.
 3. **Template proof + place ontology** (complete; archived as
    `2026-08-02-template-place-proof`) — instantiate the same starter world twice;
    swap the narrator/tone pack; swap fiction-heavy vs mechanics-heavy rule packs;
@@ -223,9 +225,9 @@ vision but are NOT on the active MVP path.
      keep a large map in a modest band), and there is a **single** canonical
      event-time predicate, so indexing world time means real time falls back to
      ingestion time. Needing both indexed is an upstream ask, not a local index.
-     (These are SemStreams-era indexes. At `semengine@v0.1.0-alpha.11`, `graph-query`
-     routes `spatial` and `temporal` verbs but no index processor answers them; the
-     cutover re-verifies and files the gap upstream.)
+   (These index processors are optional/upstream on `SemEngine v0.1.0-alpha.15`: `graph-index-temporal`
+     is available in `SemEngine`, while `graph-query` Tier 0 defaults keep spatial/temporal disabled
+     until enabled or filed upstream as needed.)
 5. **Scene completion + chronicler** — salience marking, vignette emission,
    Markdown preview/export (play-to-draft becomes demonstrable).
 6. **Continuity checking + retrieval evaluation** — the ops-role diff persona and
@@ -273,25 +275,22 @@ vision but are NOT on the active MVP path.
 
 ## Standing Technical Conventions
 
-- Go 1.26+; depends on `github.com/c360studio/semstreams v1.0.0-beta.160` as the
-  transitional pin until the cutover (#5–#9) moves it to a pinned
-  `github.com/c360studio/semengine` tag. Verify substrate behavior in
+- Go 1.26+; depends on `github.com/c360studio/semengine v0.1.0-alpha.15` on NATS
+  `2.15.3` (`nats:2.15.3-alpine`). Verify substrate behavior in
   `$(go env GOMODCACHE)` at the pinned tag, and file upstream issues in `semengine`
   rather than working around gaps.
 - Substrate conventions: semantic envelopes on every graph write, `graph-ingest` as
   sole `ENTITY_STATES` writer, facts-vs-requests (KV Watch vs JetStream), rules
   trigger / components execute (no separate workflow engine), no NATS
   TTL/MaxBytes/MaxAge for live-graph lifecycle.
-- **6-part entity IDs.** Transitional (today, `ComposeEntityID`):
-  `org.platform.domain.system.type.instance` =
-  `<org>.semmachina.<world_ns>.<template>.<type>.<instance>`. Target (SemEngine
-  ADR-102, `pkg/types/entity_id.go`): `org.platform.system.domain.type.instance` —
-  positions 1–2 are the **deployment authority** from `platform.org`/`platform.id`
-  config (never a product name); position 3 (`system`) is the **world namespace**;
-  positions 4–5 are the entity's **`domain.type`**, matching
+- **6-part entity IDs (SemEngine ADR-102, `pkg/types/entity_id.go`).**
+  `org.platform.system.domain.type.instance` =
+  `{org}.{platform}.{world_ns}.{domain}.{type}.{local_id}` — positions 1–2 are the
+  **deployment authority** from `platform.org`/`platform.id` config (never a product
+  name; `platform` defaults to `local`); position 3 (`system`) is the **world
+  namespace**; positions 4–5 are the entity's **`domain.type`**, matching
   `EntityTypeSpec.DomainType`; position 6 is the leaf. **Campaign template
-  provenance** moves from the ID onto the `campaign` entity as a fact. The
-  persisted-ID migration strategy belongs to the cutover work; see ADR-001.
+  provenance** lives on the `campaign` entity (`campaign.template.id`); see ADR-001.
 - Large or cross-cutting changes go through OpenSpec (proposal + tasks + spec
   deltas) before code. Specs are seeded lazily and verified against code.
 - Genuine decisions (irreversible choices, cross-repo contracts) are recorded as

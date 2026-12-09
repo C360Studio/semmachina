@@ -2,11 +2,12 @@
 
 ## Context
 
-The archived acceptance intentionally stops at the guarantees the current SemStreams release can
-support. Package validation, import classification, world-rule checks, and effect gates protect
-canonical truth locally. Hint progression is deterministic and bounded. Sequential companion
-redelivery converges on one logical task and resolution. The remaining guarantees cross substrate
-atomicity or revision boundaries and therefore stay blocked upstream.
+The archived acceptance intentionally stops at the guarantees the pinned `SemEngine` substrate
+and current `SemMachina` persona runner support. Package validation, import classification,
+world-rule checks, and effect gates protect canonical truth locally. Hint progression is
+deterministic and bounded. Sequential companion redelivery converges on one logical task and
+resolution. The remaining guarantees cross substrate atomicity, revision, or durable dispatch
+fencing boundaries and therefore stay tracked here.
 
 ## Goals / Non-Goals
 
@@ -27,9 +28,10 @@ atomicity or revision boundaries and therefore stay blocked upstream.
 ### D1 — Canonical truth protection closes at the substrate write boundary
 
 SemMachina will continue to register canonical solution and truth-status predicates as protected.
-Once #818 exposes the required enforcement point, graph-ingest and authorized operator mutation
-paths will reject changes to resident protected values. Tests will prove the original authored
-value remains resident after each rejected write class.
+Once `SemEngine`'s write-seam protected-predicate enforcement (historical `#818`) is wired,
+graph-ingest and authorized operator mutation paths will reject changes to resident protected
+values. Tests will prove the original authored value remains resident after each rejected write
+class.
 
 ### D2 — Knowledge reset is revision-driven and conditional
 
@@ -49,17 +51,17 @@ request publication, response processing, and resolution commit.
 
 - Upstream APIs may differ from the issue sketches; update this design before implementation if
   their released contracts change the authority boundary.
-- A dependency bump may affect unrelated SemStreams integration; run the complete repository gate.
+- A substrate dependency bump may affect unrelated `SemEngine` integration; run the complete repository gate.
 - Provider-side behavior beyond an idempotently published request remains outside SemMachina's
   authority unless the provider offers and honors its own idempotency contract.
 
 ## Migration Plan
 
-1. Wait for each linked issue to close in a released SemStreams tag and update the pinned module.
-2. Add failing domain and integration tests against the released primitive.
-3. Implement the smallest SemMachina wiring at the existing component boundary.
+1. Obtain proposal approval for the write-seam, conditional-reconcile, and persona-layer durable dispatch fencing boundaries.
+2. Add and observe failing domain and integration tests (`RED`, matching Tasks 1.2, 2.2, and 3.2) against each enforcement, revision, and crash-fencing boundary on the unmodified implementation.
+3. Implement the smallest `SemMachina` wiring once at each boundary (`SemEngine` write-seam protected predicates, `pkg/projection` conditional reconcile, and `SemMachina` persona-layer durable dispatch fencing) and verify all tests pass.
 4. Run architecture, code, security, race, deterministic E2E, lint, build, and strict spec gates.
 
 ## Open Questions
 
-No local design choice can unblock implementation while #818, #851, and #807 remain open.
+Proposal approval and wiring sign-off for `SemMachina`'s write-seam protected-predicate enforcement (historical `#818`), conditional-reconcile hint reset (historical `#851`), and persona-layer durable dispatch fencing (historical `#807`) remain open before implementation.
