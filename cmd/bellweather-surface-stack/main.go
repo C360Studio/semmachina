@@ -157,7 +157,7 @@ func run(ctx context.Context, opts options) (runErr error) {
 		return fmt.Errorf("compose readiness location: %w", err)
 	}
 	graphqlURL := "http://" + opts.graphAddr + "/graphql"
-	if err := awaitGraphQL(runtimeCtx, graphqlURL, locationPrefix, locationID); err != nil {
+	if err := awaitGraphQL(runtimeCtx, graphqlURL, worldPrefix, locationPrefix, locationID); err != nil {
 		return fmt.Errorf("SemEngine GraphQL readiness: %w", err)
 	}
 

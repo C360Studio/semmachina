@@ -10,20 +10,27 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	semtypes "github.com/c360studio/semengine/pkg/types"
+
+	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
-const maxProbeBody = 1 << 20
+const (
+	maxProbeBody       = 1 << 20
+	maxPathSearchNodes = 500
+)
 
 var graphqlHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
-func awaitGraphQL(ctx context.Context, endpoint, prefix, locationID string) error {
+func awaitGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, locationID string) error {
 	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	var last error
 	for {
-		err := probeGraphQL(ctx, endpoint, prefix, locationID)
+		err := probeGraphQL(ctx, endpoint, worldPrefix, locationPrefix, locationID)
 		if err == nil {
 			return nil
 		}
@@ -42,7 +49,7 @@ type graphqlExtensions struct {
 	DamagedEntities int `json:"damagedEntities"`
 }
 
-func probeGraphQL(ctx context.Context, endpoint, prefix, locationID string) error {
+func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, locationID string) error {
 	found := false
 	cursor := ""
 	seenCursors := make(map[string]bool)
@@ -63,7 +70,7 @@ func probeGraphQL(ctx context.Context, endpoint, prefix, locationID string) erro
 		}
 		if err := postGraphQL(ctx, endpoint,
 			`query($prefix:String!,$cursor:String){entitiesByPrefix(prefix:$prefix,limit:999,cursor:$cursor){entities{id} next_cursor}}`,
-			map[string]any{"prefix": prefix, "cursor": cursor}, &prefixResponse); err != nil {
+			map[string]any{"prefix": locationPrefix, "cursor": cursor}, &prefixResponse); err != nil {
 			return err
 		}
 		if len(prefixResponse.Errors) != 0 {
@@ -111,20 +118,35 @@ func probeGraphQL(ctx context.Context, endpoint, prefix, locationID string) erro
 	if pathResponse.Extensions != nil && pathResponse.Extensions.DamagedEntities > 0 {
 		return errors.New("pathSearch reported damaged entities")
 	}
-	return validatePathSearchProbe(pathResponse.Data.PathSearch, locationID)
+	return validatePathSearchProbe(pathResponse.Data.PathSearch, worldPrefix, locationID)
 }
 
-func validatePathSearchProbe(raw json.RawMessage, locationID string) error {
+func isScopedEntityID(id, worldPrefix string) bool {
+	if worldPrefix == "" || semtypes.ValidateEntityID(id) != nil {
+		return false
+	}
+	parts := strings.Split(id, ".")
+	prefixParts := strings.Split(worldPrefix, ".")
+	if len(prefixParts) != 3 || len(parts) != 6 {
+		return false
+	}
+	return parts[0] == prefixParts[0] && parts[1] == prefixParts[1] && parts[2] == prefixParts[2]
+}
+
+func validatePathSearchProbe(raw json.RawMessage, worldPrefix, locationID string) error {
+	if !isScopedEntityID(locationID, worldPrefix) {
+		return errors.New("pathSearch start entity is outside configured world scope")
+	}
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return errors.New("pathSearch result is absent")
 	}
 	var result struct {
 		Entities []struct {
 			ID    string `json:"id"`
-			Depth int    `json:"depth"`
+			Depth *int   `json:"depth"`
 		} `json:"entities"`
-		Paths     [][]map[string]json.RawMessage `json:"paths"`
-		Truncated *bool                          `json:"truncated"`
+		Paths     []json.RawMessage `json:"paths"`
+		Truncated *bool             `json:"truncated"`
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return errors.New("pathSearch result is malformed")
@@ -135,17 +157,37 @@ func validatePathSearchProbe(raw json.RawMessage, locationID string) error {
 	if *result.Truncated {
 		return errors.New("pathSearch result was truncated")
 	}
-	if len(result.Entities) == 0 || result.Entities[0].ID != locationID || result.Entities[0].Depth != 0 {
+	if len(result.Entities) == 0 || len(result.Entities) > maxPathSearchNodes {
+		return errors.New("pathSearch entity count is outside [1, 500]")
+	}
+	if result.Entities[0].ID != locationID || result.Entities[0].Depth == nil || *result.Entities[0].Depth != 0 {
 		return errors.New("pathSearch start entity is missing or mismatched")
 	}
-	if len(result.Paths) != len(result.Entities) || len(result.Paths[0]) != 0 {
+	if len(result.Paths) != len(result.Entities) || !bytes.Equal(bytes.TrimSpace(result.Paths[0]), []byte("[]")) {
 		return errors.New("pathSearch paths do not align with entities")
 	}
+	seen := map[string]bool{locationID: true}
 	for idx := 1; idx < len(result.Entities); idx++ {
-		if result.Entities[idx].Depth != 1 || len(result.Paths[idx]) != 1 {
+		node := result.Entities[idx]
+		if node.Depth == nil || *node.Depth != 1 {
+			return errors.New("pathSearch neighbor depth is missing or not 1")
+		}
+		if !isScopedEntityID(node.ID, worldPrefix) {
+			return errors.New("pathSearch neighbor is outside configured world scope")
+		}
+		if seen[node.ID] {
+			return errors.New("pathSearch repeated a node")
+		}
+		seen[node.ID] = true
+
+		if bytes.Equal(bytes.TrimSpace(result.Paths[idx]), []byte("null")) {
+			return errors.New("pathSearch depth-1 path is null")
+		}
+		var path []map[string]json.RawMessage
+		if err := json.Unmarshal(result.Paths[idx], &path); err != nil || len(path) != 1 {
 			return errors.New("pathSearch depth-1 path is malformed")
 		}
-		edge := result.Paths[idx][0]
+		edge := path[0]
 		for _, retired := range []string{"from_entity_id", "to_entity_id", "edge_type"} {
 			if _, present := edge[retired]; present {
 				return errors.New("pathSearch edge contains a retired beta.159 member")
@@ -155,8 +197,14 @@ func validatePathSearchProbe(raw json.RawMessage, locationID string) error {
 		if err != nil {
 			return err
 		}
-		if !ok || normalized.From != locationID || normalized.To != result.Entities[idx].ID {
+		if !ok || normalized.From != locationID || normalized.To != node.ID {
 			return errors.New("pathSearch edge does not match start and neighbor")
+		}
+		if !isScopedEntityID(normalized.From, worldPrefix) || !isScopedEntityID(normalized.To, worldPrefix) {
+			return errors.New("pathSearch edge endpoint is outside configured world scope")
+		}
+		if err := vocabulary.ValidatePredicate(vocabulary.Predicate(normalized.Predicate)); err != nil {
+			return errors.New("pathSearch edge predicate is not canonical")
 		}
 	}
 	return nil

@@ -155,6 +155,74 @@ function record(value: unknown): JsonRecord | undefined {
 
 export type TripleObjectValidationResult = 'ok' | 'malformed' | 'out_of_scope';
 
+export const KNOWN_STRING_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
+	'world.entity.kind',
+	'world.entity.name',
+	'world.entity.description',
+	'character.status.current',
+	'campaign.seed.value',
+	'campaign.template.id',
+	'campaign.experience.persona-pack',
+	'campaign.experience.mechanics-pack',
+	'campaign.import.completed',
+	'turn.phase.current',
+	'turn.action.ref',
+	'turn.case-decision.ref',
+	'turn.case-decision.kind',
+	'turn.companion-decision.ref',
+	'turn.companion-stage.ref',
+	'turn.companion.trigger-kind',
+	'turn.companion.trigger-source',
+	'turn.knowledge.ref',
+	'turn.accusation.ref',
+	'turn.case-progress.ref',
+	'turn.verdict.plausibility',
+	'turn.verdict.risk',
+	'turn.verdict.consequence',
+	'turn.verdict.ref',
+	'turn.roll.band',
+	'turn.roll.ref',
+	'turn.effects.batch',
+	'turn.effects.ref',
+	'turn.narration.ref',
+	'turn.failure.reason',
+	'turn.failure.ref',
+	'case.lifecycle.phase',
+	'case.lifecycle.event-id',
+	'case.lifecycle.event-kind',
+	'case.lifecycle.from-phase',
+	'case.lifecycle.to-phase',
+	'case.transition.source',
+	'case.transition.at',
+	'case.transition.from',
+	'evidence.truth.status',
+	'evidence.reveal.phase',
+	'evidence.reveal.kind',
+	'belief.stance.current',
+	'revelation.turn.id',
+	'revelation.testimony.ref',
+	'companion.candidate.policy',
+	'companion.bond.policy'
+]);
+
+export const KNOWN_NUMERIC_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
+	'character.attribute.health',
+	'character.attribute.stamina',
+	'character.attribute.resolve',
+	'item.attribute.quantity',
+	'scene.attribute.tension',
+	'turn.roll.total',
+	'turn.resume.attempts',
+	'case.requirement.suspects',
+	'case.requirement.evidence',
+	'case.timeline.order',
+	'companion.bond.hint-level'
+]);
+
+export const KNOWN_BOOLEAN_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
+	'turn.verdict.requires-roll'
+]);
+
 export function validateDeclaredTripleObject(
 	predicate: string,
 	object: unknown,
@@ -167,6 +235,33 @@ export function validateDeclaredTripleObject(
 	if (KNOWN_WORLD_REFERENCE_PREDICATES.has(predicate)) {
 		if (typeof object !== 'string' || !isCanonicalEntityId(object)) return 'malformed';
 		return isScopedEntityId(object, scope.basePrefix) ? 'ok' : 'out_of_scope';
+	}
+	if (predicate === LATITUDE) {
+		return typeof object === 'number' && Number.isFinite(object) && object >= -90 && object <= 90
+			? 'ok'
+			: 'malformed';
+	}
+	if (predicate === LONGITUDE) {
+		return typeof object === 'number' && Number.isFinite(object) && object >= -180 && object <= 180
+			? 'ok'
+			: 'malformed';
+	}
+	if (predicate === LOCATION_NAME) {
+		return typeof object === 'string' && object.length > 0 && object.length <= 512
+			? 'ok'
+			: 'malformed';
+	}
+	if (predicate === LOCATION_KIND) {
+		return typeof object === 'string' && object.length > 0 ? 'ok' : 'malformed';
+	}
+	if (KNOWN_STRING_LITERAL_PREDICATES.has(predicate)) {
+		return typeof object === 'string' ? 'ok' : 'malformed';
+	}
+	if (KNOWN_NUMERIC_LITERAL_PREDICATES.has(predicate)) {
+		return typeof object === 'number' && Number.isFinite(object) ? 'ok' : 'malformed';
+	}
+	if (KNOWN_BOOLEAN_LITERAL_PREDICATES.has(predicate)) {
+		return typeof object === 'boolean' ? 'ok' : 'malformed';
 	}
 	if (
 		typeof object === 'string' ||
@@ -506,7 +601,7 @@ export function createWorldProjectionAdapter(
 		}
 
 		const connections = new Set<string>();
-		const seenNeighbors = new Set<string>();
+		const seenNodes = new Set<string>([location.id]);
 		for (let index = 1; index < result.entities.length; index += 1) {
 			const node = record(result.entities[index]);
 			if (
@@ -520,8 +615,8 @@ export function createWorldProjectionAdapter(
 			if (!isScopedEntityId(node.id, scope.basePrefix)) {
 				throw new ProjectionError('scope_violation');
 			}
-			if (seenNeighbors.has(node.id)) throw new ProjectionError('invalid_upstream');
-			seenNeighbors.add(node.id);
+			if (seenNodes.has(node.id)) throw new ProjectionError('invalid_upstream');
+			seenNodes.add(node.id);
 
 			const path = result.paths[index];
 			if (!Array.isArray(path) || path.length !== 1) {

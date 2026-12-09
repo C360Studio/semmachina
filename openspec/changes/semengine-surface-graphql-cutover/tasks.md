@@ -15,5 +15,9 @@
 - [x] 4.1 Remove `github.com/c360studio/semstreams` and both `replace` directives from `go.mod` (`go.mod:7,104-108`), clean the two dead `semstreams` strings from `internal/ledger/purity_test.go` (`purity_test.go:38-39`), and run `go mod tidy` keeping `github.com/c360studio/semengine v0.1.0-alpha.14` pinned. Acceptance: `git grep 'github.com/c360studio/semstreams' -- '*.go' go.mod go.sum` returns zero matches.
 - [x] 4.2 Run full verification gates: `task verify`, `task test:acceptance`, `task test:e2e`, `task smoke:surface:isolation`, and `task smoke:surface:preflight`, plus `task mutate:check` on non-trivial Go logic. Acceptance: all gates pass with zero skips or warnings.
 
-## 5. Archive OpenSpec Change
-- [ ] 5.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.
+## 5. Round-1 Review Fixes (`#23#issuecomment-7541631961`)
+- [x] 5.1 Enforce declared literal contracts (text, coordinates, numeric, boolean) in `validateDeclaredTripleObject` (`web/src/lib/server/world-projection.ts`) before unknown-predicate primitive fallback, with location and exact-clock refusal tests in `world-projection.test.ts` and `clock-projection.test.ts`.
+- [x] 5.2 Harden `validatePathSearchProbe` (`cmd/bellweather-surface-stack/graphql.go`) for explicit `*int` depth, non-null `[]` start path, canonical 3-segment predicates, configured world-scoped 6-part IDs, `<= 500` node cap, and node uniqueness including `startEntity`, and seed `seenNodes` with `startEntity` in `web/src/lib/server/world-projection.ts`, with unit tests and `ateam mutate` detection proof.
+
+## 6. Archive OpenSpec Change
+- [ ] 6.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.

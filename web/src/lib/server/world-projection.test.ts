@@ -858,6 +858,31 @@ describe('fixed SemEngine GraphQL adapter', () => {
 		});
 	});
 
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
+	it('refuses a depth-1 repeat of startEntity on any predicate in pathSearch', async () => {
+		const config = loadDeploymentConfig(environment);
+		const adapter = createWorldProjectionAdapter(
+			config,
+			queuedFetch([
+				jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A)]) } }),
+				jsonResponse({
+					data: {
+						pathSearch: pathSearchResult(LOCATION_A, [
+							{
+								from: LOCATION_A,
+								to: LOCATION_A,
+								predicate: 'world.entity.belongs-to'
+							}
+						])
+					}
+				})
+			])
+		);
+		await expect(adapter.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
+			code: 'invalid_upstream'
+		});
+	});
+
 	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		[
@@ -879,6 +904,16 @@ describe('fixed SemEngine GraphQL adapter', () => {
 					predicate: 'world.entity.description',
 					object: 'private',
 					source: 'author'
+				}),
+			'invalid_upstream'
+		],
+		[
+			'numeric world.entity.description on location',
+			(candidate: ReturnType<typeof entity>) =>
+				candidate.triples.push({
+					subject: LOCATION_A,
+					predicate: 'world.entity.description',
+					object: 99
 				}),
 			'invalid_upstream'
 		],
@@ -1026,6 +1061,45 @@ describe('fixed SemEngine GraphQL adapter', () => {
 			code: 'invalid_clock'
 		});
 	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		['boolean world.entity.name', 'world.entity.name', true],
+		['numeric world.entity.description', 'world.entity.description', 42],
+		['out-of-range geo.location.latitude', 'geo.location.latitude', 120]
+	])(
+		'fails closed when exact clock read carries malformed declared literal %s',
+		async (_label, literalPredicate, badValue) => {
+			const config = loadDeploymentConfig({
+				...environment,
+				SEMMACHINA_CLOCK_ENTITY_ID: CLOCK_ID,
+				SEMMACHINA_CLOCK_PREDICATE: 'campaign.clock.current',
+				SEMMACHINA_CLOCK_LABEL: 'Village time',
+				SEMMACHINA_CLOCK_UNIT: 'minute',
+				SEMMACHINA_CLOCK_VALUE_TYPE: 'number'
+			});
+			const adapter = createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([]) } }),
+					jsonResponse({
+						data: {
+							entity: exactEntity({
+								id: CLOCK_ID,
+								triples: [
+									{ subject: CLOCK_ID, predicate: 'campaign.clock.current', object: 317 },
+									{ subject: CLOCK_ID, predicate: literalPredicate, object: badValue }
+								]
+							})
+						}
+					})
+				])
+			);
+			await expect(adapter.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
+				code: 'invalid_clock'
+			});
+		}
+	);
 
 	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([

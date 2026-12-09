@@ -76,25 +76,39 @@ func TestRequirePaidOptInDoesNotEchoSecrets(t *testing.T) {
 
 // spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
 func TestProbeGraphQLRequiresKnownLocationAndPathSearchShape(t *testing.T) {
-	locationID := "c360.local.run.world.location.fete-green-place"
-	neighborID := "c360.local.run.world.location.maze-entry"
-	original := graphqlHTTPClient
-	graphqlHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		var request struct {
-			Query string `json:"query"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Error(err)
-		}
-		body := `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","predicate":"location.relation.connects-to","to":"` + neighborID + `"}]],"truncated":false}}}`
-		if strings.Contains(request.Query, "entitiesByPrefix") {
-			body = `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`
-		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
-	})}
-	defer func() { graphqlHTTPClient = original }()
-	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err != nil {
-		t.Fatalf("probeGraphQL() = %v", err)
+	worldPrefix := "c360.local.run"
+	locationPrefix := worldPrefix + ".world.location"
+	locationID := locationPrefix + ".fete-green-place"
+	neighborID := locationPrefix + ".maze-entry"
+	for _, test := range []struct {
+		name, pathBody string
+	}{
+		{
+			name:     "connected neighbor",
+			pathBody: `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","predicate":"location.relation.connects-to","to":"` + neighborID + `"}]],"truncated":false}}}`,
+		},
+		{
+			name:     "isolated start entity",
+			pathBody: `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":false}}}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withGraphQLTransport(t, func(r *http.Request) string {
+				var request struct {
+					Query string `json:"query"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+				}
+				if strings.Contains(request.Query, "entitiesByPrefix") {
+					return `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`
+				}
+				return test.pathBody
+			})
+			if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", worldPrefix, locationPrefix, locationID); err != nil {
+				t.Fatalf("probeGraphQL() = %v", err)
+			}
+		})
 	}
 }
 
@@ -104,7 +118,9 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 // spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
 func TestProbeGraphQLRefusesAbsentNullTruncatedDamagedAndErrors(t *testing.T) {
-	locationID := "c360.local.run.world.location.fete-green-place"
+	worldPrefix := "c360.local.run"
+	locationPrefix := worldPrefix + ".world.location"
+	locationID := locationPrefix + ".fete-green-place"
 	validPath := `{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":false}`
 	for _, test := range []struct{ name, pathBody string }{
 		{"absent", `{"data":{}}`},
@@ -125,7 +141,7 @@ func TestProbeGraphQLRefusesAbsentNullTruncatedDamagedAndErrors(t *testing.T) {
 				}
 				return test.pathBody
 			})
-			if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
+			if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", worldPrefix, locationPrefix, locationID); err == nil {
 				t.Fatal("probeGraphQL() error = nil")
 			}
 		})
@@ -134,30 +150,55 @@ func TestProbeGraphQLRefusesAbsentNullTruncatedDamagedAndErrors(t *testing.T) {
 
 // spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
 func TestProbeGraphQLRefusesMalformedPathSearchMembers(t *testing.T) {
-	locationID := "c360.local.run.world.location.fete-green-place"
-	neighborID := "c360.local.run.world.location.maze-entry"
-	for _, body := range []string{
-		`{"data":{"pathSearch":{"entities":[],"paths":[],"truncated":false}}}`,
-		`{"data":{"pathSearch":{"entities":[{"id":"wrong","depth":0}],"paths":[[]],"truncated":false}}}`,
-		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{}]],"truncated":false}}}`,
-		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `"}]],"truncated":false}}}`,
-		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"","to":"` + neighborID + `","predicate":"p"}]],"truncated":false}}}`,
-		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from_entity_id":"` + locationID + `","to_entity_id":"` + neighborID + `","edge_type":"p"}]],"truncated":false}}}`,
-		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"p","extra":"x"}]],"truncated":false}}}`,
+	worldPrefix := "c360.local.run"
+	locationPrefix := worldPrefix + ".world.location"
+	locationID := locationPrefix + ".fete-green-place"
+	neighborID := locationPrefix + ".maze-entry"
+	foreignID := "c360.local.run2.world.location.maze-entry"
+
+	// Build a 501-node payload (> maxPathSearchNodes = 500).
+	overCapEntities := make([]string, 0, maxPathSearchNodes+1)
+	overCapPaths := make([]string, 0, maxPathSearchNodes+1)
+	overCapEntities = append(overCapEntities, `{"id":"`+locationID+`","depth":0}`)
+	overCapPaths = append(overCapPaths, `[]`)
+	for i := 1; i <= maxPathSearchNodes; i++ {
+		id := fmt.Sprintf("%s.place-%03d", locationPrefix, i)
+		overCapEntities = append(overCapEntities, `{"id":"`+id+`","depth":1}`)
+		overCapPaths = append(overCapPaths, `[{"from":"`+locationID+`","to":"`+id+`","predicate":"location.relation.connects-to"}]`)
+	}
+	overCapBody := `{"data":{"pathSearch":{"entities":[` + strings.Join(overCapEntities, ",") + `],"paths":[` + strings.Join(overCapPaths, ",") + `],"truncated":false}}}`
+
+	for _, test := range []struct{ name, body string }{
+		{"empty entities", `{"data":{"pathSearch":{"entities":[],"paths":[],"truncated":false}}}`},
+		{"wrong start entity", `{"data":{"pathSearch":{"entities":[{"id":"` + neighborID + `","depth":0}],"paths":[[]],"truncated":false}}}`},
+		{"omitted start depth", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `"}],"paths":[[]],"truncated":false}}}`},
+		{"null start path", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[null],"truncated":false}}}`},
+		{"omitted neighbor depth", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `"}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"location.relation.connects-to"}]],"truncated":false}}}`},
+		{"empty edge object", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{}]],"truncated":false}}}`},
+		{"missing predicate", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `"}]],"truncated":false}}}`},
+		{"non-canonical predicate", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"not_canonical"}]],"truncated":false}}}`},
+		{"foreign neighbor scope", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + foreignID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + foreignID + `","predicate":"location.relation.connects-to"}]],"truncated":false}}}`},
+		{"repeated start entity at depth 1", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + locationID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + locationID + `","predicate":"location.relation.connects-to"}]],"truncated":false}}}`},
+		{"duplicate neighbor", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"location.relation.connects-to"}],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"world.relation.knows"}]],"truncated":false}}}`},
+		{"retired beta159 edge", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from_entity_id":"` + locationID + `","to_entity_id":"` + neighborID + `","edge_type":"location.relation.connects-to"}]],"truncated":false}}}`},
+		{"extra edge key", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"location.relation.connects-to","extra":"x"}]],"truncated":false}}}`},
+		{"over 500 node cap", overCapBody},
 	} {
-		withGraphQLTransport(t, func(r *http.Request) string {
-			var request struct {
-				Query string `json:"query"`
+		t.Run(test.name, func(t *testing.T) {
+			withGraphQLTransport(t, func(r *http.Request) string {
+				var request struct {
+					Query string `json:"query"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&request)
+				if strings.Contains(request.Query, "entitiesByPrefix") {
+					return `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`
+				}
+				return test.body
+			})
+			if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", worldPrefix, locationPrefix, locationID); err == nil {
+				t.Fatalf("probeGraphQL() accepted %s", test.name)
 			}
-			_ = json.NewDecoder(r.Body).Decode(&request)
-			if strings.Contains(request.Query, "entitiesByPrefix") {
-				return `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`
-			}
-			return body
 		})
-		if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
-			t.Fatalf("probeGraphQL() accepted %s", body)
-		}
 	}
 }
 

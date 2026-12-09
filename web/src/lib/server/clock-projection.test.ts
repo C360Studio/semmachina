@@ -210,7 +210,13 @@ describe('projectClockFact', () => {
 		['null object', { predicate: 'campaign.clock.note', object: null }],
 		['object literal', { predicate: 'campaign.clock.note', object: { nested: true } }],
 		['non-entity location reference', { predicate: 'world.location.current', object: 'not-an-id' }],
-		['non-entity case reference', { predicate: 'case.solution.method', object: 42 }]
+		['non-entity case reference', { predicate: 'case.solution.method', object: 42 }],
+		['boolean world.entity.name', { predicate: 'world.entity.name', object: true }],
+		['numeric world.entity.description', { predicate: 'world.entity.description', object: 7 }],
+		['out-of-range geo.location.latitude', { predicate: 'geo.location.latitude', object: 120 }],
+		['out-of-range geo.location.longitude', { predicate: 'geo.location.longitude', object: -181 }],
+		['string numeric attribute', { predicate: 'character.attribute.health', object: 'full' }],
+		['string boolean flag', { predicate: 'turn.verdict.requires-roll', object: 'yes' }]
 	])('rejects malformed unrelated value: %s', (_name, fields) => {
 		expect(
 			projectClockFact(configured, scope, {
