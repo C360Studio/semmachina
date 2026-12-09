@@ -1,6 +1,7 @@
 # Bound Turn Redelivery, Detect Stalled Turns Live, Clarify Wrong Accusations, and Record Turn Loop & Timing Facts
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:06255df81f98
 
 ## Decisions you are making by approving
 

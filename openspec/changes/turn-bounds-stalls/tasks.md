@@ -1,6 +1,6 @@
 ## 1. Approval
 
-- [ ] 1.1 Approve `proposal.md`, `design.md`, and `specs/{turn-sequencing,campaign-ledger}/spec.md` at the current `spec:queue` digest. Hold: OPEN-Q proposal awaits owner approval
+- [ ] 1.1 Approve `proposal.md`, `design.md`, and `specs/{turn-sequencing,campaign-ledger}/spec.md` at the current `spec:queue` digest.
 
 ## 2. Bounded Consumer Redelivery (D1)
 
