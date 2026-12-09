@@ -12,10 +12,11 @@ rebound, so an unhandled permanent failure does not redeliver indefinitely on `A
 
 ### Requirement: Stalled turns are detected and revisited while running
 Each non-terminal turn phase SHALL have a `5m` operational `deadline` + `on_deadline` rule
-publishing `semmachina.turn.stalled.<phase>` on `TURN_STAGES`. A durable stall consumer SHALL check
-live queued work, reuse the reconciler's attempt budget and stranded-turn disposition, revisit via
-delayed redelivery while that same phase persists, and acknowledge once the turn leaves that phase
-or becomes terminal.
+publishing `semmachina.turn.stalled.<phase>` on `TURN_STAGES`. A durable stall consumer SHALL allow
+at most one recovery attempt or artifact sighting per scheduled revisit for the same turn and phase,
+apply recovery or abandonment only while that expected phase is current (including at the terminal
+write), revisit via delayed redelivery while that phase persists, and acknowledge once left or
+terminal.
 
 #### Scenario: Turn stalled while process stays up is revisited and recovered or abandoned
 - **WHEN** a turn remains parked in a non-terminal phase past its stage deadline while the server
@@ -25,17 +26,18 @@ or becomes terminal.
   revisits the turn while that same phase persists, and the turn is re-triggered within its attempt
   budget or ended with `turn-stranded` once exhausted
 
-#### Scenario: Queued work and duplicate stall checks spend no extra attempts
-- **WHEN** a stall check (or duplicate delivery of a check) observes queued stage or persona work
-  for the turn
-- **THEN** the stall consumer leaves the turn alone without spending an attempt or spawning an
-  extra task, and schedules a delayed revisit while that phase persists
+#### Scenario: Duplicate after attempt write or queued work spends no extra attempt
+- **WHEN** a duplicate stall check arrives after an artifact-only attempt write (before the next
+  revisit is due) or while stage or persona work is queued
+- **THEN** the stall consumer spends no further attempt and spawns no extra task, while a later due
+  revisit can still make progress
 
-#### Scenario: Stale phase notification and queue read failure are handled safely
-- **WHEN** a stall check arrives for a phase the turn already left (including after turn
-  completion) or when reading live queues fails
-- **THEN** a stale phase notification is acknowledged as a harmless no-op, whereas a failed queue
-  read is retried and never treated as absence of work
+#### Scenario: Phase advance before abandonment and stale or failed-read checks are safe
+- **WHEN** a turn advances out of the stalled phase before the terminal abandonment write commits,
+  a stale phase notification arrives (including after completion), or reading live queues fails
+- **THEN** the revision-fenced abandonment write is refused so the advancing turn continues
+  unharmed, stale notifications acknowledge harmlessly, and failed queue reads retry without
+  treating work as absent
 
 ### Requirement: Turn timing, failing persona loop, and cap facts are graph predicates
 The turn entity SHALL project `turn.time.started` (RFC3339Nano) at birth and `turn.time.ended` on

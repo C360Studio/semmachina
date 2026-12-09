@@ -8,7 +8,7 @@ Verified in this session at `6fce17b` and `semengine@v0.1.0-alpha.15` in `GOMODC
 - `internal/stage/loopfailure.go:284-294` and `internal/ledger/stream.go:120-130`: both set `MaxDeliver: 0`; unit tests `internal/stage/loopfailure_test.go:365` and `internal/ledger/stream_test.go:115` assert `0`.
 - `semengine@v0.1.0-alpha.15/processor/rule/definition.go:77-85`, `deadline.go:29-66`, and `natsclient/delivery_settlement.go:118-124`: native `deadline` (`1s`–`720h`) + `on_deadline` rules fire once per condition entry via `RULE_DEADLINES`; `DelayedDeliveryRetry` schedules `NakWithDelay` on semantic retry (`internal/graphio/durable.go:15,185-199`).
 - `internal/rulepack/pack.go:122-124`, `config.go:28-91`, `subjects.go:25-61`: `turn-sequencing.json` forbids `Deadline`; `ProcessorConfig()` composes additional rule sets and declares `TURN_STAGES` output ports (`StageSubjectFilter = "semmachina.turn.>"`).
-- `internal/boot/engine.go:833-865` and `internal/resume/reconcile.go:64,345-474`: `Reconciler` runs only at boot (`StepResume`), bounded by `const MaxAttempts = 2`.
+- `internal/boot/engine.go:833-865`, `internal/resume/reconcile.go:64,345-474,680-690`, and `internal/graphio/store.go:295,560-596`: `Reconciler` runs only at boot (`StepResume`), bounded by `const MaxAttempts = 2`, stamping `Triple.Timestamp` on `turn.resume.attempts`; `Store.GetEntityExact` returns `KVRevision` and `Store.ReconcileAt` fences writes against stale revisions via SemEngine's `projection.MutationRevisionConflict`.
 - `openspec/specs/mystery-case/spec.md:58-63,93-97`, `internal/rulepack/caseflow.go:23-28`, `internal/caseflow/caseflow.go:48-54`, `internal/accusation/consumer.go:123-139`: wrong accusations stay in `accusation` with no partial disclosure and permit subsequent accusations until a correct one enters `denouement`.
 - `internal/persona/failure.go:107-262`, `internal/persona/spec.go:89-97`, `internal/stage/loopfailure.go:439-481`: `LoopID`, `Iterations`, and role budget `Spec.MaxIterations` are formatted only into prose behind `turn.failure.ref`.
 - `internal/vocabulary/predicates.go:26-131`, `internal/turn/recorder.go:325-348,681-738`, `internal/payload/{turnstate,turnresume}.go`, `internal/projectioncontract/contracts.go:85-96`: no `turn.time.*`, `turn.loop.*`, or `turn.resume.cap` predicates exist; `TurnBirthContract` and `phase-state` are distinct groups, so `phase-state` reconciles preserve birth predicates.
@@ -31,12 +31,12 @@ Verified in this session at `6fce17b` and `semengine@v0.1.0-alpha.15` in `GOMODC
 
 ### D2. Live stalled-turn detection and same-phase revisit
 - **Option A (Ruled / Recommended):** Use a `5m` operational per-phase `deadline` + `on_deadline` rule in `internal/rulepack` (one per non-terminal phase, outside `turn-sequencing.json`) publishing `semmachina.turn.stalled.<phase>` on `TURN_STAGES` (captured by `semmachina.turn.>`). Bind a durable stall consumer in `internal/boot/engine.go` (after `StepResume` and `StepStages`) using `DelayedDeliveryRetry` (`30s` default, `MaxDeliver: 0` so revisits continue until resolved) that calls `resume.Reconciler.ReconcileTurn(ctx, turnEntityID, expectedPhase)`:
-  - If the turn has left `expectedPhase` or is terminal (`complete`/`failed`), ack as a harmless stale-phase no-op.
-  - If `WorkQueues.Pending` fails, return a retryable error (never treat a failed queue read as absence of work).
-  - If work is queued for the turn, leave it alone (duplicate checks spend zero attempts and spawn zero tasks) and return a retryable error to revisit after delay.
-  - Otherwise reuse `Reconciler`'s existing attempt budget (`MaxAttempts`) and disposition: count artifact-present sightings, re-trigger mid-stage turns, or end with `FailureTurnStranded`. While the turn remains in `expectedPhase` (non-terminal), return a retryable error so delayed redelivery revisits it; once abandoned/terminal, ack. Keep timing overrides local to test fixtures.
-  - *Cost:* ~150 LOC across `internal/rulepack`, `internal/resume`, `internal/boot`, plus real-NATS integration tests.
-  - *Blast radius:* `internal/rulepack/{config,subjects}.go`, `internal/resume/reconcile.go`, `internal/boot/engine.go`.
+  - Read the authoritative entity and `KVRevision` via `Store.GetEntityExact` (`internal/graphio/store.go:295`). If the turn has left `expectedPhase` or is terminal (`complete`/`failed`), ack as a harmless stale-phase no-op.
+  - **One attempt or artifact sighting per scheduled revisit:** Reuse the existing `turn.resume.attempts` triple's `Timestamp` (`internal/resume/reconcile.go:682`, zero new predicates). If `now - lastAttemptAt < revisitDelay`, treat the delivery as an early duplicate after an attempt/sighting write: spend no further attempt, publish no extra task, and return a delayed retry so a later due revisit can still make progress.
+  - Once due, inspect `WorkQueues.Pending`: return a retryable error on read failure (never treat it as absence of work); if work is queued, leave it alone and return a delayed retry.
+  - **Phase-guarded revision-fenced writes:** Apply the recovery disposition only while `expectedPhase` is current, including at the terminal write. Both the `TurnResume` attempt write and the terminal `FailureTurnStranded` write (`Recorder.FailAt` checking `expectedPhase` and calling `Store.ReconcileAt(..., rev, triples)`, `internal/graphio/store.go:560`) fence on the read `KVRevision`; if the turn advances during the queue scan or `ObjectStore` detail write, SemEngine rejects the stale revision (`MutationRevisionConflict`) and never abandons an advancing turn. Keep timing overrides local to test fixtures.
+  - *Cost:* ~165 LOC across `internal/rulepack`, `internal/resume`, `internal/turn`, `internal/boot`, plus real-NATS integration tests.
+  - *Blast radius:* `internal/rulepack/{config,subjects}.go`, `internal/resume/reconcile.go`, `internal/turn/recorder.go`, `internal/boot/engine.go`.
   - *Forecloses:* Global periodic scans across idle worlds.
 - **Option B:** Use a `type: "cron"` rule running full `Reconciler.Reconcile(ctx)` periodically.
   - *Cost:* ~100 LOC. *Forecloses:* Zero-idle-cost reactive posture (`openspec/project.md:127-132`).
@@ -81,4 +81,4 @@ Verified in this session at `6fce17b` and `semengine@v0.1.0-alpha.15` in `GOMODC
 
 ## Open Questions
 
-- None. Q1 (D3 Option A) and Q2 (D1, D2, D4, D5 revisions) were ruled by the design-question judge at `38a3e53` (`PR #33#issuecomment-7564710871`) and incorporated above.
+- None. Q1 (D3 Option A) and Q2 (D1, D2, D4, D5 revisions, including D2 revisit dedup and `KVRevision`-fenced writes from `PR #33#issuecomment-7564857112`) were ruled and incorporated above.
