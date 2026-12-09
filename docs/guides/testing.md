@@ -27,8 +27,8 @@ must remain Docker-free. A test's directory does not assign its tier: for exampl
 fixture test may live in `internal/e2e` and still belong to the unit lane.
 
 Use unit tests for pure business rules, state machines, parsers, contract validation, and process-local
-collaborators. They should not start `natsclient.NewSharedTestClient`, testcontainers, or the shared
-real-infrastructure harness.
+collaborators. They should not start `testinfra.RunTests`, `testinfra.StartNATSContainer`, or
+`testcontainers` directly.
 
 ### Execution lanes and build tags
 
@@ -94,9 +94,10 @@ components, rule processor, agentic loop, and ingress on a bare broker. Files us
 the checked manifest. The lane runs serial package lifecycles with
 `go test -tags=acceptance -p 1 -timeout=20m -count=1`.
 
-The boot acceptance owns its bare `natsclient.TestClient` because the shared integration harness starts graph
-components itself. Reusing that harness would create competing durable consumers and would no longer prove the
-production boot order.
+The boot acceptance owns its bare NATS container via `testinfra.StartNATSContainer(ctx)` (with its
+own `natsclient.NewClient` / `Connect` and cleanup) because the shared integration harness starts
+graph components itself. Reusing that harness would create competing durable consumers and would no
+longer prove the production boot order.
 
 ### E2E
 
@@ -105,7 +106,8 @@ They use scripted [`internal/mockmodel`](../../internal/mockmodel) responses, so
 calling a remote model. The measured lane is close to 20 minutes locally, so it uses
 `go test -tags=e2e -p 1 -timeout=30m -count=1` to leave a cold hosted runner diagnostic headroom.
 
-State-sensitive scenarios replace the package broker with a fresh SemEngine `natsclient.TestClient` at their
+State-sensitive scenarios replace the package broker with a fresh `nats:2.15.3-alpine` container via
+`testinfra.StartNATSContainer(ctx)` and a connected `natsclient.Client` (`internal/e2e/harness_test.go`) at their
 outer boundary. Subtests and process restarts share that broker so continuity is real within one scenario. Broker
 rotation makes the package serial-only; a structural test rejects any `t.Parallel()` call in the E2E package.
 
@@ -116,8 +118,11 @@ owns the lower-level `internal/resume` work-queue contract.
 
 ## Real-infrastructure harness rules
 
-SemEngine `natsclient.NewSharedTestClient` (pinned to `nats:2.15.3-alpine` via `internal/testinfra`) starts a real NATS test container and returns a connected
-`TestClient`. Its lifecycle belongs at package or top-level acceptance scope:
+`testinfra.RunTests` owns the shared package-level `nats:2.15.3-alpine` container and `graph-ingest`
+harness for `TestMain` across integration, pipeline, and recovery packages. Boot acceptance and E2E
+tests that need a bare broker call `testinfra.StartNATSContainer(ctx)`, own its cleanup closure, and
+construct/connect a `natsclient.Client` via `natsclient.NewClient`. Keep container lifecycles at
+package or top-level acceptance scope:
 
 - create it once in `TestMain` or at the explicit acceptance boundary;
 - terminate it after all owners have stopped;
@@ -142,8 +147,9 @@ therefore to one CI execution lane. The checker also enforces the build-tag mapp
 - duplicate, missing, unsafe, or incorrectly tagged entries;
 - tagged test files absent from the manifest;
 - `_integration_test.go` files absent from the manifest;
-- files that start Docker through the known SemEngine or testinfra constructors but are absent from the
-  manifest; and
+- files that start Docker through the guarded constructors in `scripts/check-test-tiers.sh`
+  (`testcontainers.NewDockerProvider`, `testinfra.RunTests`, or the legacy
+  `natsclient.NewSharedTestClient` guard pattern) but are absent from the manifest; and
 - an untagged `TestMain` that can start Docker; or
 - one package assigned to multiple execution lanes, which would make package-level `go test` selection overlap.
 

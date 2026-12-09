@@ -28,9 +28,10 @@ fencing boundaries and therefore stay tracked here.
 ### D1 — Canonical truth protection closes at the substrate write boundary
 
 SemMachina will continue to register canonical solution and truth-status predicates as protected.
-Once #818 exposes the required enforcement point, graph-ingest and authorized operator mutation
-paths will reject changes to resident protected values. Tests will prove the original authored
-value remains resident after each rejected write class.
+Once `SemEngine`'s write-seam protected-predicate enforcement (historical `#818`) is wired,
+graph-ingest and authorized operator mutation paths will reject changes to resident protected
+values. Tests will prove the original authored value remains resident after each rejected write
+class.
 
 ### D2 — Knowledge reset is revision-driven and conditional
 
@@ -56,11 +57,11 @@ request publication, response processing, and resolution commit.
 
 ## Migration Plan
 
-1. Wait for each linked substrate capability (`#818`, `#851`) to ship in a released `SemEngine` tag and wire durable dispatch fencing (`#807`) in `SemMachina`'s persona layer.
-2. Add failing domain and integration tests against the released primitive.
+1. Wire `SemEngine` write-seam protected predicates (historical `#818`), `pkg/projection` conditional reconcile (historical `#851`), and `SemMachina` persona-layer durable dispatch fencing (historical `#807`) after proposal approval.
+2. Add failing domain and integration tests against each enforcement and fencing boundary.
 3. Implement the smallest SemMachina wiring at the existing component boundary.
 4. Run architecture, code, security, race, deterministic E2E, lint, build, and strict spec gates.
 
 ## Open Questions
 
-No local design choice can unblock implementation while #818, #851, and #807 remain open.
+Proposal approval and wiring sign-off for `SemMachina`'s write-seam protected-predicate enforcement (historical `#818`), conditional-reconcile hint reset (historical `#851`), and persona-layer durable dispatch fencing (historical `#807`) remain open before implementation.

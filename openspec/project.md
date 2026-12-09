@@ -172,9 +172,11 @@ vision but are NOT on the active MVP path.
    proves the capability is not case-specific. The case lifecycle and exact-ID accusation
    verifier complete one mock-model E2E; Gemini is an opt-in smoke, never a CI dependency.
    This stage does not complete the full epistemic or NPC-cognition roadmap stages. The focused
-   `mystery-companion-hardening` follow-up is active but blocked on the SemEngine cutover and the
-   substrate capabilities formerly tracked as SemStreams #818, #851, and #807. It owns post-import truth-write enforcement, revision-safe hint reset, and
-   crash-safe provider dispatch without reopening the completed acceptance proof.
+   `mystery-companion-hardening` follow-up is active on the completed `SemEngine v0.1.0-alpha.15`
+   substrate, awaiting `SemMachina` wiring and verification for post-import truth-write enforcement
+   (formerly SemStreams #818), revision-safe hint reset (formerly SemStreams #851), and `SemMachina`
+   persona-layer durable dispatch fencing (formerly SemStreams #807) without reopening the completed
+   acceptance proof.
 3. **Template proof + place ontology** (complete; archived as
    `2026-08-02-template-place-proof`) — instantiate the same starter world twice;
    swap the narrator/tone pack; swap fiction-heavy vs mechanics-heavy rule packs;

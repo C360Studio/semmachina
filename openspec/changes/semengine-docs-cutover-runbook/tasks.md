@@ -17,5 +17,9 @@
 - [x] 4.1 Audit active docs and specs (`README.md`, `docs/guides/*`, `docs/runbooks/{bellweather-gemini-smoke,creator-surface,semengine-cutover}.md`, `openspec/specs/*`, `openspec/project.md`, `openspec/config.yaml`, `openspec/changes/mystery-companion-hardening/*`) for residual active `SemStreams`, `beta.160`, `2.14.4`, or `semstreams_` references, and confirm `docs/runbooks/semstreams-beta160-migration.md`, `openspec/changes/archive/**`, `docs/migration-evidence/*`, and `docs/smoke-results/*` are untouched. Acceptance: zero unexcused active references remain.
 - [x] 4.2 Run `task verify` and `task default`. Acceptance: both pass cleanly with zero skips or warnings.
 
-## 5. Archive OpenSpec Change
-- [ ] 5.1 After approving review record, archive `openspec/changes/semengine-docs-cutover-runbook/` to `openspec/changes/archive/<date>-semengine-docs-cutover-runbook/` in one docs-only commit with all tasks checked.
+## 5. Round-1 Review Fixes (`#24#issuecomment-7556513061`)
+- [x] 5.1 Replace retired `natsclient.NewSharedTestClient` / `natsclient.TestClient` references in `docs/guides/testing.md` (`lines 30, 97, 108, 119, 145`) with the compiled `testinfra.StartNATSContainer(ctx)`, `natsclient.NewClient`, `testinfra.RunTests`, and `scripts/check-test-tiers.sh:140` guard pattern, and audit all Go symbols, metrics, scripts, and Taskfile targets across all modified docs.
+- [x] 5.2 Align `openspec/project.md:175` and `openspec/changes/mystery-companion-hardening/{proposal,design,tasks}.md` to reflect the completed `SemEngine v0.1.0-alpha.15` cutover and `SemMachina` wiring/persona-layer ownership while keeping `Approved-by:` empty and all `OPEN-Q`/`BLOCKED` holds in force.
+
+## 6. Archive OpenSpec Change
+- [ ] 6.1 After approving review record, archive `openspec/changes/semengine-docs-cutover-runbook/` to `openspec/changes/archive/<date>-semengine-docs-cutover-runbook/` in one docs-only commit with all tasks checked.
