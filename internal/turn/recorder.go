@@ -451,28 +451,32 @@ func PhaseOf(state *graph.EntityState, turnEntityID string) (vocabulary.TurnPhas
 }
 
 // holdsAnotherLiveTurn reports whether the player's pointer already names a turn
-// that is not this one and has not ended.
+// that is not this one and has not ended, alongside the player's authoritative
+// KVRevision for the revision-fenced current-turn write.
 //
-// Every way of failing to find out resolves toward WRITING the pointer rather
-// than toward leaving it where it is, and that polarity is deliberate:
+// When the player entity is absent (ErrEntityNotFound), this returns the wrapped
+// error rather than revision zero: Store.ReconcileAt treats expectedRevision==0
+// as unpinned, so proceeding after an absent read could overwrite a newer live
+// turn installed once the player appears. Returning ErrEntityNotFound performs
+// no pointer write and lets intake retry from a fresh player read.
 //
-//   - The player entity is absent. Nothing is held. The turn's own birth record
-//     may name that player, but beta.160 does not synthesize a relationship
-//     target, so the player remains absent until its own birth record lands.
+// Once the player entity exists, unreadable held-turn anomalies still resolve
+// toward writing the pointer so a corrupt turn never locks out the player:
+//
 //   - A held turn is absent. A turn nobody can find is not one that is running.
 //   - A held turn's record is unreadable — two phases or none. Moving the
 //     pointer HEALS that: leaving it would strand the player behind a turn the
 //     gateway cannot read, which is the lockout this whole design refuses.
 //
-// Only a transport failure is returned as an error, because that one is
-// answerable later: intake naks, redelivers, and asks again.
+// Any player read error (absent or transport) or transport failure reading a
+// held turn is returned as an error so intake naks, redelivers, and asks again.
 func (r *Recorder) holdsAnotherLiveTurn(ctx context.Context, playerID, exceptTurnEntityID string) (bool, uint64, error) {
 	state, rev, err := r.store.GetEntityExact(ctx, playerID)
-	switch {
-	case errors.Is(err, graphio.ErrEntityNotFound):
-		return false, 0, nil
-	case err != nil:
+	if err != nil {
 		return false, 0, fmt.Errorf("read player %s to place their turn pointer: %w", playerID, err)
+	}
+	if rev == 0 {
+		return false, 0, fmt.Errorf("read player %s to place their turn pointer: missing authoritative revision", playerID)
 	}
 
 	held, _ := HeldTurns(state)

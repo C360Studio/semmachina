@@ -31,3 +31,7 @@
 - [x] 7.2 Preserve full supported `turn.loop.id` values up to `payload.MaxTripleObjectBytes` (256 bytes) across both `persona.RecordCapExhausted` and `persona.RecordLoopFailed` (`internal/persona/failure.go:121,177`), keeping 128-byte display clipping confined to explanation prose, and test initial + distinct long-prefix resumed loop IDs on both failure paths.
 - [x] 7.3 Fence `Recorder`'s guarded player pointer writes (`repairResolvedPointer` and `pointPlayerAtTurn` in `internal/turn/recorder.go`) on the player's `GetEntityExact` `KVRevision` via `Store.ReconcileAt` with conflict re-evaluation, and prove via controlled interleaving hooks (unit + real-NATS) that an intervening resolved Turn B survives a stale Turn A repair.
 - [x] 7.4 Tighten `TestConsumerTwoSuccessiveAccusations_WrongStaysInAccusationAndCorrectReachesDenouement` (`internal/accusation/consumer_internal_test.go`) to use distinct matching turn triggers and observe `accusation` -> `denouement` case lifecycle state through `caseflow.NewRecorder` and `caseflow.Workflow()`.
+
+## 8. Round-2 Review Fixes
+
+- [x] 8.1 Return wrapped `graphio.ErrEntityNotFound` (and reject `rev == 0`) from `holdsAnotherLiveTurn` (`internal/turn/recorder.go:469-492`) instead of proceeding to `ReconcileAt(..., 0, ...)` when the player entity is absent, so intake retries from a fresh player read and never overwrites a live turn B installed after the absent read; prove with an absent-player interleaving + redelivery unit test and `task mutate:check` (`verdict: detection`).

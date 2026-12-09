@@ -11,6 +11,7 @@ import (
 	"github.com/c360studio/semengine/pkg/projection"
 
 	"github.com/c360studio/semmachina/internal/content"
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/projectioncontract"
 	"github.com/c360studio/semmachina/internal/turn"
@@ -396,6 +397,61 @@ func TestRecorder_GuardedPlayerPointerWritesFencePlayerRevisionAgainstInterleavi
 		}
 		if got := playerPointers(t, base); len(got) != 1 || got[0] != accB.TurnEntityID {
 			t.Fatalf("player.turn.current = %v, want newer live Turn B (%s) preserved", got, accB.TurnEntityID)
+		}
+	})
+
+	t.Run("absent player on Accept(A) performs no unpinned pointer write and redelivery preserves live turn B", func(t *testing.T) {
+		now := testTime
+		base := newFakeStore()
+		savedPlayer := base.entities[testPlayerID]
+		savedRev := base.revisions[testPlayerID]
+		delete(base.entities, testPlayerID)
+		delete(base.revisions, testPlayerID)
+
+		hooked := &hookedStore{fakeStore: base}
+		var pointerWriteAttempted bool
+		hooked.beforeReconcileAt = func(target projectioncontract.Target, entityID string, _ uint64) {
+			if target == projectioncontract.PlayerCurrentTurn && entityID == testPlayerID {
+				pointerWriteAttempted = true
+				// Simulate player appearing and Turn B installing its live pointer before A writes.
+				base.entities[testPlayerID] = savedPlayer
+				base.revisions[testPlayerID] = savedRev
+				acceptBRec, _ := turn.NewRecorder(base, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+				actB := testAction()
+				actB.ActionID = "act-b-after-absent"
+				if _, bErr := acceptBRec.Accept(t.Context(), actB); bErr != nil {
+					t.Errorf("Accept(B): %v", bErr)
+				}
+			}
+		}
+
+		acceptARec, _ := turn.NewRecorder(hooked, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+		_, err := acceptARec.Accept(t.Context(), testAction())
+		if !errors.Is(err, graphio.ErrEntityNotFound) {
+			t.Fatalf("Accept(A) with absent player err = %v, want wrapped ErrEntityNotFound", err)
+		}
+		if pointerWriteAttempted || base.mergesInto(testPlayerID) != 0 {
+			t.Fatalf("Accept(A) attempted pointer write after absent player read (hook=%v merges=%d)",
+				pointerWriteAttempted, base.mergesInto(testPlayerID))
+		}
+
+		// Player is now materialized and Turn B is accepted as the live turn.
+		base.entities[testPlayerID] = savedPlayer
+		base.revisions[testPlayerID] = savedRev
+		liveRec, _ := turn.NewRecorder(base, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+		actB := testAction()
+		actB.ActionID = "act-b-after-absent"
+		accB, err := liveRec.Accept(t.Context(), actB)
+		if err != nil {
+			t.Fatalf("Accept(B): %v", err)
+		}
+
+		// Redelivery of Turn A after Turn B is live must re-read the player and leave Turn B intact.
+		if _, err := liveRec.Accept(t.Context(), testAction()); err != nil {
+			t.Fatalf("redelivered Accept(A): %v", err)
+		}
+		if got := playerPointers(t, base); len(got) != 1 || got[0] != accB.TurnEntityID {
+			t.Fatalf("player.turn.current after redelivered Accept(A) = %v, want live Turn B (%s) preserved", got, accB.TurnEntityID)
 		}
 	})
 }
