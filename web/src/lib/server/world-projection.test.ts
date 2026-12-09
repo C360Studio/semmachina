@@ -49,10 +49,8 @@ function entity(id: string, name = 'A place') {
 	};
 }
 
-function entityPage(entities: unknown[], next_cursor?: string | null) {
-	return next_cursor === undefined || next_cursor === null
-		? { entities }
-		: { entities, next_cursor };
+function entityPage(entities: unknown[], next_cursor: string | null = null) {
+	return { entities, next_cursor };
 }
 
 function pathSearchResult(
@@ -264,6 +262,32 @@ describe('fixed SemEngine GraphQL adapter', () => {
 			.slice(0, 2)
 			.map((call) => JSON.parse(String(call[1]?.body)));
 		expect(prefixBodies.map((body) => body.variables.cursor)).toEqual([null, 'opaque-2']);
+	});
+
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
+	it.each([
+		['omitted next_cursor on isolated location', [{ entities: [entity(LOCATION_A)] }]],
+		[
+			'empty string next_cursor on isolated location',
+			[{ entities: [entity(LOCATION_A)], next_cursor: '' }]
+		],
+		[
+			'omitted next_cursor on later page',
+			[entityPage([entity(LOCATION_A)], 'opaque-2'), { entities: [entity(LOCATION_B)] }]
+		]
+	])('rejects EntityPage with %s as invalid_upstream', async (_name, pages) => {
+		const config = loadDeploymentConfig(environment);
+		const fetcher = queuedFetch([
+			...pages.map((page) => jsonResponse({ data: { entitiesByPrefix: page } })),
+			jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A) } }),
+			jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_B) } })
+		]);
+		const adapter = createWorldProjectionAdapter(config, fetcher);
+		await expect(adapter.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
+			name: 'ProjectionError',
+			code: 'invalid_upstream'
+		});
+		expect(fetcher).toHaveBeenCalledTimes(pages.length);
 	});
 
 	it.each([

@@ -63,7 +63,8 @@ const graph = http.createServer(async (request, response) => {
 								}
 							]
 						}
-					]
+					],
+					next_cursor: null
 				}
 			};
 		} else if (query.includes('pathSearch')) {

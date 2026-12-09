@@ -878,11 +878,11 @@ export function createWorldProjectionAdapter(
 						page === undefined ||
 						!pageKeys.every((key) => key === 'entities' || key === 'next_cursor') ||
 						!pageKeys.includes('entities') ||
+						!pageKeys.includes('next_cursor') ||
 						!Array.isArray(page.entities) ||
 						!(
-							page.next_cursor === undefined ||
 							page.next_cursor === null ||
-							typeof page.next_cursor === 'string'
+							(typeof page.next_cursor === 'string' && page.next_cursor !== '')
 						)
 					) {
 						throw new ProjectionError('invalid_upstream');
@@ -895,7 +895,7 @@ export function createWorldProjectionAdapter(
 						throw new ProjectionError('projection_capacity_exceeded');
 					}
 					const nextCursor = page.next_cursor;
-					if (nextCursor === undefined || nextCursor === null || nextCursor === '') break;
+					if (nextCursor === null) break;
 					if (page.entities.length === 0 || seenCursors.has(nextCursor)) {
 						throw new ProjectionError('invalid_upstream');
 					}
