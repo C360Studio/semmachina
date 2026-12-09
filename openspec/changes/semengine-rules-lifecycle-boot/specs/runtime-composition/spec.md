@@ -4,9 +4,8 @@
 The composition root SHALL validate the combined manifest once with `composition.Validate` and
 cross-barrier checks before starting any barrier. `StepGraph` and `StepAgentic` SHALL run under
 `SemEngine` `ComponentManager`, while `StepRules` SHALL manage its admitted `rule-processor`
-barrier directly (`alpha.14` single-manager graph-mutation constraint). `lifecycle.Manager` SHALL
-bind via `rule.RegisterWith` before rule construction; barriers SHALL start in order and stop in
-reverse.
+barrier directly (`alpha.14` single-manager graph-mutation constraint). Barriers SHALL start in
+dependency order and stop in reverse order.
 
 #### Scenario: Cross-barrier and offline composition validation fails before activation
 - **WHEN** `composition.Validate` reports a config, port, or ownership finding, or a required
@@ -37,3 +36,17 @@ rule-barrier started state and newer `GRAPH_STATUS/rule.<pack_id>` (`state` read
 - **WHEN** the logical `objectstore` provider is missing or duplicated, or trajectory/content
   configuration names a different logical instance
 - **THEN** startup fails before agentic work or content publication begins
+
+## ADDED Requirements
+
+### Requirement: Case lifecycle binds before rule construction and attaches after world load
+The composition root SHALL bind the lifecycle manager through `rule.RegisterWith` and register
+the case workflow before constructing the rule processor, then attach the imported case after
+world load.
+
+#### Scenario: Case lifecycle attaches only after world import with workflow pre-registered
+- **WHEN** the composition root prepares the rule processor and later executes `StepWorld` and
+  `StepLifecycle`
+- **THEN** `rule.RegisterWith` receives a `lifecycle.Manager` that already has the case workflow
+  registered, and `StepLifecycle` attaches the imported case entity without re-registering the
+  workflow
