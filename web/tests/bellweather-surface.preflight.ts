@@ -126,6 +126,40 @@ test('action-free real stack reaches login, map, and unconfigured clock', async 
 	await completeActionFreeJourney(page, worldPrefix);
 	await assertBrowserAuthorityBoundary(page, requests, websocketURLs, true);
 	await runLatestRetrievalProbe(browser, creatorCredential);
+
+	const cookies = await page.context().cookies(browserOrigin);
+	const sessionCookie = cookies.find((cookie) => cookie.name === '__Host-semmachina_session');
+	expect(sessionCookie, 'preflight session cookie missing before sign-out').toBeDefined();
+	const retainedCookieHeader = `__Host-semmachina_session=${sessionCookie?.value}`;
+	const isolatedContext = await browser.newContext({ ignoreHTTPSErrors: true });
+	try {
+		const beforeLogout = await isolatedContext.request.get(`${browserOrigin}/api/world`, {
+			headers: { cookie: retainedCookieHeader }
+		});
+		expect(beforeLogout.status(), 'retained cookie must authorize /api/world before sign-out').toBe(
+			200
+		);
+
+		const logoutResponse = page.waitForResponse((response) =>
+			response.url().endsWith('/api/auth/logout')
+		);
+		await page.getByRole('button', { name: 'Sign out' }).click();
+		expect((await logoutResponse).status(), 'Sign out must receive HTTP 204').toBe(204);
+		await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
+		await expect(page.getByLabel('World passphrase')).toHaveValue('');
+		await expect(page.getByRole('textbox', { name: 'What do you do?' })).toHaveCount(0);
+
+		// Isolated retained-cookie check proves server-side session revocation
+		// independent of browser Set-Cookie deletion.
+		const afterLogout = await isolatedContext.request.get(`${browserOrigin}/api/world`, {
+			headers: { cookie: retainedCookieHeader }
+		});
+		expect(afterLogout.status(), 'retained cookie must be rejected after sign-out').toBe(401);
+		expect(await afterLogout.json()).toEqual({ error: { code: 'unauthorized' } });
+	} finally {
+		await isolatedContext.close();
+	}
+
 	await assertBrowserAuthorityBoundary(page, requests, websocketURLs, false);
 
 	expect(frameFailures).toEqual([]);

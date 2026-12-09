@@ -126,6 +126,37 @@ describe('session view projection', () => {
 		expect(JSON.stringify(protocol)).not.toContain('sensitive detail');
 	});
 
+	// spec: player-session-surface / Canonical /play and /creator routes share one bounded session surface
+	it('projects neutral authenticating status and hides action controls until authenticated', () => {
+		const signedOut = projectSessionView(
+			{
+				tag: 'signed_out',
+				authenticationGeneration: 0,
+				connectionGeneration: 0,
+				operationGeneration: 0
+			},
+			''
+		);
+		expect(signedOut.showAction).toBe(false);
+		expect(signedOut.action.liveStatus?.text).toBe('Sign in to enter the world.');
+
+		const authenticating = projectSessionView(
+			{
+				tag: 'authenticating',
+				authenticationGeneration: 1,
+				connectionGeneration: 0,
+				operationGeneration: 0
+			},
+			''
+		);
+		expect(authenticating.showAction).toBe(false);
+		expect(authenticating.action.liveStatus?.text).toBe('Signing in.');
+
+		const authenticatedIdle = projectSessionView(state({ tag: 'idle' }), '');
+		expect(authenticatedIdle.showAction).toBe(true);
+		expect(authenticatedIdle.action.liveStatus?.text).toBe('Ready for action.');
+	});
+
 	it('projects only the machine current terminal delivery into one presentation view', () => {
 		const projected = projectSessionView(
 			state({

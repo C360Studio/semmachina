@@ -30,6 +30,10 @@ export async function completeActionFreeJourney(page: Page, worldPrefix: string)
 	await journeyStep('surface document', async () => {
 		const response = await page.goto(browserOrigin);
 		requireExactHTTPStatus(response, 200, 'surface document');
+		expect(new URL(page.url()).pathname).toBe('/play');
+		await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
+		await expect(page.getByText(/Creator surface/i)).toHaveCount(0);
+		await expect(page.getByRole('group', { name: 'Presentation' })).toHaveCount(0);
 	});
 	emitSurfaceCheckpoint('surface_document_loaded');
 
@@ -71,6 +75,9 @@ export async function completeActionFreeJourney(page: Page, worldPrefix: string)
 		}
 		emitSurfaceCheckpoint('login_http_verified');
 		await expect(page.getByRole('textbox', { name: 'What do you do?' })).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+		await expect(page.getByText(/Creator surface/i)).toHaveCount(0);
+		await expect(page.getByRole('group', { name: 'Presentation' })).toHaveCount(0);
 	});
 	emitSurfaceCheckpoint('action_controls_visible');
 

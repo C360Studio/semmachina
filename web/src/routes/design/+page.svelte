@@ -1,5 +1,5 @@
 <script lang="ts">
-	import CreatorSurface from '$lib/components/CreatorSurface.svelte';
+	import SessionSurface from '$lib/components/SessionSurface.svelte';
 	import type { Presentation } from '$lib/components/presentation';
 
 	import { bellweatherWorld, HarnessController, reconnecting, refused, signedOut } from './harness';
@@ -45,7 +45,7 @@
 	</div>
 </nav>
 
-<CreatorSurface {controllerFactory} {worldLoader} {keyFactory} {presentation} />
+<SessionSurface {controllerFactory} {worldLoader} {keyFactory} {presentation} />
 
 <style>
 	.harness-bar {
