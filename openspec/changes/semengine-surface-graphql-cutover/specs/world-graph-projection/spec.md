@@ -1,11 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Raw GraphQL responses become closed DTOs only after full validation
-The server SHALL validate the complete upstream response (errors, fields, bounds, canonical IDs,
-path edges, predicate-aware values) before building a closed DTO. Reads SHALL use `ExactEntity`,
-`EntityPage { entities, next_cursor }`, and `PathSearchResult { entities, paths, truncated }` with
-canonical `from`, `to`, `predicate` and no `Triple.datatype`. Retired aliases, unknown fields,
-`truncated`, and `extensions.damagedEntities > 0` SHALL fail closed; raw/secret data SHALL NOT leak.
+The server SHALL validate the full upstream response (errors, bounds, IDs, path edges, declared
+predicate meanings) before building a closed DTO. Reads SHALL use `ExactEntity`, `EntityPage {
+entities, next_cursor }`, and `PathSearchResult { entities, paths, truncated }` (`from`, `to`,
+`predicate`). Triples SHALL select and accept only `subject`, `predicate`, `object` (reject extra
+keys). Retired aliases, `truncated`, and `damagedEntities > 0` SHALL fail closed; no raw/secret leak.
 
 #### Scenario: Raw secret fields are stripped at the boundary
 - **WHEN** a fully valid in-scope entity response contains fields or triples outside the closed place
@@ -18,12 +18,13 @@ canonical `from`, `to`, `predicate` and no `Triple.datatype`. Retired aliases, u
   and `predicate` fields
 - **THEN** the adapter fails the entire response and returns no partial topology
 
-#### Scenario: Predicate-aware triple validation distinguishes literals from references
-- **WHEN** an entity carries a display name shaped like a six-part entity ID, an out-of-scope
-  `*.relation.*` reference, or an unknown non-relation predicate with no wire `datatype`
-- **THEN** the display name is accepted as text, the out-of-scope relation fails closed with
-  `scope_violation`, and the unknown non-relation triple is validated structurally and stripped from
-  the DTO
+#### Scenario: Declared predicate validation covers literals, known references, and unknown triples
+- **WHEN** a map or exact-clock response carries a display name shaped like a six-part entity ID, an
+  out-of-world `world.location.current` occupancy triple on a character clock entity, an extra triple
+  key (`datatype`/`source`/`timestamp`/`confidence`), or a genuinely unknown predicate
+- **THEN** the display name is accepted as text, the out-of-world location reference fails closed
+  with `scope_violation`, any extra triple key fails closed, and the genuinely unknown predicate is
+  validated structurally and stripped from the DTO
 
 #### Scenario: Damaged entities fail closed
 - **WHEN** any GraphQL response carries top-level `extensions.damagedEntities > 0`
