@@ -27,7 +27,7 @@
 - [x] 7.1 Reject explicit `null` for `depth`, `truncated`, `errors`, `extensions`, and `extensions.damagedEntities` in `cmd/bellweather-surface-stack/graphql.go` while preserving allowed omissions, nullable `next_cursor`, `depth: 0`, `truncated: false`, `errors: []`, and `damagedEntities: 0`, with unit tests on both Go readiness and web projection paths.
 - [x] 7.2 Move `turn.resume.attempts` into the positive safe-integer (`>= 1`) set and enforce shared `1..512` UTF-8 byte bounds on `world.entity.name` and `world.entity.description` in `web/src/lib/server/world-projection.ts`, with positive/negative tests (including multibyte UTF-8 and 6-part-ID-shaped text) across location and exact-clock projections.
 - [x] 7.3 Return a fixed constant structural error in `decodeExactObject` (`cmd/bellweather-surface-stack/graphql.go`) without interpolating unexpected upstream JSON key names, with a canary unit test proving the marker is absent from `err.Error()` and `task mutate:check` detection proof.
-- [ ] 7.4 Bump `github.com/c360studio/semengine` to `v0.1.0-alpha.15` (`#8#issuecomment-7552067674`) in `go.mod`, `go.sum`, `internal/world/compat.go`, and OpenSpec docs, and re-stamp `Judged-by:` for the updated proposal digest. Hold: OPEN-Q proposal awaits owner approval
+- [x] 7.4 Bump `github.com/c360studio/semengine` to `v0.1.0-alpha.15` (`#8#issuecomment-7552067674`) in `go.mod`, `go.sum`, `internal/world/compat.go`, and OpenSpec docs, and re-stamp `Judged-by:` for the updated proposal digest.
 
 ## 8. Archive OpenSpec Change
 - [ ] 8.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.
