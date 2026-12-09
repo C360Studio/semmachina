@@ -32,24 +32,6 @@ import (
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
-type campaignEnvelopeStub struct{}
-
-func (*campaignEnvelopeStub) Schema() message.Type {
-	return message.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion}
-}
-func (*campaignEnvelopeStub) Validate() error              { return nil }
-func (*campaignEnvelopeStub) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
-func (*campaignEnvelopeStub) UnmarshalJSON([]byte) error   { return nil }
-
-type turnStateEnvelopeStub struct{}
-
-func (*turnStateEnvelopeStub) Schema() message.Type {
-	return message.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion}
-}
-func (*turnStateEnvelopeStub) Validate() error              { return nil }
-func (*turnStateEnvelopeStub) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
-func (*turnStateEnvelopeStub) UnmarshalJSON([]byte) error   { return nil }
-
 func startRealSemEngineIngest(t *testing.T) (*graphio.Store, *natsclient.Client) {
 	t.Helper()
 	if os.Getenv(testinfra.SkipEnv) != "" {
@@ -109,22 +91,6 @@ func startRealSemEngineIngest(t *testing.T) (*graphio.Store, *natsclient.Client)
 	reg := payloadregistry.New()
 	if err := payload.RegisterAllPayloads(reg); err != nil {
 		t.Fatalf("RegisterAllPayloads: %v", err)
-	}
-	// SemEngine graph-ingest requires every atomic-create MessageType to be
-	// registered in PayloadRegistry (recorded for #7 boot cutover).
-	if err := reg.Register(&payloadregistry.Registration{
-		Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion,
-		Description: "Campaign entity provenance envelope for atomic create",
-		Factory:     func() any { return &campaignEnvelopeStub{} },
-	}); err != nil {
-		t.Fatalf("register campaign_entity: %v", err)
-	}
-	if err := reg.Register(&payloadregistry.Registration{
-		Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion,
-		Description: "Turn entity provenance envelope for atomic create",
-		Factory:     func() any { return &turnStateEnvelopeStub{} },
-	}); err != nil {
-		t.Fatalf("register turn_state: %v", err)
 	}
 
 	cfg := graphingest.DefaultConfig()
@@ -350,37 +316,27 @@ func TestIntegrationStore_EmptyClearSourceChangeAndSiblingPreservationAgainstRea
 	if err != nil {
 		t.Fatalf("GetEntityExact: %v", err)
 	}
-	for _, tc := range []struct {
-		name string
-		call func() error
-	}{
-		{
-			name: "Reconcile cross-source",
-			call: func() error {
-				_, err := store.Reconcile(ctx, projectioncontract.CampaignImport, campaignID, []message.Triple{
-					{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: "2026-12-07T12:00:02Z", Source: "writer-b", Timestamp: at, Confidence: 1, Context: campaignID},
-				})
-				return err
-			},
-		},
-		{
-			name: "ReconcileAt cross-source",
-			call: func() error {
-				_, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, currentRev, []message.Triple{
-					{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: "2026-12-07T12:00:02Z", Source: "writer-b", Timestamp: at, Confidence: 1, Context: campaignID},
-				})
-				return err
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.call()
-			var mutationErr *projection.MutationError
-			if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationInvalid || mutationErr.Commit != projection.CommitNotCommitted {
-				t.Fatalf("cross-source err = %v, want MutationInvalid/CommitNotCommitted", err)
-			}
-		})
+	// Cross-source replacement via Reconcile and ReconcileAt must succeed via
+	// CAS-chained write + retired-source clear, leaving one value from the new
+	// source while preserving sibling predicates.
+	if _, err := store.Reconcile(ctx, projectioncontract.CampaignImport, campaignID, []message.Triple{
+		{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: "2026-12-07T12:00:02Z", Source: "writer-b", Timestamp: at, Confidence: 1, Context: campaignID},
+	}); err != nil {
+		t.Fatalf("Reconcile cross-source replacement: %v", err)
 	}
+	afterB, revAfterB, err := store.GetEntityExact(ctx, campaignID)
+	if err != nil {
+		t.Fatalf("GetEntityExact after cross-source Reconcile: %v", err)
+	}
+	if val, ok := afterB.GetPropertyValue(vocabulary.CampaignImportCompleted.String()); !ok || val != "2026-12-07T12:00:02Z" {
+		t.Fatalf("campaign.import.completed after Reconcile = (%v, %v), want 2026-12-07T12:00:02Z", val, ok)
+	}
+	if _, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, revAfterB, []message.Triple{
+		{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: "2026-12-07T12:00:02.5Z", Source: "writer-a", Timestamp: at, Confidence: 1, Context: campaignID},
+	}); err != nil {
+		t.Fatalf("ReconcileAt cross-source replacement: %v", err)
+	}
+	_ = currentRev
 
 	// Empty clear via Reconcile must actually remove writer-a's fact while preserving siblings.
 	if _, err := store.Reconcile(ctx, projectioncontract.CampaignImport, campaignID, nil); err != nil {

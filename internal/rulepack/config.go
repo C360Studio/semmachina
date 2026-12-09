@@ -4,31 +4,27 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/processor/rule"
+	"github.com/c360studio/semengine/component"
+	"github.com/c360studio/semengine/pkg/projection"
+	"github.com/c360studio/semengine/processor/rule"
 )
 
 // EntityStatesBucket is the only bucket the rule engine's typed entity watcher
 // accepts, and the only one this pack needs: the turn's phase is a graph fact.
 const EntityStatesBucket = "ENTITY_STATES"
 
-// ProcessorConfig returns the rule-processor configuration that runs the
-// turn-sequencing pack.
-//
-// Three things it settles that a hand-written flow config would get wrong:
-//
-//   - The pack rides as INLINE rules rather than as file paths. The rules are
-//     embedded in the binary for the same reason the starter world is: a
-//     deployment cannot boot with half a turn loop because somebody forgot to
-//     copy a directory, and a missing rules file would present as a game that
-//     accepts actions and never adjudicates them.
-//   - Every stage subject is declared as a JETSTREAM output port. The rule
-//     engine decides publish-vs-publish-to-stream by exact subject match against
-//     this list, and a subject missing from it is published to core NATS —
-//     silently, successfully, and into nothing, because the stage runners are
-//     bound to durable consumers on a stream.
-//   - The entity watch pattern is the turn pattern, so the watcher does not
-//     decode every world entity on every write to find the turns.
+// ProcessorConfigDoc is the SemEngine processor/rule configuration JSON shape
+// shared by rulepack.ProcessorConfig and boot rule composition.
+type ProcessorConfigDoc struct {
+	PackID                 string                `json:"pack_id"`
+	Ports                  *component.PortConfig `json:"ports,omitempty"`
+	InlineRules            []json.RawMessage     `json:"inline_rules,omitempty"`
+	EnableGraphIntegration bool                  `json:"enable_graph_integration,omitempty"`
+	ProjectionContracts    []projection.Contract `json:"projection_contracts,omitempty"`
+}
+
+// ProcessorConfig returns the SemEngine rule-processor configuration that runs
+// the turn-sequencing and case-lifecycle packs.
 func ProcessorConfig() (json.RawMessage, error) {
 	definitions, err := Definitions()
 	if err != nil {
@@ -39,7 +35,27 @@ func ProcessorConfig() (json.RawMessage, error) {
 		return nil, err
 	}
 	definitions = append(definitions, caseDefinitions...)
-	outputs := make([]component.PortDefinition, 0, len(stagePhases)+4)
+
+	inlineRules := make([]json.RawMessage, 0, len(definitions))
+	for _, definition := range definitions {
+		encoded, marshalErr := json.Marshal(definition)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("encode inline rule %q: %w", definition.ID, marshalErr)
+		}
+		inlineRules = append(inlineRules, encoded)
+	}
+
+	outputs := make([]component.PortDefinition, 0, len(stagePhases)+5)
+	outputs = append(outputs, component.PortDefinition{
+		Name: "graph_mutations",
+		Config: component.NATSRequestPort{
+			Subject: "graph.mutation.>",
+			Interface: &component.InterfaceContract{
+				Type: "semengine.graph.mutation", Version: "v1",
+			},
+		},
+		Required: true,
+	})
 	for _, phase := range stagePhases {
 		subject, subjectErr := SubjectForPhase(phase)
 		if subjectErr != nil {
@@ -52,21 +68,24 @@ func ProcessorConfig() (json.RawMessage, error) {
 	outputs = append(outputs, stagePort("accusation", SubjectAccusation))
 	outputs = append(outputs, stagePort("case-progress", SubjectCaseProgress))
 
-	config, err := rule.NewConfig(PackID)
-	if err != nil {
-		return nil, fmt.Errorf("build turn-sequencing rule defaults: %w", err)
+	doc := ProcessorConfigDoc{
+		PackID: PackID,
+		Ports: &component.PortConfig{
+			Inputs: []component.PortDefinition{{
+				Name:        "entity_states",
+				Config:      component.KVWatchPort{Bucket: EntityStatesBucket},
+				Description: "Entity watch over ENTITY_STATES; per-rule six-part patterns scope evaluation",
+			}},
+			Outputs: outputs,
+		},
+		InlineRules: inlineRules,
 	}
-	config.InlineRules = definitions
-	config.EntityWatchBuckets = map[string][]string{
-		EntityStatesBucket: {EntityPattern, CaseEntityPattern},
-	}
-	config.Ports.Outputs = append(config.Ports.Outputs, outputs...)
-	if err := config.Validate(); err != nil {
-		return nil, fmt.Errorf("turn-sequencing rule config: %w", err)
-	}
-	raw, err := json.Marshal(config)
+	raw, err := json.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("encode the turn-sequencing rule config: %w", err)
+	}
+	if _, err := rule.DeclarePorts(raw, PackID); err != nil {
+		return nil, fmt.Errorf("turn-sequencing rule config: %w", err)
 	}
 	return raw, nil
 }

@@ -77,11 +77,11 @@ func startLive(t *testing.T, socketOpts ...playersocket.Option) *liveSocket {
 	h := testinfra.Require(t)
 	namespace := fmt.Sprintf("ws%d", worldCounter.Add(1))
 
-	store, err := graphio.NewStore(h.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(h.Client)
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), h.SEClient, content.WithBucket("WS_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), h.Client, content.WithBucket("WS_"+namespace))
 	if err != nil {
 		t.Fatalf("content.NewObjectStore: %v", err)
 	}

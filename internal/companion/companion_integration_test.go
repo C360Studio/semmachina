@@ -64,7 +64,7 @@ func prepareLiveCompanion(t *testing.T) *liveCompanion {
 	namespace := fmt.Sprintf("companion%d", time.Now().UnixNano())
 	pkg, plan := importCompanionPlan(t, harness, namespace)
 	ids := companionIDs(plan)
-	graphStore, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	graphStore, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func companionIDs(plan *world.Plan) companionPlanIDs {
 
 func liveArtifacts(t *testing.T, harness *testinfra.Harness, namespace string) *content.Store {
 	t.Helper()
-	backend, err := content.NewObjectStore(t.Context(), harness.SEClient,
+	backend, err := content.NewObjectStore(t.Context(), harness.Client,
 		content.WithBucket("COMPANION_"+namespace[len(namespace)-8:]))
 	if err != nil {
 		t.Fatal(err)

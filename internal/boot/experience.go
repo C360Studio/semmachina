@@ -5,8 +5,8 @@ import (
 	"io/fs"
 	"strings"
 
-	entitytypes "github.com/c360studio/semstreams/pkg/types"
-	"github.com/c360studio/semstreams/processor/rule"
+	entitytypes "github.com/c360studio/semengine/pkg/types"
+	"github.com/c360studio/semengine/processor/rule"
 
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/world"
@@ -88,17 +88,7 @@ func narrowWorldDefinition(plan *world.Plan, definition rule.Definition) (rule.D
 	if err != nil {
 		return rule.Definition{}, fmt.Errorf("world rule %q entity.pattern: %w", definition.ID, err)
 	}
-	related := make([]string, len(definition.RelatedPatterns))
-	for index, pattern := range definition.RelatedPatterns {
-		related[index], err = narrowWorldPattern(plan, pattern)
-		if err != nil {
-			return rule.Definition{}, fmt.Errorf("world rule %q related_patterns[%d]: %w",
-				definition.ID, index, err)
-		}
-	}
 	definition.Entity.Pattern = primary
-	definition.Entity.WatchBuckets = append([]string(nil), definition.Entity.WatchBuckets...)
-	definition.RelatedPatterns = related
 	return definition, nil
 }
 

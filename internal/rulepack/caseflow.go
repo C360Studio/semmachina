@@ -1,10 +1,11 @@
 package rulepack
 
 import (
+	"encoding/json"
 	"fmt"
 
-	"github.com/c360studio/semstreams/processor/rule"
-	"github.com/c360studio/semstreams/processor/rule/expression"
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/processor/rule/expression"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -28,12 +29,27 @@ var caseEdges = []caseEdge{
 
 // CaseLifecycleDefinitions returns one built-in rule for each legal case edge.
 func CaseLifecycleDefinitions() ([]rule.Definition, error) {
+	handlers, err := rule.NewHandlers(nil, rule.HandlerConfig{LifecycleActions: true})
+	if err != nil {
+		return nil, fmt.Errorf("build case lifecycle rule handlers: %w", err)
+	}
 	definitions := make([]rule.Definition, 0, len(caseEdges))
 	for _, edge := range caseEdges {
-		action := rule.Action{
+		rawAction, err := json.Marshal(struct {
+			Type     string `json:"type"`
+			Workflow string `json:"workflow"`
+			Phase    string `json:"phase"`
+		}{
 			Type:     rule.ActionTypeLifecycleTransition,
 			Workflow: vocabulary.CaseWorkflowName,
 			Phase:    string(edge.to),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("encode case lifecycle action %q: %w", edge.id, err)
+		}
+		var action rule.Action
+		if err := json.Unmarshal(rawAction, &action); err != nil {
+			return nil, fmt.Errorf("decode case lifecycle action %q: %w", edge.id, err)
 		}
 		definition := rule.Definition{
 			ID:          edge.id,
@@ -53,7 +69,7 @@ func CaseLifecycleDefinitions() ([]rule.Definition, error) {
 			OnEnter:    []rule.Action{action},
 			OnRecovery: []rule.Action{action},
 		}
-		if err := rule.ValidateDefinition(definition); err != nil {
+		if _, err := rule.Load(definition, "case-lifecycle", handlers); err != nil {
 			return nil, fmt.Errorf("case lifecycle rule %q: %w", definition.ID, err)
 		}
 		definitions = append(definitions, definition)

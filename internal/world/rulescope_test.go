@@ -8,7 +8,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/c360studio/semstreams/processor/rule"
+	"github.com/c360studio/semengine/processor/rule"
 
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/world"
@@ -418,10 +418,6 @@ func TestLoadPackage_AllowsOnlyProvablyInstanceLocalGraphReferences(t *testing.T
 		"empty reconcile clears safely": ruleJSON("local-clear", "", "on_enter",
 			`{"type":"reconcile_predicates","predicate":"world.relation.knows","object":"",`+
 				`"projection_contract":"world-local","projection_group":"knows"}`),
-		"narrowed related object": `{"id":"local-related","type":"expression","name":"local related",` +
-			`"enabled":true,"entity":{"pattern":"*.semmachina.*.*.character.*"},` +
-			`"related_patterns":["*.semmachina.*.*.character.*"],"conditions":[],"logic":"and",` +
-			`"on_enter":[{"type":"add_triple","predicate":"world.relation.knows","object":"$related.id"}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := loadWithRule(t, definition); err != nil {
@@ -432,7 +428,7 @@ func TestLoadPackage_AllowsOnlyProvablyInstanceLocalGraphReferences(t *testing.T
 }
 
 func TestLoadPackage_RequiresBoundedPackageActionsAcrossEveryExecutableList(t *testing.T) {
-	lists := []string{"on_enter", "on_exit", "while_true", "on_recovery", "actions"}
+	lists := []string{"on_enter", "on_exit", "while_true", "on_recovery", "on_deadline", "actions"}
 	graphTypes := []string{
 		rule.ActionTypeAddTriple,
 		rule.ActionTypeRemoveTriple,
@@ -472,19 +468,72 @@ func TestLoadPackage_AllowsDefaultAndPositivePackageActionBoundsThroughTheCeilin
 	}
 }
 
-func TestWorldPackageDefaultActionBoundStaysInsideTheLoaderCeiling(t *testing.T) {
-	if rule.DefaultActionMaxIterations < 1 || rule.DefaultActionMaxIterations > 4 {
-		t.Fatalf("upstream default action bound = %d, outside downloadable-world range 1..4",
-			rule.DefaultActionMaxIterations)
+// spec: world-loading / World rules may not author the turn loop, dispatch personas, or write engine state
+func TestLoadPackage_RefusesCronAndWallClockDeadlineUnderReactivePacing(t *testing.T) {
+	cases := map[string]struct {
+		rule  string
+		names []string
+	}{
+		"cron rule under reactive pacing": {
+			rule: `{"id":"world_cron_tick","type":"cron","name":"cron","enabled":true,` +
+				`"schedule":"@hourly","actions":[{"type":"remove_triple","predicate":"world.location.current"}]}`,
+			names: []string{"world_cron_tick", "cron", "reactive pacing"},
+		},
+		"wall-clock deadline and on_deadline under reactive pacing": {
+			rule: `{"id":"world_deadline_tick","type":"expression","name":"deadline","enabled":true,` +
+				`"entity":{"pattern":"*.*.*.world.character.*"},"conditions":[],"logic":"and","deadline":"30s",` +
+				`"on_deadline":[{"type":"remove_triple","predicate":"world.location.current"}]}`,
+			names: []string{"world_deadline_tick", "deadline", "reactive pacing"},
+		},
+		"retired deny action refused fail-closed": {
+			rule:  ruleJSON("world_uses_deny", "", "on_enter", `{"type":"deny","reason":"nope"}`),
+			names: []string{"world_uses_deny", "deny", "on_enter[0]"},
+		},
+		"retired related_patterns field refused by strict decode": {
+			rule: `{"id":"world_related","type":"expression","name":"related","enabled":true,` +
+				`"entity":{"pattern":"*.*.*.world.character.*"},"related_patterns":["*.*.*.world.location.*"],` +
+				`"conditions":[],"logic":"and","on_enter":[{"type":"remove_triple","predicate":"world.location.current"}]}`,
+			names: []string{"related_patterns"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := loadWithRule(t, tc.rule)
+			if err == nil {
+				t.Fatalf("LoadPackage accepted %s", name)
+			}
+			for _, want := range tc.names {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("refusal %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// spec: world-loading / World rules may not author the turn loop, dispatch personas, or write engine state
+func TestDecodeRuleDefinitions_DiscardsIgnoredObjectOnRemoveTriple(t *testing.T) {
+	raw := []byte(ruleJSON("local-remove", "", "on_enter",
+		`{"type":"remove_triple","predicate":"world.entity.description","object":"other.semmachina.foreign.starter.character.rook"}`))
+	defs, err := world.DecodeRuleDefinitions(raw)
+	if err != nil {
+		t.Fatalf("DecodeRuleDefinitions: %v", err)
+	}
+	if len(defs) != 1 || len(defs[0].OnEnter) != 1 {
+		t.Fatalf("defs = %+v", defs)
+	}
+	if strings.Contains(string(defs[0].OnEnter[0].Body), `"object"`) {
+		t.Fatalf("normalized remove_triple body still contains ignored object: %s", defs[0].OnEnter[0].Body)
 	}
 }
 
 func TestLoadPackage_RejectsUnassignedPackageCapabilitiesAcrossEveryExecutableList(t *testing.T) {
-	lists := []string{"on_enter", "on_exit", "while_true", "on_recovery", "actions"}
+	lists := []string{"on_enter", "on_exit", "while_true", "on_recovery", "on_deadline", "actions"}
 	capabilities := map[string]string{
 		rule.ActionTypePublish:             `{"type":"publish","subject":"world.gatehouse.bell"}`,
-		rule.ActionTypePublishAgent:        `{"type":"publish_agent","subject":"world.gatehouse.actor","role":"narrator","prompt":"act"}`,
-		rule.ActionTypeApprove:             `{"type":"approve","subject":"world.gatehouse.verdict","reason":"fine"}`,
+		"publish_agent":                    `{"type":"publish_agent","subject":"world.gatehouse.actor","role":"narrator","prompt":"act"}`,
+		"approve":                          `{"type":"approve","subject":"world.gatehouse.verdict","reason":"fine"}`,
+		"deny":                             `{"type":"deny","reason":"nope"}`,
 		rule.ActionTypeUpdateKV:            `{"type":"update_kv","bucket":"GATEHOUSE_TALLY","key":"bells","payload":{}}`,
 		rule.ActionTypeLifecycleTransition: `{"type":"lifecycle_transition","workflow":"case","phase":"open"}`,
 		rule.ActionTypeLifecycleComplete:   `{"type":"lifecycle_complete","workflow":"case"}`,

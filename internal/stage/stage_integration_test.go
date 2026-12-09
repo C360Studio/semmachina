@@ -14,13 +14,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
 	semerrs "github.com/c360studio/semengine/pkg/errs"
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/processor/rule"
-	legacyvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/pkg/lifecycle"
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/types"
+	sevocab "github.com/c360studio/semengine/vocabulary"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/accusation"
@@ -128,11 +130,11 @@ func startLoopWithAccusationGate(t *testing.T, gate *gatedDecisionStore) *loop {
 		[]string{rulepack.StageSubjectFilter}, "")
 	namespace := nextTestNamespace("w")
 
-	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket("STAGE_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket("STAGE_"+namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
 	}
@@ -265,18 +267,31 @@ func (l *loop) createEntity(t *testing.T, id string, facts map[string]any) {
 	}
 }
 
-// startRules boots the REAL rule processor on the engine's own pack.
+// startRules boots the REAL rule processor on the engine's own pack, narrowed
+// to this test world's namespace so bootstrap replay on the shared broker never
+// fires on parked turns left behind by earlier tests.
 func (l *loop) startRules(t *testing.T) {
 	t.Helper()
 	raw, err := rulepack.ProcessorConfig()
 	if err != nil {
 		t.Fatalf("the turn-sequencing rule config did not build: %v", err)
 	}
-	created, err := rule.CreateRuleProcessor(raw, component.Dependencies{
+	raw = []byte(strings.ReplaceAll(string(raw), "*.*.*.engine.turn.*", testOrg+".dep1."+l.namespace+".engine.turn.*"))
+	lm := lifecycle.NewManager(l.harness.Client, nil)
+	if err := lm.Register(caseflow.Workflow()); err != nil {
+		t.Fatalf("register caseflow workflow: %v", err)
+	}
+	reg := component.NewRegistry()
+	if err := rule.RegisterWith(reg, rule.Extensions{LifecycleManager: lm}); err != nil {
+		t.Fatalf("register rule processor: %v", err)
+	}
+	created, err := reg.CreateComponent("rule-processor", types.ComponentConfig{
+		Type: types.ComponentTypeProcessor, Name: "rule-processor", Enabled: true, Config: raw,
+	}, component.Dependencies{
 		NATSClient:      l.harness.Client,
 		PayloadRegistry: l.harness.Registry,
 		Logger:          slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("the turn-sequencing rule pack did not load into the rule processor: %v", err)
 	}
@@ -290,7 +305,11 @@ func (l *loop) startRules(t *testing.T) {
 	if err := processor.Start(context.Background()); err != nil {
 		t.Fatalf("start rule processor: %v", err)
 	}
-	t.Cleanup(func() { _ = processor.Stop(5 * time.Second) })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = processor.Stop(ctx)
+		cancel()
+	})
 }
 
 // startAuxiliaryConsumers mirrors production boot: all universal-barrier
@@ -451,7 +470,7 @@ func (l *loop) startStages(t *testing.T, artifacts *content.Store) {
 	}
 
 	runner, err := stage.NewRunner(
-		l.harness.Durable, l.harness.SEClient,
+		l.harness.Durable, l.harness.Client,
 		l.runs.wrap(casekeeper, adjudicator, diceStage, effectStage, companionStage, narrator, completer),
 		stage.WithAckTimings(20*time.Second, 5*time.Second),
 	)
@@ -1011,7 +1030,7 @@ func TestStageRunner_RedeliversTransientCommitErrorAndAcksAfterConvergence(t *te
 	}
 	runner, err := stage.NewRunner(
 		harness.Durable,
-		harness.SEClient,
+		harness.Client,
 		[]stage.Stage{retried},
 		stage.WithAckTimings(20*time.Second, 5*time.Second),
 	)
@@ -1155,26 +1174,40 @@ func (l *loop) requireRetired(t *testing.T, phase vocabulary.TurnPhase, sequence
 
 // The pack is data the rule processor accepts, and the registration pass is what
 // makes that true.
+// spec: turn-sequencing / Rule-chain sequencing with conditional roll
 func TestRulePack_LoadsIntoTheRealRuleProcessorAndRefusesAnUndeclaredPredicate(t *testing.T) {
-	testinfra.Require(t)
+	harness := testinfra.Require(t)
 
 	raw, err := rulepack.ProcessorConfig()
 	if err != nil {
 		t.Fatalf("ProcessorConfig: %v", err)
 	}
-	var config rule.Config
-	if err := json.Unmarshal(raw, &config); err != nil {
-		t.Fatalf("decode config: %v", err)
+	load := func() error {
+		lm := lifecycle.NewManager(harness.Client, nil)
+		if err := lm.Register(caseflow.Workflow()); err != nil {
+			return err
+		}
+		reg := component.NewRegistry()
+		if err := rule.RegisterWith(reg, rule.Extensions{LifecycleManager: lm}); err != nil {
+			return err
+		}
+		_, err := reg.CreateComponent("rule-processor", types.ComponentConfig{
+			Type: types.ComponentTypeProcessor, Name: "rule-processor", Enabled: true, Config: raw,
+		}, component.Dependencies{
+			NATSClient:      harness.Client,
+			PayloadRegistry: harness.Registry,
+		}, nil)
+		return err
 	}
-	if err := config.Validate(); err != nil {
+	if err := load(); err != nil {
 		t.Fatalf("the pack's own config did not validate: %v", err)
 	}
 
 	// Now the anti-vacuity control, against the same validator: clear the
 	// registry and the identical config is refused.
-	restore := legacyvocab.SnapshotRegistry()
-	legacyvocab.ClearRegistry()
-	err = config.Validate()
+	restore := sevocab.SnapshotRegistry()
+	sevocab.ClearRegistry()
+	err = load()
 	restore()
 	if err == nil {
 		t.Fatal("the rule config validated with an empty predicate registry")
@@ -1400,8 +1433,8 @@ func TestTurnLoop_AFailedPersonaLoopEndsTheTurnRatherThanStalling(t *testing.T) 
 			// TestLoopFailureWatcher_BindsTheAgenticLoopsOwnStream pins the
 			// production filter and policy; this pins the behaviour.
 			watcher, err := stage.NewLoopFailureWatcher(
-				world.harness.Durable, world.harness.SEClient,
-				message.NewDecoder(world.harness.SERegistry), world.recorder, world.content,
+				world.harness.Durable, world.harness.Client,
+				message.NewDecoder(world.harness.Registry), world.recorder, world.content,
 				stage.WithLoopFailureSubject("agent.failed."+loopID),
 				stage.WithLoopFailureConsumerName("test-loop-failures-"+world.namespace),
 			)
@@ -1448,7 +1481,7 @@ func TestTurnLoop_AFailedPersonaLoopEndsTheTurnRatherThanStalling(t *testing.T) 
 			if testinfra.FirstObject(state, vocabulary.TurnFailureRef.String()) == nil {
 				t.Error("the ended turn carries no explanation reference")
 			}
-			awaitSettledConsumer(t, world.harness.SEClient, stage.TaskStream, "test-loop-failures-"+world.namespace)
+			awaitSettledConsumer(t, world.harness.Client, stage.TaskStream, "test-loop-failures-"+world.namespace)
 		})
 	}
 }

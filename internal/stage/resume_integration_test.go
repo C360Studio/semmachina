@@ -12,11 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/processor/rule"
+	"github.com/c360studio/semengine/pkg/lifecycle"
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/types"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/c360studio/semmachina/internal/caseflow"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -67,11 +71,11 @@ func startParkedWorld(t *testing.T) *parkedWorld {
 	harness := testinfra.Require(t)
 	namespace := nextTestNamespace("p")
 
-	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket("PARKED_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket("PARKED_"+namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
 	}
@@ -198,7 +202,7 @@ func (w *parkedWorld) drainStageTriggers(t *testing.T) {
 	for _, phase := range rulepack.StagePhases() {
 		stages = append(stages, drainStage{phase: phase})
 	}
-	runner, err := stage.NewRunner(w.harness.Durable, w.harness.SEClient, stages,
+	runner, err := stage.NewRunner(w.harness.Durable, w.harness.Client, stages,
 		stage.WithAckTimings(20*time.Second, 5*time.Second))
 	if err != nil {
 		t.Fatalf("build the draining runner: %v", err)
@@ -279,20 +283,33 @@ type drainStage struct{ phase vocabulary.TurnPhase }
 func (d drainStage) Phase() vocabulary.TurnPhase            { return d.phase }
 func (drainStage) Run(context.Context, stage.Trigger) error { return nil }
 
-// startRules boots the REAL rule processor as this world's only one.
+// startRules boots the REAL rule processor as this world's only one, narrowed
+// to this test world's namespace so bootstrap replay on the shared broker never
+// fires on parked turns left behind by earlier tests.
 func (w *parkedWorld) startRules(t *testing.T) {
 	t.Helper()
 	raw, err := rulepack.ProcessorConfig()
 	if err != nil {
 		t.Fatalf("ProcessorConfig: %v", err)
 	}
-	created, err := rule.CreateRuleProcessor(raw, component.Dependencies{
+	raw = []byte(strings.ReplaceAll(string(raw), "*.*.*.engine.turn.*", testOrg+".dep1."+w.namespace+".engine.turn.*"))
+	lm := lifecycle.NewManager(w.harness.Client, nil)
+	if err := lm.Register(caseflow.Workflow()); err != nil {
+		t.Fatalf("register caseflow workflow: %v", err)
+	}
+	reg := component.NewRegistry()
+	if err := rule.RegisterWith(reg, rule.Extensions{LifecycleManager: lm}); err != nil {
+		t.Fatalf("register rule processor: %v", err)
+	}
+	created, err := reg.CreateComponent("rule-processor", types.ComponentConfig{
+		Type: types.ComponentTypeProcessor, Name: "rule-processor", Enabled: true, Config: raw,
+	}, component.Dependencies{
 		NATSClient:      w.harness.Client,
 		PayloadRegistry: w.harness.Registry,
 		Logger:          slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
-	})
+	}, nil)
 	if err != nil {
-		t.Fatalf("CreateRuleProcessor: %v", err)
+		t.Fatalf("create rule processor: %v", err)
 	}
 	processor, ok := created.(component.LifecycleComponent)
 	if !ok {
@@ -308,7 +325,9 @@ func (w *parkedWorld) startRules(t *testing.T) {
 	stop := func() {
 		if !stopped {
 			stopped = true
-			_ = processor.Stop(5 * time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = processor.Stop(ctx)
+			cancel()
 		}
 	}
 	w.stopRules = stop
@@ -575,18 +594,19 @@ func (w *parkedWorld) attemptsOn(t *testing.T, entityID string) []any {
 // The twenty seconds are not a guess at a race. The assertion is that NOTHING
 // happens, so the window has to be long enough that a rescue would have arrived;
 // the same world's first hops land in well under a second (awaitTriggers, above).
+// spec: turn-sequencing / Crash recovery resumes from recorded phase
 func TestBootstrapReplay_RescuesNoParkedTurn(t *testing.T) {
 	world := startParkedWorld(t)
 	interpreting := subjectForPhase(t, vocabulary.PhaseInterpreting)
 	adjudicating := subjectForPhase(t, vocabulary.PhaseAdjudicating)
 	resolving := subjectForPhase(t, vocabulary.PhaseResolving)
 
-	// A: parked in `accepted`. The pack's first hop already fired for it.
+	// A: parked in `accepted`. Matches turn-accepted-to-interpreting (on_recovery).
 	_, acceptedTurn := world.accept(t, "parked-accepted")
 	// B: parked in `adjudicating` with NO verdict — the persona loop died.
+	// No rule matches this state, so bootstrap replay cannot rescue it.
 	strandedID, strandedTurn := world.accept(t, "parked-stranded")
-	// C: parked in `adjudicating` WITH a verdict. Its hop fired and the message
-	// is treated as lost.
+	// C: parked in `adjudicating` WITH a verdict. Matches turn-verdict-to-resolving (on_recovery).
 	stalledID, stalledTurn := world.accept(t, "parked-stalled")
 
 	for _, entityID := range []string{acceptedTurn, strandedTurn, stalledTurn} {
@@ -614,25 +634,28 @@ func TestBootstrapReplay_RescuesNoParkedTurn(t *testing.T) {
 		subject  string
 		entityID string
 		before   int
+		wantDiff int
 	}
-	before := []watched{
-		{interpreting, acceptedTurn, world.triggers(t, interpreting, acceptedTurn)},
-		{adjudicating, strandedTurn, world.triggers(t, adjudicating, strandedTurn)},
-		{resolving, stalledTurn, world.triggers(t, resolving, stalledTurn)},
+	watches := []watched{
+		// Matching rules with on_recovery fire once on SemEngine bootstrap replay.
+		{interpreting, acceptedTurn, world.triggers(t, interpreting, acceptedTurn), 1},
+		{resolving, stalledTurn, world.triggers(t, resolving, stalledTurn), 1},
+		// Mid-stage crash with absent artifact matches no rule; bootstrap replay
+		// publishes nothing and internal/resume remains required.
+		{adjudicating, strandedTurn, world.triggers(t, adjudicating, strandedTurn), 0},
 	}
 
 	// Restart the rule processor against the same broker: a boot, in every way
 	// that matters to the entity watcher.
 	world.restartRules(t)
-	time.Sleep(20 * time.Second)
+	world.awaitTriggers(t, interpreting, acceptedTurn, watches[0].before+1)
+	world.awaitTriggers(t, resolving, stalledTurn, watches[1].before+1)
+	time.Sleep(2 * time.Second)
 
-	for _, watch := range before {
-		if now := world.triggers(t, watch.subject, watch.entityID); now != watch.before {
-			t.Fatalf("bootstrap replay published %d new triggers on %s for turn %s (was %d, now %d). If this "+
-				"starts failing here, the stranded-turn pass is still correct but its justification has changed "+
-				"and internal/resume's package doc must be corrected rather than left describing a broker that "+
-				"no longer behaves this way",
-				now-watch.before, watch.subject, watch.entityID, watch.before, now)
+	for _, watch := range watches {
+		if now := world.triggers(t, watch.subject, watch.entityID); now != watch.before+watch.wantDiff {
+			t.Fatalf("bootstrap replay published %d new triggers on %s for turn %s (was %d, now %d, want +%d)",
+				now-watch.before, watch.subject, watch.entityID, watch.before, now, watch.wantDiff)
 		}
 	}
 
@@ -1103,7 +1126,10 @@ func TestTurnLoop_AStrandedTurnResumesAndCompletesAfterTheBootPass(t *testing.T)
 	// revision conflict is correctly NAKed and retried; measure strandedness only
 	// after that durable consumer has actually retired its delivery, rather than
 	// mistaking its AckWait window for abandoned work.
-	awaitSettledConsumer(t, world.harness.SEClient, rulepack.StageStream, rulepack.AccusationConsumerName)
+	awaitSettledConsumer(t, world.harness.Client, rulepack.StageStream, rulepack.AccusationConsumerName)
+	awaitSettledConsumer(t, world.harness.Client, rulepack.StageStream, rulepack.KnowledgeConsumerName)
+	awaitSettledConsumer(t, world.harness.Client, rulepack.StageStream, rulepack.StageConsumerName(vocabulary.PhaseInterpreting))
+	awaitSettledConsumer(t, world.harness.Client, rulepack.StageStream, rulepack.StageConsumerName(vocabulary.PhaseAdjudicating))
 	if phase, err := world.recorder.Current(t.Context(), entityID); err != nil {
 		t.Fatalf("read turn: %v", err)
 	} else if phase != vocabulary.PhaseAdjudicating {
@@ -1196,8 +1222,8 @@ func TestResume_ReadsTheTaskConsumersFloorAndNotTheFailureWatchers(t *testing.T)
 	// one broker do not share a cursor; the FILTER is production's, and the
 	// filter is the whole point.
 	watcher, err := stage.NewLoopFailureWatcher(
-		world.harness.Durable, world.harness.SEClient,
-		message.NewDecoder(world.harness.SERegistry), world.recorder, world.content,
+		world.harness.Durable, world.harness.Client,
+		message.NewDecoder(world.harness.Registry), world.recorder, world.content,
 		stage.WithLoopFailureConsumerName("test-loop-failures-"+world.namespace),
 	)
 	if err != nil {

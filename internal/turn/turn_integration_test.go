@@ -90,7 +90,7 @@ func startTurns(t *testing.T) *liveTurns {
 	harness := testinfra.Require(t)
 
 	namespace := fmt.Sprintf("turnw%d", integrationCounter.Add(1))
-	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -98,7 +98,7 @@ func startTurns(t *testing.T) *liveTurns {
 	// A bucket per namespace, because artifact keys are derived from turn_id
 	// and instance-per-world is what makes that unique in production. Tests
 	// share one broker, so they take the isolation the deployment gives them.
-	backend, err := content.NewObjectStore(t.Context(), harness.SEClient,
+	backend, err := content.NewObjectStore(t.Context(), harness.Client,
 		content.WithBucket("TURN_CONTENT_"+namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
@@ -244,7 +244,7 @@ func startIntake(t *testing.T, opts ...turn.IntakeOption) *liveIntake {
 		turn.WithConsumerName(consumer),
 	}, opts...)
 	intake, err := turn.NewIntake(
-		turns.harness.Durable, turns.recorder, message.NewDecoder(turns.harness.SERegistry), options...)
+		turns.harness.Durable, turns.recorder, message.NewDecoder(turns.harness.Registry), options...)
 	if err != nil {
 		t.Fatalf("NewIntake: %v", err)
 	}
@@ -832,7 +832,7 @@ func (w *liveTurns) appendControl(
 		pattern = "*.*.*.world.player.*"
 	}
 	client, err := projection.NewMutationClient(projection.MutationClientConfig{
-		NATS: w.harness.SEClient,
+		NATS: w.harness.Client,
 		Contracts: []projection.Contract{{
 			Name: "test-append-control", MessageType: messageType, EntityPattern: pattern,
 			Groups: []projection.PredicateGroup{{
@@ -923,7 +923,7 @@ func TestIntegration_AnAcceptedTurnCarriesAResolvableReferenceToThePlayersWords(
 
 	// Read through a store this test builds fresh, the way a restarted process
 	// would: only the reference on the graph survives a crash.
-	backend, err := content.NewObjectStore(t.Context(), live.harness.SEClient,
+	backend, err := content.NewObjectStore(t.Context(), live.harness.Client,
 		content.WithBucket("TURN_CONTENT_"+live.namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)

@@ -98,11 +98,11 @@ func startArchive(t *testing.T) *archiveWorld {
 		ledger.DuplicateWindow.String())
 	namespace := fmt.Sprintf("w%d", worldCounter.Add(1))
 
-	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket("LEDGER_"+namespace))
+	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket("LEDGER_"+namespace))
 	if err != nil {
 		t.Fatalf("content.NewObjectStore: %v", err)
 	}
@@ -247,10 +247,10 @@ func (w *archiveWorld) buildStages(t *testing.T, instantiation campaign.Instanti
 
 func (w *archiveWorld) buildLedger(t *testing.T) {
 	t.Helper()
-	decoder := message.NewDecoder(w.harness.SERegistry)
+	decoder := message.NewDecoder(w.harness.Registry)
 
 	writer, err := ledger.NewWriter(
-		w.graph, w.harness.SEClient, w.harness.SEClient, w.harness.Durable, decoder, w.campaignID,
+		w.graph, w.harness.Client, w.harness.Client, w.harness.Durable, decoder, w.campaignID,
 		ledger.WithPageLimit(2))
 	if err != nil {
 		t.Fatalf("ledger.NewWriter: %v", err)

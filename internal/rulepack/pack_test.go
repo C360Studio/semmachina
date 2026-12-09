@@ -6,11 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/processor/rule"
-	"github.com/c360studio/semstreams/processor/rule/expression"
-	// shortcut: rulepack still validates via semstreams/processor/rule until #7
-	ssvocab "github.com/c360studio/semstreams/vocabulary"
+	"github.com/c360studio/semengine/component"
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/processor/rule/expression"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/rulepack"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -66,7 +65,7 @@ func TestPack_CoversEveryStageHop(t *testing.T) {
 	published := map[string]bool{}
 	for _, definition := range definitions {
 		for _, action := range definition.OnEnter {
-			published[action.Subject] = true
+			published[mustPublishSubject(t, action)] = true
 		}
 	}
 	for _, phase := range rulepack.StagePhases() {
@@ -155,7 +154,7 @@ func TestDefinitions_RefuseAnUncappedPublish(t *testing.T) {
 	if err := json.Unmarshal(rulepack.JSON(), &definitions); err != nil {
 		t.Fatalf("decode pack: %v", err)
 	}
-	definitions[0].OnEnter[0].MaxIterations = nil
+	setActionMaxIterations(t, &definitions[0].OnEnter[0], nil)
 	if err := rulepack.Check(definitions); err == nil {
 		t.Fatal("an uncapped stage trigger loaded")
 	} else if !strings.Contains(err.Error(), "max_iterations") {
@@ -163,7 +162,7 @@ func TestDefinitions_RefuseAnUncappedPublish(t *testing.T) {
 	}
 
 	unlimited := 0
-	definitions[0].OnEnter[0].MaxIterations = &unlimited
+	setActionMaxIterations(t, &definitions[0].OnEnter[0], &unlimited)
 	if err := rulepack.Check(definitions); err == nil {
 		t.Fatal("max_iterations=0 loaded; that is the rule engine's UNLIMITED sentinel")
 	}
@@ -176,13 +175,12 @@ func TestDefinitions_RefuseARuleThatWritesTheTurnPhaseItself(t *testing.T) {
 	if err := json.Unmarshal(rulepack.JSON(), &definitions); err != nil {
 		t.Fatalf("decode pack: %v", err)
 	}
-	cap3 := 3
-	definitions[0].OnEnter = []rule.Action{{
-		Type:          rule.ActionTypeAddTriple,
-		Predicate:     vocabulary.TurnPhaseCurrent.String(),
-		Object:        string(vocabulary.PhaseAdjudicating),
-		MaxIterations: &cap3,
-	}}
+	definitions[0].OnEnter = []rule.Action{mustDecodeAction(t, map[string]any{
+		"type":           rule.ActionTypeAddTriple,
+		"predicate":      vocabulary.TurnPhaseCurrent.String(),
+		"object":         string(vocabulary.PhaseAdjudicating),
+		"max_iterations": 3,
+	})}
 	if err := rulepack.Check(definitions); err == nil {
 		t.Fatal("a rule writing turn.phase.current loaded; the turn recorder is its only owner")
 	}
@@ -195,8 +193,8 @@ func TestDefinitions_RefuseAStageSubjectNobodyConsumes(t *testing.T) {
 	if err := json.Unmarshal(rulepack.JSON(), &definitions); err != nil {
 		t.Fatalf("decode pack: %v", err)
 	}
-	definitions[0].OnEnter[0].Subject = "semmachina.turn.adjudicate"
-	definitions[0].OnRecovery[0].Subject = "semmachina.turn.adjudicate"
+	setActionSubject(t, &definitions[0].OnEnter[0], "semmachina.turn.adjudicate")
+	setActionSubject(t, &definitions[0].OnRecovery[0], "semmachina.turn.adjudicate")
 	if err := rulepack.Check(definitions); err == nil {
 		t.Fatal("a rule publishing to an unconsumed subject loaded")
 	}
@@ -235,7 +233,7 @@ func TestDefinitions_AutomaticCompanionPathIsExplicitlyCappedAtOne(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			candidate := mutable(t)
 			action := hopForPhase(t, candidate, vocabulary.PhaseApplying)
-			action.OnEnter[0].MaxIterations = tc.cap
+			setActionMaxIterations(t, &action.OnEnter[0], tc.cap)
 			if err := rulepack.Check(candidate); err == nil {
 				t.Fatalf("automatic companion action loaded with cap %v", tc.cap)
 			}
@@ -361,10 +359,10 @@ func TestPack_FirstHopIsTheFirstStagePhase(t *testing.T) {
 				"owed that stage with nothing else to satisfy", definition.ID, len(definition.Conditions)-1)
 		}
 		for _, action := range definition.OnEnter {
-			if action.Subject != want {
+			if subj := mustPublishSubject(t, action); subj != want {
 				t.Errorf("the pack starts an accepted turn on %q, but StagePhases()[0] is %q (%q); the boot "+
 					"pass derives the second and would re-trigger a lost first hop into the wrong stage",
-					action.Subject, stages[0], want)
+					subj, stages[0], want)
 			}
 		}
 	}
@@ -384,7 +382,7 @@ func TestPack_InterpretationFansOutToAdjudicationAndKnowledge(t *testing.T) {
 	for _, actions := range [][]rule.Action{hop.OnEnter, hop.OnRecovery} {
 		published := map[string]bool{}
 		for _, action := range actions {
-			published[action.Subject] = true
+			published[mustPublishSubject(t, action)] = true
 		}
 		for _, subject := range []string{
 			rulepack.StageSubjectPrefix + string(vocabulary.PhaseAdjudicating),
@@ -468,7 +466,7 @@ func TestProcessorConfig_DeclaresEveryStageSubjectAsAJetStreamPort(t *testing.T)
 	if err != nil {
 		t.Fatalf("ProcessorConfig: %v", err)
 	}
-	var config rule.Config
+	var config rulepack.ProcessorConfigDoc
 	if err := json.Unmarshal(raw, &config); err != nil {
 		t.Fatalf("decode config: %v", err)
 	}
@@ -486,20 +484,25 @@ func TestProcessorConfig_DeclaresEveryStageSubjectAsAJetStreamPort(t *testing.T)
 			declared[subject] = string(component.PortKindJetStream)
 		}
 	}
-	for _, definition := range config.InlineRules {
+	for _, rawRule := range config.InlineRules {
+		definition, err := rule.DecodeDefinition(rawRule, "inline")
+		if err != nil {
+			t.Fatalf("decode inline rule: %v", err)
+		}
 		for _, action := range definition.OnEnter {
 			if action.Type != rule.ActionTypePublish {
 				continue
 			}
-			portType, ok := declared[action.Subject]
+			subj := mustPublishSubject(t, action)
+			portType, ok := declared[subj]
 			if !ok {
 				t.Errorf("rule %q publishes to %q, which no output port declares; the rule engine matches the "+
-					"subject EXACTLY and falls back to core NATS", definition.ID, action.Subject)
+					"subject EXACTLY and falls back to core NATS", definition.ID, subj)
 				continue
 			}
 			if portType != "jetstream" {
 				t.Errorf("subject %q is declared as a %q port; the stage runners bind durable consumers",
-					action.Subject, portType)
+					subj, portType)
 			}
 		}
 	}
@@ -550,8 +553,9 @@ func hopForPhase(t *testing.T, definitions []rule.Definition, phase vocabulary.T
 	for index := range definitions {
 		stageHop := false
 		for _, action := range definitions[index].OnEnter {
-			_, entersStage := rulepack.PhaseForSubject(action.Subject)
-			stageHop = stageHop || entersStage || action.Subject == rulepack.SubjectResolved
+			subj := mustPublishSubject(t, action)
+			_, entersStage := rulepack.PhaseForSubject(subj)
+			stageHop = stageHop || entersStage || subj == rulepack.SubjectResolved
 		}
 		if !stageHop {
 			continue
@@ -585,7 +589,7 @@ func hopPublishing(t *testing.T, definitions []rule.Definition, phase vocabulary
 	var found *rule.Definition
 	for index := range definitions {
 		for _, action := range definitions[index].OnEnter {
-			if action.Subject != subject {
+			if mustPublishSubject(t, action) != subject {
 				continue
 			}
 			if found != nil {
@@ -667,10 +671,10 @@ func retarget(t *testing.T, definition *rule.Definition, phase vocabulary.TurnPh
 		t.Fatalf("SubjectForPhase(%s): %v", phase, err)
 	}
 	for index := range definition.OnEnter {
-		definition.OnEnter[index].Subject = subject
+		setActionSubject(t, &definition.OnEnter[index], subject)
 	}
 	for index := range definition.OnRecovery {
-		definition.OnRecovery[index].Subject = subject
+		setActionSubject(t, &definition.OnRecovery[index], subject)
 	}
 }
 
@@ -883,7 +887,7 @@ func TestDefinitions_RefuseARecoveryThatResumesADifferentStage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubjectForPhase: %v", err)
 	}
-	hop.OnRecovery[0].Subject = subject
+	setActionSubject(t, &hop.OnRecovery[0], subject)
 	refuse(t, definitions, "on entry and")
 }
 
@@ -908,4 +912,77 @@ func TestDefinitions_AllowTheFirstHopToGateOnThePhaseAlone(t *testing.T) {
 			t.Errorf("rule %q gates on phase %v alone and is not the first hop", definition.ID, condition.Value)
 		}
 	}
+}
+
+// spec: turn-sequencing / Turn roll-band rules match the active mechanic contract
+func TestDefinitions_RefuseOnDeadlineActionsAndDriftedMechanicRollBands(t *testing.T) {
+	declare(t)
+
+	t.Run("on_deadline refused in turn sequencing", func(t *testing.T) {
+		definitions := mutable(t)
+		definitions[0].Deadline = "30s"
+		definitions[0].OnDeadline = []rule.Action{definitions[0].OnEnter[0]}
+		if err := rulepack.Check(definitions); err == nil {
+			t.Fatal("turn-sequencing rule with deadline/on_deadline loaded")
+		}
+	})
+
+	t.Run("roll band list must match MechanicSpec.RollBands", func(t *testing.T) {
+		definitions := mutable(t)
+		hop := hopForPhase(t, definitions, vocabulary.PhaseResolving)
+		for i := range hop.Conditions {
+			if hop.Conditions[i].Field == vocabulary.TurnRollBand.String() {
+				hop.Conditions[i].Value = []any{"miss", "partial"}
+			}
+		}
+		if err := rulepack.Check(definitions); err == nil {
+			t.Fatal("turn-sequencing roll-band list missing full band loaded")
+		}
+	})
+}
+
+func mustPublishSubject(t *testing.T, action rule.Action) string {
+	t.Helper()
+	subj, err := rulepack.PublishSubject(action)
+	if err != nil {
+		t.Fatalf("PublishSubject: %v", err)
+	}
+	return subj
+}
+
+func mustDecodeAction(t *testing.T, fields map[string]any) rule.Action {
+	t.Helper()
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("marshal action: %v", err)
+	}
+	var action rule.Action
+	if err := json.Unmarshal(raw, &action); err != nil {
+		t.Fatalf("decode action: %v", err)
+	}
+	return action
+}
+
+func setActionSubject(t *testing.T, action *rule.Action, subject string) {
+	t.Helper()
+	var fields map[string]any
+	if err := json.Unmarshal(action.Body, &fields); err != nil {
+		t.Fatalf("decode action body: %v", err)
+	}
+	fields["subject"] = subject
+	*action = mustDecodeAction(t, fields)
+}
+
+func setActionMaxIterations(t *testing.T, action *rule.Action, capVal *int) {
+	t.Helper()
+	var fields map[string]any
+	if err := json.Unmarshal(action.Body, &fields); err != nil {
+		t.Fatalf("decode action body: %v", err)
+	}
+	if capVal == nil {
+		delete(fields, "max_iterations")
+	} else {
+		fields["max_iterations"] = *capVal
+	}
+	*action = mustDecodeAction(t, fields)
 }

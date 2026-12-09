@@ -5,8 +5,6 @@ import (
 	"slices"
 
 	sevocab "github.com/c360studio/semengine/vocabulary"
-	// shortcut: legacy semstreams/vocabulary mirror for live semstreams/processor/rule consumer; remove in #7 when processor/rule migrates to semengine
-	legacyvocab "github.com/c360studio/semstreams/vocabulary"
 )
 
 // ruleOpaquePredicates are predicates rules must never use as conditions.
@@ -136,15 +134,6 @@ func RegisterPredicates() error {
 	pack := CorePack()
 	if err := sevocab.RegisterPack(pack); err != nil {
 		return fmt.Errorf("register core vocabulary pack %q: %w", pack.Name, err)
-	}
-
-	// shortcut: mirror CorePack predicates into semstreams/vocabulary for live semstreams/processor/rule consumer; remove in #7 when processor/rule migrates to semengine
-	for _, spec := range pack.Predicates {
-		legacyvocab.RegisterPredicate(legacyvocab.PredicateMetadata{
-			Name:       spec.Name,
-			DataType:   spec.DataType,
-			RuleOpaque: spec.RuleOpaque,
-		})
 	}
 	return nil
 }

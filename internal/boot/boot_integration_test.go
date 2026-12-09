@@ -20,12 +20,10 @@ import (
 	"time"
 
 	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/graph/readiness"
 	"github.com/c360studio/semengine/message"
-	senats "github.com/c360studio/semengine/natsclient"
-	legacygraph "github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/graph/readiness"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/pkg/lifecycle"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/pkg/lifecycle"
 	"github.com/gorilla/websocket"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/testcontainers/testcontainers-go"
@@ -63,8 +61,26 @@ import (
 // is shared with it is the opt-out policy, so a run without Docker is loud here
 // too.
 
+type testBroker struct {
+	URL    string
+	Client *natsclient.Client
+	stop   func()
+}
+
+func (b *testBroker) Terminate() error {
+	if b.Client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = b.Client.Close(ctx)
+		cancel()
+	}
+	if b.stop != nil {
+		b.stop()
+	}
+	return nil
+}
+
 var broker struct {
-	client *natsclient.TestClient
+	client *testBroker
 	err    error
 }
 
@@ -92,7 +108,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func startBroker() (*natsclient.TestClient, error) {
+func startBroker() (*testBroker, error) {
 	if testinfra.Skipped() {
 		return nil, fmt.Errorf("%s is set", testinfra.SkipEnv)
 	}
@@ -106,13 +122,23 @@ func startBroker() (*natsclient.TestClient, error) {
 	}
 	// A bare broker: no streams, no components. Everything the engine needs, the
 	// engine creates — which is the claim these tests are checking.
-	return natsclient.NewSharedTestClient(
-		natsclient.WithJetStream(),
-		natsclient.WithNATSVersion("2.14.4"),
-	)
+	natsURL, stopContainer, err := testinfra.StartNATSContainer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	client, err := natsclient.NewClient(natsURL)
+	if err != nil {
+		stopContainer()
+		return nil, err
+	}
+	if err := client.Connect(ctx); err != nil {
+		stopContainer()
+		return nil, err
+	}
+	return &testBroker{URL: natsURL, Client: client, stop: stopContainer}, nil
 }
 
-func requireBroker(t *testing.T) *natsclient.TestClient {
+func requireBroker(t *testing.T) *testBroker {
 	t.Helper()
 	if broker.client != nil {
 		return broker.client
@@ -957,7 +983,7 @@ func TestBoot_ExperienceProvenanceFailuresPrecedePersonaSeedingAndRules(t *testi
 				t.Fatalf("boot error = %v, want %v", err, tc.wantError)
 			}
 
-			pStore, storeErr := persona.NewStore(requireSEClient(t), cfg.WorldNS)
+			pStore, storeErr := persona.NewStore(requireBroker(t).Client, cfg.WorldNS)
 			if storeErr != nil {
 				t.Fatalf("open world persona store after refused boot: %v", storeErr)
 			}
@@ -1078,11 +1104,11 @@ func TestBoot_TheResumePreconditionRefusesAnUnstartedRuleProcessor(t *testing.T)
 // boot did not write it".
 func requireRuleStatusPresent(t *testing.T) {
 	t.Helper()
-	bucket, err := requireBroker(t).Client.GetKeyValueBucket(t.Context(), readiness.BucketGraphStatus)
+	bucket, err := requireBroker(t).Client.GetKeyValueBucket(t.Context(), graph.BucketGraphStatus)
 	if err != nil {
 		t.Fatalf("the GRAPH_STATUS bucket does not exist, so no leftover status was planted: %v", err)
 	}
-	if _, err := bucket.Get(t.Context(), readiness.KeyRule); err != nil {
+	if _, err := bucket.Get(t.Context(), readiness.RuleKey(rulepack.PackID)); err != nil {
 		t.Fatalf("no rule readiness status is in the bucket, so this test's premise is missing: %v", err)
 	}
 }
@@ -1129,24 +1155,25 @@ func TestRuleProcessorReadiness_IsRewrittenHealthyByEachBoot(t *testing.T) {
 		t.Fatalf("wait for this boot's rule generation: %v", err)
 	}
 
-	bucket, err := requireBroker(t).Client.GetKeyValueBucket(t.Context(), readiness.BucketGraphStatus)
+	bucket, err := requireBroker(t).Client.GetKeyValueBucket(t.Context(), graph.BucketGraphStatus)
 	if err != nil {
 		t.Fatalf("the GRAPH_STATUS bucket does not exist after the rule processor started: %v", err)
 	}
-	entry, err := bucket.Get(t.Context(), readiness.KeyRule)
+	ruleKey := readiness.RuleKey(rulepack.PackID)
+	entry, err := bucket.Get(t.Context(), ruleKey)
 	if err != nil {
-		t.Fatalf("the rule processor reported no readiness under the key %q: %v", readiness.KeyRule, err)
+		t.Fatalf("the rule processor reported no readiness under the key %q: %v", ruleKey, err)
 	}
 	if entry.Revision() <= planted {
 		t.Errorf("the status is still at revision %d, the one an earlier boot left; this boot neither deleted "+
 			"nor rewrote it, so its precondition is reading somebody else's report", entry.Revision())
 	}
 
-	var status legacygraph.IndexStatusResponse
+	var status graph.IndexStatusResponse
 	if err := json.Unmarshal(entry.Value(), &status); err != nil {
 		t.Fatalf("decode the reported status: %v", err)
 	}
-	if !status.Ready || !status.BootstrapComplete || status.State != legacygraph.IndexStateReady {
+	if !status.Ready || !status.BootstrapComplete || status.State != graph.IndexStateReady {
 		t.Errorf("rule readiness = %+v, want ready with bootstrap complete", status)
 	}
 }
@@ -1165,11 +1192,11 @@ func resumePrecondition(t *testing.T, engine *boot.Engine) func(context.Context)
 // ruleStatusRevision reads the current revision of the rule processor's status.
 func ruleStatusRevision(t *testing.T) uint64 {
 	t.Helper()
-	bucket, err := requireBroker(t).Client.GetKeyValueBucket(t.Context(), readiness.BucketGraphStatus)
+	bucket, err := requireBroker(t).Client.GetKeyValueBucket(t.Context(), graph.BucketGraphStatus)
 	if err != nil {
 		t.Fatalf("the GRAPH_STATUS bucket does not exist, so no status was planted: %v", err)
 	}
-	entry, err := bucket.Get(t.Context(), readiness.KeyRule)
+	entry, err := bucket.Get(t.Context(), readiness.RuleKey(rulepack.PackID))
 	if err != nil {
 		t.Fatalf("no rule readiness status is in the bucket, so this test's premise is missing: %v", err)
 	}
@@ -1215,6 +1242,50 @@ func TestBoot_AnActionThroughTheSocketBecomesATurn(t *testing.T) {
 	}
 }
 
+// spec: runtime-composition / Runtime ports, readiness, and storage resolution are exact
+func TestBoot_ExplicitNonDefaultPlatformImportsWorldAndAcceptsAction(t *testing.T) {
+	requireBroker(t)
+	isolated, err := startBroker()
+	if err != nil {
+		t.Fatalf("start isolated bare broker for non-default platform: %v", err)
+	}
+	t.Cleanup(func() { _ = isolated.Terminate() })
+
+	cfg := bootConfig(t)
+	cfg.NATSURL = isolated.URL
+	cfg.Platform = "dep1"
+	engine := startEngine(t, cfg)
+
+	response := submit(t, engine, cfg, "boot-nondefault-platform-1", "I test the gate latch.")
+	if response.Status != payload.StatusAccepted {
+		t.Fatalf("the engine refused the submission on platform %q: %+v", cfg.Platform, response.Refusal)
+	}
+
+	store, err := graphio.NewStore(isolated.Client)
+	if err != nil {
+		t.Fatalf("graphio.NewStore: %v", err)
+	}
+	identity := turn.Identity{Org: cfg.Org, Platform: cfg.Platform, WorldNS: cfg.WorldNS, Template: "starter"}
+	turnEntityID, err := identity.EntityID(response.TurnID)
+	if err != nil {
+		t.Fatalf("compose the turn entity id: %v", err)
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		state, readErr := store.GetEntity(t.Context(), turnEntityID)
+		if readErr == nil {
+			if phase := testinfra.FirstObject(state, vocabulary.TurnPhaseCurrent.String()); phase != nil {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the submitted action never became a turn on platform %q (%s): %v", cfg.Platform, turnEntityID, readErr)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // helpers -------------------------------------------------------------------
 
 func jetStream(t *testing.T) jetstream.JetStream {
@@ -1228,19 +1299,7 @@ func jetStream(t *testing.T) jetstream.JetStream {
 
 func graphStore(t *testing.T) *graphio.Store {
 	t.Helper()
-	seClient, err := senats.NewClient(requireBroker(t).URL)
-	if err != nil {
-		t.Fatalf("senats.NewClient: %v", err)
-	}
-	if err := seClient.Connect(t.Context()); err != nil {
-		t.Fatalf("senats.Connect: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = seClient.Close(ctx)
-	})
-	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(requireBroker(t).Client)
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
@@ -1618,29 +1677,12 @@ func consumerNameOn(t *testing.T, js jetstream.JetStream, stream, filter string)
 // back to the framework's own defaults when the bucket is empty — silently, and
 // with a perfectly working turn loop that narrates in nobody's voice. Nothing
 // else in this composition would notice.
-func requireSEClient(t *testing.T) *senats.Client {
-	t.Helper()
-	seClient, err := senats.NewClient(requireBroker(t).URL)
-	if err != nil {
-		t.Fatalf("senats.NewClient: %v", err)
-	}
-	if err := seClient.Connect(t.Context()); err != nil {
-		t.Fatalf("connect SemEngine client: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = seClient.Close(ctx)
-	})
-	return seClient
-}
-
 // spec: runtime-composition / World-scoped persona fragment store
 func TestBoot_SeedsTheWorldsPersonaFragments(t *testing.T) {
 	cfg := bootConfig(t)
 	startEngine(t, cfg)
 
-	pStore, err := persona.NewStore(requireSEClient(t), cfg.WorldNS)
+	pStore, err := persona.NewStore(requireBroker(t).Client, cfg.WorldNS)
 	if err != nil {
 		t.Fatalf("open the world-scoped persona store: %v", err)
 	}
@@ -1672,7 +1714,7 @@ func TestBoot_SeedsOnlySelectedPersonaFragments(t *testing.T) {
 		t.Fatalf("boot through %s: %v", boot.StepPersonas, err)
 	}
 
-	pStore, err := persona.NewStore(requireSEClient(t), cfg.WorldNS)
+	pStore, err := persona.NewStore(requireBroker(t).Client, cfg.WorldNS)
 	if err != nil {
 		t.Fatalf("open the world-scoped persona store: %v", err)
 	}

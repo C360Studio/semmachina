@@ -13,23 +13,20 @@
 // the task is published, because the loop that will produce the artifact runs
 // somewhere else entirely.
 //
-// The rule engine's bootstrap replay re-fires a rule at boot, but only one that
-// is CURRENTLY MATCHING and whose entity has been WRITTEN SINCE the rule last
-// evaluated it — upstream's durable stale-replay guard skips an evaluation whose
-// source revision it has already recorded. A turn parked mid-stage satisfies
-// neither: every mid-chain rule is a conjunction of a phase and the artifact the
-// previous stage produces, and nobody has touched the turn since the rule fired.
+// The rule engine's bootstrap replay in SemEngine fires `on_recovery` at boot
+// for rules that opted into recovery AND are STILL MATCHING (such as a turn
+// parked in `accepted`, or a turn parked in `adjudicating` whose verdict already
+// landed). It does NOT rescue a turn parked mid-stage whose artifact is absent
+// (such as a turn in `adjudicating` with no verdict after a persona crash),
+// because no rule matches that state.
 //
-// Measured, not inferred, twice. A rule processor restarted against a broker
-// holding three parked turns — one in `accepted` whose first hop had already
-// fired, one in `adjudicating` with no verdict, one in `adjudicating` WITH a
-// verdict — published nothing for any of them in twenty seconds
-// (TestBootstrapReplay_RescuesNoParkedTurn, in internal/stage, where the harness
-// that boots a real rule processor lives). And when replay DOES fire — a turn
-// written while the processor was down — its timing relative to the processor's
-// Start is NOT stable: observed publishing 1.02 seconds after Start returned, and
-// observed having already published by the time Start returned. That instability
-// is what the ordering constraint below rests on.
+// Measured against the real SemEngine rule processor: restarting against three
+// parked turns — one in `accepted` (matching), one in `adjudicating` with no
+// verdict (not matching), and one in `adjudicating` WITH a verdict (matching) —
+// fires `on_recovery` for the two matching turns and publishes nothing for the
+// stranded mid-stage turn (TestBootstrapReplay_RescuesNoParkedTurn, in
+// internal/stage). And when replay DOES fire, its timing relative to Start is
+// asynchronous (observing GRAPH_STATUS readiness is required before this pass).
 //
 // # What this package does instead: measure, then dispose
 //

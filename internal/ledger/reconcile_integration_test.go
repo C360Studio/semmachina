@@ -219,7 +219,7 @@ func TestWriter_ArchivesOnTheRulePacksResolvedNotification(t *testing.T) {
 	if err := world.writer.Start(context.Background()); err != nil {
 		t.Fatalf("start the ledger writer: %v", err)
 	}
-	t.Cleanup(world.harness.Client.StopAllConsumers)
+	t.Cleanup(world.harness.Durable.StopAllConsumers)
 
 	turnID, entityID := world.resolvedTurn(t, "act-notified", world.rollingVerdict())
 

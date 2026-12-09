@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	upstreamgraph "github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/graph/readiness"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/graph/readiness"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/boot"
@@ -117,7 +117,7 @@ func TestE2E_StarterExperienceSelectionIsIsolatedSealedAndRestartSafe(t *testing
 	}
 	beforeMismatchEntities := entityRevisions(t, tracked...)
 	personaBefore := kvRevision(t, personaBucket, starterNarratorPersonaKey)
-	ruleBefore := kvRevision(t, readiness.BucketGraphStatus, readiness.KeyRule)
+	ruleBefore := kvRevision(t, graph.BucketGraphStatus, readiness.RuleKey(rulepack.PackID))
 	mismatch := newWorldUnstarted(t, w.ns, experienceScenario, withExperience("default", "default"))
 	engine, err := boot.New(mismatch.cfg)
 	if err != nil {
@@ -136,7 +136,7 @@ func TestE2E_StarterExperienceSelectionIsIsolatedSealedAndRestartSafe(t *testing
 	if after := kvRevision(t, personaBucket, starterNarratorPersonaKey); after != personaBefore {
 		t.Errorf("mismatched boot changed narrator revision from %d to %d before World refused it", personaBefore, after)
 	}
-	if after := kvRevision(t, readiness.BucketGraphStatus, readiness.KeyRule); after != ruleBefore {
+	if after := kvRevision(t, graph.BucketGraphStatus, readiness.RuleKey(rulepack.PackID)); after != ruleBefore {
 		t.Errorf("mismatched boot changed rule status revision from %d to %d before World refused it", ruleBefore, after)
 	}
 	for id, before := range beforeMismatchEntities {
@@ -332,7 +332,7 @@ func entityRevisions(t *testing.T, ids ...string) map[string]uint64 {
 
 func entityRevision(t *testing.T, id string) uint64 {
 	t.Helper()
-	return kvRevision(t, upstreamgraph.BucketEntityStates, id)
+	return kvRevision(t, graph.BucketEntityStates, id)
 }
 
 func kvRevision(t *testing.T, bucketName, key string) uint64 {

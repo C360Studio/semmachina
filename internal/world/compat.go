@@ -19,7 +19,7 @@ const EngineModulePath = "github.com/c360studio/semengine"
 // constant's honesty is enforced instead by a test that reads go.mod's require
 // directive — bumping the pin without touching this line fails the suite,
 // which is the right moment to re-read every world's engine_compat.
-const EngineVersion = "v0.1.0-alpha.11"
+const EngineVersion = "v0.1.0-alpha.14"
 
 // Operator is one comparison in an engine-compatibility constraint.
 type Operator string

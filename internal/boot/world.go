@@ -457,7 +457,7 @@ func (e *Engine) seedPersonas(ctx context.Context) error {
 	store := e.personaStore
 	if store == nil {
 		var err error
-		store, err = persona.NewStore(e.seClient, e.cfg.WorldNS)
+		store, err = persona.NewStore(e.client, e.cfg.WorldNS)
 		if err != nil {
 			return fmt.Errorf("open the world-scoped persona store: %w", err)
 		}

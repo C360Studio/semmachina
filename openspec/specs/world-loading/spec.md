@@ -22,48 +22,29 @@ contain no hardcoded world content.
   content and requiring one produces placeholder rules rather than real ones
 
 ### Requirement: World rules may not author the turn loop, dispatch personas, or write engine state
-Every world-rule definition SHALL be preflighted before entity materialization. Conditions,
-per-action `when` guards, and graph-action predicates SHALL NOT read or write reserved engine state.
-Every action in `on_enter`, `on_exit`, `while_true`, `on_recovery`, and `actions` SHALL be checked.
-
-Downloaded rules SHALL be limited categorically to `add_triple`, `remove_triple`, `update_triple`,
-`reconcile_predicates`, and `deny`. The loader SHALL refuse `publish`, `publish_agent`, `approve`,
-`update_kv`, `lifecycle_transition`, `lifecycle_complete`, `lifecycle_fail`, and every unclassified
-action regardless of its subject or bucket.
-
-Every admitted action SHALL be bounded by action-level `max_iterations`. Omission SHALL use the
-upstream default of three only while that default remains within the package ceiling. Explicit
-values SHALL be from 1 through 4; zero and values above 4 SHALL be refused. Boot SHALL narrow primary
-and related entity patterns to the selected organization, world, and template. A graph-action
-predicate SHALL be literal and outside reserved namespaces. Its subject SHALL be omitted or exactly
-`$entity.id`. An entity-reference object SHALL be `$entity.id`, or `$related.id` when the rule
-declares a related pattern. Foreign entity IDs and unprovable substitutions SHALL be refused.
-Scalar literals SHALL remain valid; `remove_triple` SHALL ignore its object. Every
-`reconcile_predicates` action SHALL name an admitted projection contract and group, and an empty
-desired value set SHALL clear that complete owned group.
+World rules SHALL be preflighted with `rule.DecodeDefinition` and `rule.Load` before
+materialization. Conditions, `when` guards, and action lists (including `on_deadline`) SHALL NOT
+touch reserved state, use `cron`/`deadline` under reactive pacing, use unassigned/retired actions,
+or exceed `max_iterations` 1–4. Graph actions SHALL stay in-instance (`$entity.id`/omitted), name
+admitted contracts/groups, discard `object` on `remove_triple` (empty-set reconcile), and keep
+`update_triple` values.
 
 #### Scenario: Reserved engine state is refused
-- **WHEN** a package rule condition, per-action guard, or graph mutation reads or writes a reserved
-  turn, campaign provenance, player gate, protected truth, or lifecycle predicate
+- **WHEN** a package rule condition, per-action guard, or graph mutation (including inside
+  `on_deadline`) reads or writes a reserved turn, campaign provenance, player gate, protected
+  truth, or lifecycle predicate
 - **THEN** package loading fails before materialization and names the rule, position, and boundary
 
-#### Scenario: A world rule that drives the turn loop is refused
-- **WHEN** a package rule condition, per-action guard, or graph-action predicate reads or writes
-  protected turn state
-- **THEN** package loading fails before entity materialization and names the rule and boundary
+#### Scenario: Wall-clock deadlines and cron rules are refused in world packs
+- **WHEN** an untrusted world mechanics pack declares `type: "cron"` or a wall-clock `deadline` /
+  `on_deadline` trigger under reactive pacing
+- **THEN** package loading and boot preflight refuse the pack before startup, naming the rule and
+  reactive-pacing boundary
 
 #### Scenario: Unassigned action capabilities are refused categorically
-- **WHEN** a package rule uses publish, agent dispatch, approval, arbitrary KV, lifecycle, or an
-  unclassified action capability
-- **THEN** package loading fails regardless of the action's subject or bucket
-
-#### Scenario: A world rule that reaches a persona is refused
-- **WHEN** a package rule uses `publish` or `publish_agent`
-- **THEN** package loading fails categorically with no exception for an author-named subject
-
-#### Scenario: A world rule that writes the rule engine's own state is refused
-- **WHEN** a package rule uses `update_kv`
-- **THEN** package loading fails categorically with no exception for an author-named bucket
+- **WHEN** a package rule uses `publish`, `update_kv`, `lifecycle_*`, or any non-built-in or
+  retired action (`publish_agent`, `approve`, `deny`) regardless of subject or bucket
+- **THEN** package loading fails before materialization
 
 #### Scenario: Every admitted action has a package iteration ceiling
 - **WHEN** an admitted action omits `max_iterations` while the upstream default is three, or declares
@@ -71,11 +52,16 @@ desired value set SHALL clear that complete owned group.
 - **THEN** it passes the action-bound check, while explicit zero, a value above 4, or an upstream
   default outside the package ceiling is refused
 
-#### Scenario: Graph mutations remain in the selected instance
-- **WHEN** a graph action targets the narrowed entity through an omitted subject or `$entity.id`, or
-  uses `$related.id` with a declared related pattern
-- **THEN** the action passes the identity boundary, while a foreign ID or unprovable substitution is
-  refused before startup
+#### Scenario: Graph mutations remain in the selected instance and admitted projection groups
+- **WHEN** a graph action (`remove_triple` with any ignored `object` discarded before native
+  validation and bound as `reconcile_predicates` with an empty desired set, `update_triple`
+  preserving its desired value, or `reconcile_predicates`; `add_triple` refused at boot) targets
+  the narrowed entity via omitted subject or `$entity.id`, names a literal predicate outside
+  reserved namespaces, declares an admitted projection contract and group, and uses safe
+  same-instance references, scalar literals, or an empty desired set to clear that owned group
+- **THEN** the action passes the identity and projection boundary and `remove_triple` clears the
+  owned group even when an ignored `object` was authored, while a foreign ID, unprovable
+  substitution, or unowned contract/group is refused before startup
 
 #### Scenario: The campaign clock stays world content
 - **WHEN** a package rule reads a campaign clock predicate outside the reserved campaign namespaces
@@ -84,7 +70,7 @@ desired value set SHALL clear that complete owned group.
 
 #### Scenario: A world reaction loads
 - **WHEN** a package rule matches an authorable world fact and uses bounded graph actions with safe
-  same-instance references or scalar literals, or returns a bounded deny verdict
+  same-instance references or scalar literals
 - **THEN** the package loads because the reaction remains inside the world's assigned authority
 
 ### Requirement: Deterministic template-to-instance ID mapping
