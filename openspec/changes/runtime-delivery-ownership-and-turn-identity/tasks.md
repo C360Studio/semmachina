@@ -1,6 +1,6 @@
 ## 1. Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval. Approve `proposal.md`, `design.md`, and `specs/runtime-composition/spec.md` at the current `spec:queue` digest.
+- [x] 1.1 Approve `proposal.md`, `design.md`, and `specs/runtime-composition/spec.md` at the current `spec:queue` digest.
 
 ## 2. Durable Consumer Stop-Lane Handling
 
