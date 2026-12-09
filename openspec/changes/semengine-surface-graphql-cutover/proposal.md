@@ -1,6 +1,7 @@
 # Migrate Bellweather Surface Stack, Graph-Query, and Strict GraphQL Gateway to SemEngine
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:e2358eac4cd2
 
 ## Decisions you are making by approving
 

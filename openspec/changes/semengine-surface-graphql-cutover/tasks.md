@@ -1,7 +1,7 @@
 # Tasks: Migrate Bellweather Surface Stack, Graph-Query, and Strict GraphQL Gateway to SemEngine
 
 ## 1. Proposal Approval
-- [ ] 1.1 Approve proposal, design, and spec deltas. Hold: OPEN-Q proposal awaits owner approval
+- [ ] 1.1 Approve proposal, design, and spec deltas.
 
 ## 2. Migrate Bellweather Read Surface Stack to SemEngine
 - [ ] 2.1 Migrate `cmd/bellweather-surface-stack/main.go` (`main.go:24-30,83-87,126-148,264-317`) to `SemEngine` `graph-query`, `graph-gateway`, `service.ComponentManager` + `service.Manager` (`internal/boot/components.go:578-582` pattern, started `config.Manager`, resolved `Platform`, `nil` manager config), unified `semengine/natsclient.Client`, and `nats:2.15.3-alpine` via `testcontainers-go`. Discover the single admitted gateway via the single-method `RegisterHTTPHandlers(string, *http.ServeMux)` interface, mount it at `""` on the explicit loopback listener, and prove it with a real `POST` to `/graphql`. Acceptance: `go test -race ./cmd/bellweather-surface-stack/...` passes with zero `semstreams` imports.
