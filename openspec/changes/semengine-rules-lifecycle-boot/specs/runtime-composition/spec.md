@@ -1,12 +1,12 @@
 ## MODIFIED Requirements
 
 ### Requirement: Activation barriers use registered upstream component managers
-The composition root SHALL validate the combined manifest once with `composition.Validate`,
-retaining exact provider and cross-barrier checks it cannot establish, before starting one
-`SemEngine` `ComponentManager` per barrier. `lifecycle.Manager` SHALL be bound via
-`rule.RegisterWith`, with case workflows registered before rule construction (attached after world
-load). Barriers SHALL start in dependency order and stop in reverse order without direct lifecycle
-calls.
+The composition root SHALL validate the combined manifest once with `composition.Validate` and
+cross-barrier checks before starting any barrier. `StepGraph` and `StepAgentic` SHALL run under
+`SemEngine` `ComponentManager`, while `StepRules` SHALL manage its admitted `rule-processor`
+barrier directly (`alpha.14` single-manager graph-mutation constraint). `lifecycle.Manager` SHALL
+bind via `rule.RegisterWith` before rule construction; barriers SHALL start in order and stop in
+reverse.
 
 #### Scenario: Cross-barrier and offline composition validation fails before activation
 - **WHEN** `composition.Validate` reports a config, port, or ownership finding, or a required
@@ -21,14 +21,14 @@ calls.
 Components SHALL use `SemEngine` ports (`DeclarePorts`, no `ports.outputs` on `graph-{ingest,index}`);
 rules SHALL watch `ENTITY_STATES`, keep JetStream stage outputs, and bind six-position pattern
 prefixes to the instance. Graph readiness SHALL use `GRAPH_STATUS`; rule readiness SHALL require
-manager-started state and newer `GRAPH_STATUS/rule.<pack_id>` (`state` ready, `Ready` true,
+rule-barrier started state and newer `GRAPH_STATUS/rule.<pack_id>` (`state` ready, `Ready` true,
 `BootstrapComplete` true). Logical `objectstore` SHALL bind once for trajectory/content; no shims.
 
 #### Scenario: A strict runtime manifest starts on SemEngine
 - **WHEN** `composition.Validate` passes, every required port has one matching provider, graph
   foundation readiness from `GRAPH_STATUS` and `GRAPH_STATUS/rule.<pack_id>` (`state` ready,
-  `Ready` true, `BootstrapComplete` true) are healthy alongside manager-started state, effective
-  six-position rule patterns exclude foreign worlds and non-target entities, and logical
+  `Ready` true, `BootstrapComplete` true) are healthy alongside rule-barrier started state,
+  effective six-position rule patterns exclude foreign worlds and non-target entities, and logical
   `objectstore` is registered once for trajectory and content on the configured physical bucket
 - **THEN** the dependent barriers start using one native `SemEngine` NATS client and payload
   registry without legacy `semstreams` shims, port shapes, or fallback stores

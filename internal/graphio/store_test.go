@@ -740,3 +740,106 @@ func TestReconcile_CanonicalWireValueComparisonAcceptsIntFloatMatchAndRejectsMis
 		}
 	})
 }
+
+type scriptedMutations struct {
+	reads      []*graph.ExactEntity
+	readIndex  int
+	reconciles []projection.ReconcileMutation
+	onStep     func(step int, req projection.ReconcileMutation) (projection.MutationReceipt, error)
+}
+
+func (*scriptedMutations) Create(context.Context, projection.CreateMutation) (projection.MutationReceipt, error) {
+	return projection.MutationReceipt{}, errors.New("unexpected create")
+}
+
+func (s *scriptedMutations) ReadAuthoritative(context.Context, string) (*graph.ExactEntity, error) {
+	idx := s.readIndex
+	if idx >= len(s.reads) {
+		idx = len(s.reads) - 1
+	}
+	s.readIndex++
+	return s.reads[idx], nil
+}
+
+func (s *scriptedMutations) Reconcile(_ context.Context, req projection.ReconcileMutation) (projection.MutationReceipt, error) {
+	step := len(s.reconciles)
+	s.reconciles = append(s.reconciles, req)
+	return s.onStep(step, req)
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestReconcile_CommitUnknownWithConcurrentThirdSourceFailsClosed(t *testing.T) {
+	campaignID := "c360.local.world1.engine.campaign.main"
+	tripleA := message.Triple{
+		Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-07T12:00:00Z",
+		Source: "writer-a", Context: campaignID, Timestamp: testTime, Confidence: 1,
+	}
+	tripleB := message.Triple{
+		Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-07T12:00:01Z",
+		Source: "writer-b", Context: campaignID, Timestamp: testTime, Confidence: 1,
+	}
+	tripleC := message.Triple{
+		Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-07T12:00:02Z",
+		Source: "writer-c", Context: campaignID, Timestamp: testTime, Confidence: 1,
+	}
+
+	makeEntity := func(triples ...message.Triple) *graph.EntityState {
+		entity := legacyCampaignEntity(campaignID)
+		entity.Triples = append(entity.Triples, triples...)
+		return entity
+	}
+
+	for _, tc := range []struct {
+		name string
+		call func(store *graphio.Store) (*graph.EntityState, error)
+	}{
+		{
+			name: "Reconcile",
+			call: func(store *graphio.Store) (*graph.EntityState, error) {
+				return store.Reconcile(t.Context(), projectioncontract.CampaignImport, campaignID, []message.Triple{tripleB})
+			},
+		},
+		{
+			name: "ReconcileAt",
+			call: func(store *graphio.Store) (*graph.EntityState, error) {
+				return store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, 9, []message.Triple{tripleB})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// History: initial read has A at rev 9; step 0 writes B and suffers
+			// MutationCommitUnknown; before reread, concurrent writer C also adds
+			// a third value (rev 11 has {A, B, C}). Store must NOT adopt rev 11
+			// and clear A to report success with {B, C} resident.
+			scripted := &scriptedMutations{
+				reads: []*graph.ExactEntity{
+					{Entity: makeEntity(tripleA), KVRevision: 9},
+					{Entity: makeEntity(tripleA, tripleB, tripleC), KVRevision: 11},
+				},
+				onStep: func(step int, _ projection.ReconcileMutation) (projection.MutationReceipt, error) {
+					if step == 0 {
+						return projection.MutationReceipt{}, &projection.MutationError{
+							Operation: projection.MutationOperationReconcile,
+							Kind:      projection.MutationCommitUnknown,
+							Commit:    projection.CommitUnknown,
+							Err:       errors.New("reply lost"),
+						}
+					}
+					return projection.MutationReceipt{Entity: makeEntity(tripleB, tripleC), KVRevision: 12}, nil
+				},
+			}
+			store, err := graphio.NewStoreWithMutationClient(&fakeRequester{}, scripted)
+			if err != nil {
+				t.Fatalf("NewStoreWithMutationClient: %v", err)
+			}
+			got, err := tc.call(store)
+			var mutationErr *projection.MutationError
+			if !errors.As(err, &mutationErr) || mutationErr.Kind != projection.MutationCommitUnknown {
+				t.Fatalf("got=%v err=%v, want MutationCommitUnknown", got, err)
+			}
+			if len(scripted.reconciles) != 1 {
+				t.Fatalf("reconciles = %d, want 1 (must stop instead of clearing A after third-source write)", len(scripted.reconciles))
+			}
+		})
+	}
+}

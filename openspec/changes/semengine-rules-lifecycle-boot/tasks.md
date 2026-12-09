@@ -24,3 +24,11 @@
 ## 5. Verification & Mutation Checks
 
 - [x] 5.1 Run non-destructive mutation checks (`task mutate:check`) on new/modified non-trivial logic (`rulepack` roll-band sync, `world`/`boot` `on_deadline`+`cron` preflight, `graphio` native source validation) and run full gates: `task verify`, `task test:integration`, `task test:pipeline`, and `task test:recovery` with zero skips. Acceptance: all gates pass with zero skips and mutation checks report `detection`.
+
+## 6. Round-1 Review Fixes (`#issuecomment-7537163715`)
+
+- [ ] 6.1 Revise `proposal.md`, `design.md`, and `specs/runtime-composition/spec.md` for `SemEngine v0.1.0-alpha.14`'s single-manager `ComponentManager.analyzeBootComposition()` constraint (`StepGraph`/`StepAgentic` run under `ComponentManager`, combined manifest validated once via `composition.Validate` + `validateUnionManifest`, `StepRules` manages the single admitted `rule-processor` barrier directly with explicit lifecycle/readiness tests). Acceptance: `Judged-by:` or `Approved-by:` recorded matching `spec:queue` SHA-256 digest and hold removed.
+  Hold: OPEN-Q proposal awaits owner approval
+- [x] 6.2 Use resolved `e.cfg.Platform` consistently for graph authority and rule component `Dependencies.Platform` (`internal/boot/components.go`) and cover explicit non-default platform boot + world import + action acceptance (`TestBoot_ExplicitNonDefaultPlatformImportsWorldAndAcceptsAction`). Acceptance: bare-broker acceptance passes with `cfg.Platform = "dep1"`.
+- [x] 6.3 Harden `crossSourceRuleReconciler` (`internal/boot/components.go`) to propagate `ReadAuthoritative` errors, CAS-fence every path from the planning read, clear the requester's own resident source on empty-desired removes, and verify complete group convergence before returning success; add execution tests and `task mutate:check` (`detection`). Acceptance: `go test -race ./internal/boot/...` and `task mutate:check` pass.
+- [x] 6.4 Verify complete predicate-group convergence on `commit_unknown` reread and final multi-source receipt in `internal/graphio/store.go`; add injected third-source concurrent write tests for `Reconcile` and `ReconcileAt` and `task mutate:check` (`detection`). Acceptance: `go test -race ./internal/graphio/...` and `task mutate:check` pass.

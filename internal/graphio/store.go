@@ -613,11 +613,16 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 		changedSources = []string{source}
 	}
 
+	expectedWholeGroup := canonicalDesiredTriples(desired)
+	expectedAfterStep := cloneSourceMap(residentBySource)
 	latest := exact.Entity.Clone()
 	for _, source := range changedSources {
 		srcDesired := desiredBySource[source]
 		meta := reconcileMetadataForSource(source, srcDesired)
 		expectedDesired := desiredWithSource(srcDesired, meta.Source)
+		expectedAfterStep[source] = expectedDesired
+		expectedIntermediate := flattenSourceMap(expectedAfterStep)
+
 		receipt, err := s.mutations.Reconcile(ctx, projection.ReconcileMutation{
 			Contract: target.Contract, Group: target.Group, EntityID: entityID,
 			ExpectedRevision: fencedRevision, Desired: srcDesired,
@@ -630,7 +635,7 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 			}
 			if errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationCommitUnknown {
 				if rechecked, rereadErr := s.mutations.ReadAuthoritative(ctx, entityID); rereadErr == nil && rechecked != nil &&
-					groupMatchesSource(rechecked.Entity, source, expectedDesired, predicates) {
+					groupMatches(rechecked.Entity, expectedIntermediate, predicates) {
 					latest = rechecked.Entity.Clone()
 					fencedRevision = rechecked.KVRevision
 					continue
@@ -647,7 +652,37 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 		latest = receipt.Entity.Clone()
 		fencedRevision = receipt.KVRevision
 	}
+	if !groupMatches(latest, expectedWholeGroup, predicates) {
+		return nil, fmt.Errorf("reconcile %s/%s into %s did not converge to complete desired group", target.Contract, target.Group, entityID)
+	}
 	return latest, nil
+}
+
+func canonicalDesiredTriples(desired []message.Triple) []message.Triple {
+	out := make([]message.Triple, len(desired))
+	for i, triple := range desired {
+		if triple.Source == "" {
+			triple.Source = "semmachina-reconcile"
+		}
+		out[i] = triple
+	}
+	return out
+}
+
+func cloneSourceMap(src map[string][]message.Triple) map[string][]message.Triple {
+	out := make(map[string][]message.Triple, len(src))
+	for k, v := range src {
+		out[k] = append([]message.Triple(nil), v...)
+	}
+	return out
+}
+
+func flattenSourceMap(src map[string][]message.Triple) []message.Triple {
+	var out []message.Triple
+	for _, triples := range src {
+		out = append(out, triples...)
+	}
+	return out
 }
 
 func firstSource(triples []message.Triple) string {

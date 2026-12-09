@@ -1242,6 +1242,39 @@ func TestBoot_AnActionThroughTheSocketBecomesATurn(t *testing.T) {
 	}
 }
 
+// spec: runtime-composition / Boot composition validates and activates barriers in order
+func TestBoot_ExplicitNonDefaultPlatformImportsWorldAndAcceptsAction(t *testing.T) {
+	cfg := bootConfig(t)
+	cfg.Platform = "dep1"
+	engine := startEngine(t, cfg)
+
+	response := submit(t, engine, cfg, "boot-nondefault-platform-1", "I test the gate latch.")
+	if response.Status != payload.StatusAccepted {
+		t.Fatalf("the engine refused the submission on platform %q: %+v", cfg.Platform, response.Refusal)
+	}
+
+	store := graphStore(t)
+	identity := turn.Identity{Org: cfg.Org, Platform: cfg.Platform, WorldNS: cfg.WorldNS, Template: "starter"}
+	turnEntityID, err := identity.EntityID(response.TurnID)
+	if err != nil {
+		t.Fatalf("compose the turn entity id: %v", err)
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		state, readErr := store.GetEntity(t.Context(), turnEntityID)
+		if readErr == nil {
+			if phase := testinfra.FirstObject(state, vocabulary.TurnPhaseCurrent.String()); phase != nil {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the submitted action never became a turn on platform %q (%s): %v", cfg.Platform, turnEntityID, readErr)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // helpers -------------------------------------------------------------------
 
 func jetStream(t *testing.T) jetstream.JetStream {

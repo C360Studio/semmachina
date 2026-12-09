@@ -12,6 +12,8 @@ import (
 	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/composition"
 	ssconfig "github.com/c360studio/semengine/config"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/pkg/lifecycle"
 	"github.com/c360studio/semengine/pkg/projection"
@@ -249,7 +251,7 @@ func (e *Engine) newRuleBarrier(
 	created, err := registry.CreateComponent(ruleProcessorComponent, cfg, component.Dependencies{
 		NATSClient:      e.client,
 		Logger:          e.log(),
-		Platform:        types.PlatformMeta{Org: e.cfg.Org, Platform: DefaultPlatform},
+		Platform:        types.PlatformMeta{Org: e.cfg.Org, Platform: e.cfg.Platform},
 		PayloadRegistry: e.cfg.Registry,
 	}, nil)
 	if err != nil {
@@ -313,11 +315,19 @@ func bindRulePackProjection(client *natsclient.Client, discoverable component.Di
 	return nil
 }
 
+// ruleMutationClient is the narrow authority + reconcile surface needed by
+// crossSourceRuleReconciler, making mixed-source clears, read failures, and
+// interleaved foreign writes directly testable without a live broker.
+type ruleMutationClient interface {
+	ReadAuthoritative(ctx context.Context, entityID string) (*graph.ExactEntity, error)
+	Reconcile(ctx context.Context, req projection.ReconcileMutation) (projection.MutationReceipt, error)
+}
+
 // crossSourceRuleReconciler adapts SemEngine's source-scoped ReconcilePredicates
 // for world-mechanics rules whose actions clear or overwrite predicates
 // originally seeded by world-import or updated by effect-applier.
 type crossSourceRuleReconciler struct {
-	client    *projection.MutationClient
+	client    ruleMutationClient
 	contracts map[string]map[string]map[string]struct{}
 }
 
@@ -344,27 +354,33 @@ func (r *crossSourceRuleReconciler) Reconcile(ctx context.Context, req projectio
 	}
 	exact, err := r.client.ReadAuthoritative(ctx, req.EntityID)
 	if err != nil {
-		return r.client.Reconcile(ctx, req)
+		return projection.MutationReceipt{}, err
 	}
-	seen := make(map[string]struct{})
-	for _, triple := range exact.Entity.Triples {
-		if _, ok := preds[triple.Predicate]; ok && triple.Source != "" && triple.Source != req.Metadata.Source {
-			seen[triple.Source] = struct{}{}
-		}
+	if exact == nil || exact.Entity == nil || exact.KVRevision == 0 {
+		return projection.MutationReceipt{}, fmt.Errorf("rule reconcile %s/%s on %s: invalid authoritative read",
+			req.Contract, req.Group, req.EntityID)
 	}
-	if len(seen) == 0 {
-		return r.client.Reconcile(ctx, req)
-	}
-	foreign := make([]string, 0, len(seen))
-	for src := range seen {
-		foreign = append(foreign, src)
-	}
-	slices.Sort(foreign)
 
 	rev := req.ExpectedRevision
 	if rev == 0 {
 		rev = exact.KVRevision
 	}
+
+	seen := make(map[string]struct{})
+	for _, triple := range exact.Entity.Triples {
+		if _, ok := preds[triple.Predicate]; !ok || triple.Source == "" {
+			continue
+		}
+		if len(req.Desired) == 0 || triple.Source != req.Metadata.Source {
+			seen[triple.Source] = struct{}{}
+		}
+	}
+	sourcesToClear := make([]string, 0, len(seen))
+	for src := range seen {
+		sourcesToClear = append(sourcesToClear, src)
+	}
+	slices.Sort(sourcesToClear)
+
 	var receipt projection.MutationReceipt
 	if len(req.Desired) > 0 {
 		writeReq := req
@@ -374,8 +390,20 @@ func (r *crossSourceRuleReconciler) Reconcile(ctx context.Context, req projectio
 			return projection.MutationReceipt{}, err
 		}
 		rev = receipt.KVRevision
+	} else if len(sourcesToClear) == 0 {
+		// Group is already empty across all sources; still issue one fenced
+		// reconcile so an interleaved foreign write cannot survive silently.
+		clearReq := req
+		clearReq.ExpectedRevision = rev
+		clearReq.Desired = nil
+		receipt, err = r.client.Reconcile(ctx, clearReq)
+		if err != nil {
+			return projection.MutationReceipt{}, err
+		}
+		rev = receipt.KVRevision
 	}
-	for _, src := range foreign {
+
+	for _, src := range sourcesToClear {
 		clearReq := req
 		clearReq.ExpectedRevision = rev
 		clearReq.Desired = nil
@@ -386,7 +414,62 @@ func (r *crossSourceRuleReconciler) Reconcile(ctx context.Context, req projectio
 		}
 		rev = receipt.KVRevision
 	}
+
+	if receipt.Entity == nil {
+		return projection.MutationReceipt{}, fmt.Errorf("rule reconcile %s/%s on %s returned no entity",
+			req.Contract, req.Group, req.EntityID)
+	}
+	if !ruleGroupMatches(receipt.Entity, preds, req.Desired, req.Metadata.Source) {
+		return projection.MutationReceipt{}, fmt.Errorf("rule reconcile %s/%s on %s did not converge to desired group",
+			req.Contract, req.Group, req.EntityID)
+	}
 	return receipt, nil
+}
+
+func ruleGroupMatches(entity *graph.EntityState, preds map[string]struct{}, desired []message.Triple, defaultSource string) bool {
+	if entity == nil {
+		return false
+	}
+	type tripleKey struct {
+		subject   string
+		predicate string
+		object    string
+		source    string
+	}
+	actual := make(map[tripleKey]int)
+	for _, triple := range entity.Triples {
+		if _, ok := preds[triple.Predicate]; !ok {
+			continue
+		}
+		actual[tripleKey{
+			subject:   triple.Subject,
+			predicate: triple.Predicate,
+			object:    fmt.Sprint(triple.Object),
+			source:    triple.Source,
+		}]++
+	}
+	want := make(map[tripleKey]int, len(desired))
+	for _, triple := range desired {
+		src := triple.Source
+		if src == "" {
+			src = defaultSource
+		}
+		want[tripleKey{
+			subject:   triple.Subject,
+			predicate: triple.Predicate,
+			object:    fmt.Sprint(triple.Object),
+			source:    src,
+		}]++
+	}
+	if len(actual) != len(want) {
+		return false
+	}
+	for k, n := range want {
+		if actual[k] != n {
+			return false
+		}
+	}
+	return true
 }
 
 func ensureOperatorPlatformIdentity(ctx context.Context, client *natsclient.Client, org, platformID string) error {
@@ -425,11 +508,11 @@ func (e *Engine) newComponentManager(
 	streams := streamDeclarations(e.cfg.Org)
 	platformID := "semmachina-" + e.cfg.WorldNS + "-" + barrier
 	if barrier == "graph" {
-		// Pin the graph barrier's authority identity to DefaultPlatform ("local")
+		// Pin the graph barrier's authority identity to the resolved Config.Platform
 		// via SemEngine's documented operator platform-identity record so
-		// graph-ingest accepts this deployment's c360.local.<world_ns>.* entities
-		// without minting a random suffix.
-		platformID = DefaultPlatform
+		// graph-ingest accepts this deployment's <org>.<platform>.<world_ns>.*
+		// entities without minting a random suffix.
+		platformID = e.cfg.Platform
 		if err := ensureOperatorPlatformIdentity(ctx, e.client, e.cfg.Org, platformID); err != nil {
 			return componentBarrier{}, fmt.Errorf("pin %s platform identity: %w", barrier, err)
 		}
