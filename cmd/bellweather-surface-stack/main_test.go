@@ -91,6 +91,10 @@ func TestProbeGraphQLRequiresKnownLocationAndPathSearchShape(t *testing.T) {
 			name:     "isolated start entity",
 			pathBody: `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":false}}}`,
 		},
+		{
+			name:     "spaced empty start path",
+			pathBody: `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[ ]],"truncated":false}}}`,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			withGraphQLTransport(t, func(r *http.Request) string {
@@ -182,6 +186,11 @@ func TestProbeGraphQLRefusesMalformedPathSearchMembers(t *testing.T) {
 		{"duplicate neighbor", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"location.relation.connects-to"}],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"world.relation.knows"}]],"truncated":false}}}`},
 		{"retired beta159 edge", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from_entity_id":"` + locationID + `","to_entity_id":"` + neighborID + `","edge_type":"location.relation.connects-to"}]],"truncated":false}}}`},
 		{"extra edge key", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"location.relation.connects-to","extra":"x"}]],"truncated":false}}}`},
+		{"uppercase depth key", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","DEPTH":0}],"paths":[[]],"truncated":false}}}`},
+		{"uppercase truncated key", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"TRUNCATED":false}}}`},
+		{"surface-invalid entity id on connected edge", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + locationPrefix + `.Side_Door","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + locationPrefix + `.Side_Door","predicate":"location.relation.connects-to"}]],"truncated":false}}}`},
+		{"surface-invalid entity id on unrelated edge", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + locationPrefix + `.Side_Door","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + locationPrefix + `.Side_Door","predicate":"world.relation.knows"}]],"truncated":false}}}`},
+		{"trailing-hyphen predicate", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"world.relation.knows-"}]],"truncated":false}}}`},
 		{"over 500 node cap", overCapBody},
 	} {
 		t.Run(test.name, func(t *testing.T) {

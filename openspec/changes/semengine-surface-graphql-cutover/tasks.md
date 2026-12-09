@@ -19,5 +19,9 @@
 - [x] 5.1 Enforce declared literal contracts (text, coordinates, numeric, boolean) in `validateDeclaredTripleObject` (`web/src/lib/server/world-projection.ts`) before unknown-predicate primitive fallback, with location and exact-clock refusal tests in `world-projection.test.ts` and `clock-projection.test.ts`.
 - [x] 5.2 Harden `validatePathSearchProbe` (`cmd/bellweather-surface-stack/graphql.go`) for explicit `*int` depth, non-null `[]` start path, canonical 3-segment predicates, configured world-scoped 6-part IDs, `<= 500` node cap, and node uniqueness including `startEntity`, and seed `seenNodes` with `startEntity` in `web/src/lib/server/world-projection.ts`, with unit tests and `ateam mutate` detection proof.
 
-## 6. Archive OpenSpec Change
-- [ ] 6.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.
+## 6. Round-2 Review Fixes (`#23#issuecomment-7542001806`)
+- [x] 6.1 Align declared predicate contracts in `web/src/lib/server/world-projection.ts` with Go producers: validate `companion.bond.hint-level` against the closed string ladder (`nudge`, `connect`, `next-step`), enforce positive whole-number bounds (`>= 1`) on `case.requirement.suspects`, `case.requirement.evidence`, and `case.timeline.order`, and enforce integer bounds on integer attribute/turn predicates, with positive and negative tests on both `clock-projection.test.ts` and `world-projection.test.ts`.
+- [x] 6.2 Align Go and TypeScript JSON key, empty-array, entity-ID, and predicate grammars: decode `cmd/bellweather-surface-stack/graphql.go` with exact case-sensitive JSON member keys and non-null empty-array decoding for `paths[0]` (accepting `[]` and `[ ]`), enforce identical surface 6-part entity IDs in Go and TypeScript (`Side_Door` rejected), and enforce `SemEngine` canonical 3-segment lower-kebab predicates in `web/src/lib/server/deployment-config.ts` (`world.relation.knows-` rejected), with shared test vectors and `ateam mutate` detection proof.
+
+## 7. Archive OpenSpec Change
+- [ ] 7.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.

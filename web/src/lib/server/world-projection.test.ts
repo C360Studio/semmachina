@@ -1063,6 +1063,112 @@ describe('fixed SemEngine GraphQL adapter', () => {
 	});
 
 	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('accepts valid companion.bond.hint-level string and positive ordinal siblings on map reads', async () => {
+		const config = loadDeploymentConfig(environment);
+		const place = entity(LOCATION_A, 'Market Square');
+		place.triples.push(
+			{ subject: LOCATION_A, predicate: 'companion.bond.hint-level', object: 'nudge' },
+			{ subject: LOCATION_A, predicate: 'case.requirement.suspects', object: 2 },
+			{ subject: LOCATION_A, predicate: 'case.timeline.order', object: 1 }
+		);
+		const result = await createWorldProjectionAdapter(
+			config,
+			queuedFetch([
+				jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } }),
+				jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A, []) } })
+			])
+		).projectWorld(issueProjectionPrincipal(config));
+		expect(result.places).toHaveLength(1);
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		['numeric companion.bond.hint-level', 'companion.bond.hint-level', 2],
+		['unknown companion.bond.hint-level', 'companion.bond.hint-level', 'reveal-the-culprit'],
+		['negative case.requirement.suspects', 'case.requirement.suspects', -1],
+		['zero case.requirement.suspects', 'case.requirement.suspects', 0],
+		['fractional case.timeline.order', 'case.timeline.order', 1.5],
+		[
+			'trailing-hyphen predicate',
+			'world.relation.knows-',
+			'c360.semmachina.bellweather.world.character.ada'
+		]
+	] as const)(
+		'rejects %s on a map location read',
+		async (_name, siblingPredicate, siblingObject) => {
+			const config = loadDeploymentConfig(environment);
+			const place = entity(LOCATION_A, 'Market Square');
+			place.triples.push({
+				subject: LOCATION_A,
+				predicate: siblingPredicate,
+				object: siblingObject
+			});
+			await expect(
+				createWorldProjectionAdapter(
+					config,
+					queuedFetch([
+						jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } }),
+						jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A, []) } })
+					])
+				).projectWorld(issueProjectionPrincipal(config))
+			).rejects.toMatchObject({ code: 'invalid_upstream' });
+		}
+	);
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('accepts spaced empty start path [ ] in pathSearch JSON responses', async () => {
+		const config = loadDeploymentConfig(environment);
+		const place = entity(LOCATION_A, 'Market Square');
+		const spacedResponse = new Response(
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":0}],"paths":[[ ]],"truncated":false}}}`,
+			{ status: 200, headers: { 'content-type': 'application/json' } }
+		);
+		const result = await createWorldProjectionAdapter(
+			config,
+			queuedFetch([
+				jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } }),
+				spacedResponse
+			])
+		).projectWorld(issueProjectionPrincipal(config));
+		expect(result.places).toHaveLength(1);
+		expect(result.places[0].connections).toEqual([]);
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		[
+			'uppercase DEPTH key',
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","DEPTH":0}],"paths":[[]],"truncated":false}}}`,
+			'invalid_upstream'
+		],
+		[
+			'surface-invalid entity id Side_Door on unrelated edge',
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":0},{"id":"c360.semmachina.bellweather.world.location.Side_Door","depth":1}],"paths":[[],[{"from":"${LOCATION_A}","to":"c360.semmachina.bellweather.world.location.Side_Door","predicate":"world.relation.knows"}]],"truncated":false}}}`,
+			'scope_violation'
+		],
+		[
+			'trailing-hyphen predicate on unrelated edge',
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":0},{"id":"${LOCATION_B}","depth":1}],"paths":[[],[{"from":"${LOCATION_A}","to":"${LOCATION_B}","predicate":"world.relation.knows-"}]],"truncated":false}}}`,
+			'invalid_upstream'
+		]
+	] as const)('rejects %s in pathSearch responses', async (_name, body, expectedCode) => {
+		const config = loadDeploymentConfig(environment);
+		const place = entity(LOCATION_A, 'Market Square');
+		await expect(
+			createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } }),
+					new Response(body, {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				])
+			).projectWorld(issueProjectionPrincipal(config))
+		).rejects.toMatchObject({ code: expectedCode });
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		['boolean world.entity.name', 'world.entity.name', true],
 		['numeric world.entity.description', 'world.entity.description', 42],

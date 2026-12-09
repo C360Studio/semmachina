@@ -361,6 +361,83 @@ describe('projectClockFact', () => {
 		);
 	});
 
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each(['nudge', 'connect', 'next-step'] as const)(
+		'accepts valid closed companion.bond.hint-level value %s alongside a valid clock',
+		(hintLevel) => {
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: 'companion.bond.hint-level', object: hintLevel }
+					]
+				})
+			).toEqual({
+				ok: true,
+				value: {
+					state: 'configured',
+					label: 'Village time',
+					value: 317,
+					unit: 'minute'
+				}
+			});
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([
+		['numeric companion.bond.hint-level', 'companion.bond.hint-level', 2],
+		['unknown companion.bond.hint-level', 'companion.bond.hint-level', 'reveal-the-culprit'],
+		['negative case.requirement.suspects', 'case.requirement.suspects', -1],
+		['zero case.requirement.suspects', 'case.requirement.suspects', 0],
+		['fractional case.requirement.suspects', 'case.requirement.suspects', 1.5],
+		['zero case.requirement.evidence', 'case.requirement.evidence', 0],
+		['negative case.timeline.order', 'case.timeline.order', -2],
+		['fractional case.timeline.order', 'case.timeline.order', 2.5],
+		[
+			'trailing-hyphen predicate',
+			'world.relation.knows-',
+			`${scope.basePrefix}.world.character.ada`
+		]
+	] as const)(
+		'classifies %s alongside a valid clock as clock_malformed',
+		(_name, siblingPredicate, siblingObject) => {
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: siblingPredicate, object: siblingObject }
+					]
+				})
+			).toEqual(failure('clock_malformed'));
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it('accepts positive whole-number ordinal predicates alongside a valid clock', () => {
+		expect(
+			projectClockFact(configured, scope, {
+				id: entityId,
+				triples: [
+					{ subject: entityId, predicate, object: 317 },
+					{ subject: entityId, predicate: 'case.requirement.suspects', object: 2 },
+					{ subject: entityId, predicate: 'case.requirement.evidence', object: 1 },
+					{ subject: entityId, predicate: 'case.timeline.order', object: 3 }
+				]
+			})
+		).toEqual({
+			ok: true,
+			value: {
+				state: 'configured',
+				label: 'Village time',
+				value: 317,
+				unit: 'minute'
+			}
+		});
+	});
+
 	it('does not depend on wall time or mutate its inputs', () => {
 		vi.useFakeTimers();
 		try {

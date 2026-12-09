@@ -1,5 +1,6 @@
 const COMPONENT = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
-const PREDICATE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/;
+const PREDICATE_SEGMENT = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+const MAX_PREDICATE_SEGMENT_BYTES = 64;
 const MAX_ENTITY_ID_BYTES = 256;
 const PLACE_QUERY_LIMIT = 1000;
 const PLACE_QUERY_PAGE_SIZE = 200;
@@ -178,7 +179,7 @@ function clockConfig(environment: DeploymentEnvironment, scope: DeploymentScope)
 	if (!isScopedEntityId(entityId, scope.basePrefix))
 		throw new Error('clock entity is outside deployment scope');
 	const predicate = required(environment, 'SEMMACHINA_CLOCK_PREDICATE');
-	if (!PREDICATE.test(predicate)) throw new Error('invalid clock predicate');
+	if (!isCanonicalPredicate(predicate)) throw new Error('invalid clock predicate');
 	const label = required(environment, 'SEMMACHINA_CLOCK_LABEL');
 	const unit = required(environment, 'SEMMACHINA_CLOCK_UNIT');
 	if (label.length > 128 || unit.length > 32) throw new Error('clock display metadata too long');
@@ -204,7 +205,13 @@ export function isLocationEntityId(value: string, locationPrefix: string): boole
 }
 
 export function isCanonicalPredicate(value: string): boolean {
-	return PREDICATE.test(value);
+	const parts = value.split('.');
+	return (
+		parts.length === 3 &&
+		parts.every(
+			(part) => part.length <= MAX_PREDICATE_SEGMENT_BYTES && PREDICATE_SEGMENT.test(part)
+		)
+	);
 }
 
 export function loadDeploymentConfig(environment: DeploymentEnvironment): DeploymentConfig {

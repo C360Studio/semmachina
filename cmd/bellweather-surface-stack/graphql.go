@@ -8,10 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
-
-	semtypes "github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -19,7 +18,12 @@ import (
 const (
 	maxProbeBody       = 1 << 20
 	maxPathSearchNodes = 500
+	maxEntityIDBytes   = 256
 )
+
+// surfaceEntityComponent matches web/src/lib/server/deployment-config.ts COMPONENT
+// so the Go readiness probe and browser projection agree on every valid entity ID.
+var surfaceEntityComponent = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
 
 var graphqlHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
@@ -45,8 +49,63 @@ func awaitGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 	}
 }
 
-type graphqlExtensions struct {
-	DamagedEntities int `json:"damagedEntities"`
+func decodeExactObject(raw json.RawMessage, allowed ...string) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("JSON object is absent or null")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil, errors.New("value is not a JSON object")
+	}
+	allowedSet := make(map[string]bool, len(allowed))
+	for _, key := range allowed {
+		allowedSet[key] = true
+	}
+	for key := range obj {
+		if !allowedSet[key] {
+			return nil, fmt.Errorf("unexpected JSON key %q", key)
+		}
+	}
+	return obj, nil
+}
+
+func extractGraphQLField(raw json.RawMessage, field string) (json.RawMessage, error) {
+	root, err := decodeExactObject(raw, "data", "errors", "extensions")
+	if err != nil {
+		return nil, err
+	}
+	if rawErrors, ok := root["errors"]; ok && !bytes.Equal(bytes.TrimSpace(rawErrors), []byte("null")) {
+		var list []json.RawMessage
+		if err := json.Unmarshal(rawErrors, &list); err != nil || len(list) > 0 {
+			return nil, fmt.Errorf("%s returned a GraphQL error", field)
+		}
+	}
+	if rawExt, ok := root["extensions"]; ok && !bytes.Equal(bytes.TrimSpace(rawExt), []byte("null")) {
+		ext, err := decodeExactObject(rawExt, "damagedEntities")
+		if err != nil {
+			return nil, fmt.Errorf("%s extensions malformed: %w", field, err)
+		}
+		if rawDamaged, ok := ext["damagedEntities"]; ok {
+			var damaged int
+			if err := json.Unmarshal(rawDamaged, &damaged); err != nil || damaged != 0 {
+				return nil, fmt.Errorf("%s reported damaged entities", field)
+			}
+		}
+	}
+	rawData, ok := root["data"]
+	if !ok {
+		return nil, fmt.Errorf("%s data is absent", field)
+	}
+	data, err := decodeExactObject(rawData, field)
+	if err != nil {
+		return nil, fmt.Errorf("%s data malformed: %w", field, err)
+	}
+	value, ok := data[field]
+	if !ok {
+		return nil, fmt.Errorf("%s result is absent", field)
+	}
+	return value, nil
 }
 
 func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, locationID string) error {
@@ -54,41 +113,52 @@ func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 	cursor := ""
 	seenCursors := make(map[string]bool)
 	for page := 0; page < 16; page++ {
-		var prefixResponse struct {
-			Data struct {
-				Page struct {
-					Entities []struct {
-						ID string `json:"id"`
-					} `json:"entities"`
-					NextCursor string `json:"next_cursor"`
-				} `json:"entitiesByPrefix"`
-			} `json:"data"`
-			Errors []struct {
-				Message string `json:"message"`
-			} `json:"errors"`
-			Extensions *graphqlExtensions `json:"extensions"`
-		}
+		var rawEnvelope json.RawMessage
 		if err := postGraphQL(ctx, endpoint,
 			`query($prefix:String!,$cursor:String){entitiesByPrefix(prefix:$prefix,limit:999,cursor:$cursor){entities{id} next_cursor}}`,
-			map[string]any{"prefix": locationPrefix, "cursor": cursor}, &prefixResponse); err != nil {
+			map[string]any{"prefix": locationPrefix, "cursor": cursor}, &rawEnvelope); err != nil {
 			return err
 		}
-		if len(prefixResponse.Errors) != 0 {
-			return errors.New("entitiesByPrefix returned a GraphQL error")
+		rawPage, err := extractGraphQLField(rawEnvelope, "entitiesByPrefix")
+		if err != nil {
+			return err
 		}
-		if prefixResponse.Extensions != nil && prefixResponse.Extensions.DamagedEntities > 0 {
-			return errors.New("entitiesByPrefix reported damaged entities")
+		pageObj, err := decodeExactObject(rawPage, "entities", "next_cursor")
+		if err != nil {
+			return fmt.Errorf("entitiesByPrefix page malformed: %w", err)
 		}
-		for _, entity := range prefixResponse.Data.Page.Entities {
-			if entity.ID == locationID {
+		rawEntities, ok := pageObj["entities"]
+		if !ok || bytes.Equal(bytes.TrimSpace(rawEntities), []byte("null")) {
+			return errors.New("entitiesByPrefix entities is absent")
+		}
+		var entities []json.RawMessage
+		if err := json.Unmarshal(rawEntities, &entities); err != nil {
+			return errors.New("entitiesByPrefix entities is not an array")
+		}
+		for _, rawEntity := range entities {
+			entObj, err := decodeExactObject(rawEntity, "id")
+			if err != nil {
+				return fmt.Errorf("entitiesByPrefix entity malformed: %w", err)
+			}
+			var id string
+			if rawID, ok := entObj["id"]; !ok || json.Unmarshal(rawID, &id) != nil {
+				return errors.New("entitiesByPrefix entity id is missing")
+			}
+			if id == locationID {
 				found = true
 				break
 			}
 		}
-		if found || prefixResponse.Data.Page.NextCursor == "" {
+		nextCursor := ""
+		if rawCursor, ok := pageObj["next_cursor"]; ok && !bytes.Equal(bytes.TrimSpace(rawCursor), []byte("null")) {
+			if err := json.Unmarshal(rawCursor, &nextCursor); err != nil {
+				return errors.New("entitiesByPrefix next_cursor is malformed")
+			}
+		}
+		if found || nextCursor == "" {
 			break
 		}
-		cursor = prefixResponse.Data.Page.NextCursor
+		cursor = nextCursor
 		if seenCursors[cursor] {
 			return errors.New("entitiesByPrefix repeated a cursor")
 		}
@@ -98,106 +168,154 @@ func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 		return errors.New("known Bellweather location is absent")
 	}
 
-	var pathResponse struct {
-		Data struct {
-			PathSearch json.RawMessage `json:"pathSearch"`
-		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-		Extensions *graphqlExtensions `json:"extensions"`
-	}
+	var rawPathEnvelope json.RawMessage
 	if err := postGraphQL(ctx, endpoint,
 		`query($startEntity:String!){pathSearch(startEntity:$startEntity,direction:"outgoing",maxDepth:1,maxNodes:500){entities{id depth} paths{from predicate to} truncated}}`,
-		map[string]any{"startEntity": locationID}, &pathResponse); err != nil {
+		map[string]any{"startEntity": locationID}, &rawPathEnvelope); err != nil {
 		return err
 	}
-	if len(pathResponse.Errors) != 0 {
-		return errors.New("pathSearch returned a GraphQL error")
+	rawPathSearch, err := extractGraphQLField(rawPathEnvelope, "pathSearch")
+	if err != nil {
+		return err
 	}
-	if pathResponse.Extensions != nil && pathResponse.Extensions.DamagedEntities > 0 {
-		return errors.New("pathSearch reported damaged entities")
+	return validatePathSearchProbe(rawPathSearch, worldPrefix, locationID)
+}
+
+func isSurfaceEntityID(id string) bool {
+	if len(id) == 0 || len(id) > maxEntityIDBytes {
+		return false
 	}
-	return validatePathSearchProbe(pathResponse.Data.PathSearch, worldPrefix, locationID)
+	parts := strings.Split(id, ".")
+	if len(parts) != 6 {
+		return false
+	}
+	for _, part := range parts {
+		if !surfaceEntityComponent.MatchString(part) {
+			return false
+		}
+	}
+	return true
 }
 
 func isScopedEntityID(id, worldPrefix string) bool {
-	if worldPrefix == "" || semtypes.ValidateEntityID(id) != nil {
+	if worldPrefix == "" || !isSurfaceEntityID(id) {
 		return false
 	}
 	parts := strings.Split(id, ".")
 	prefixParts := strings.Split(worldPrefix, ".")
-	if len(prefixParts) != 3 || len(parts) != 6 {
+	if len(prefixParts) != 3 {
 		return false
 	}
 	return parts[0] == prefixParts[0] && parts[1] == prefixParts[1] && parts[2] == prefixParts[2]
+}
+
+func decodeExactPathNode(raw json.RawMessage) (string, int, error) {
+	obj, err := decodeExactObject(raw, "id", "depth")
+	if err != nil {
+		return "", 0, err
+	}
+	rawID, okID := obj["id"]
+	rawDepth, okDepth := obj["depth"]
+	if !okID || !okDepth {
+		return "", 0, errors.New("pathSearch node missing id or depth")
+	}
+	var id string
+	var depth int
+	if err := json.Unmarshal(rawID, &id); err != nil {
+		return "", 0, errors.New("pathSearch node id is not a string")
+	}
+	if err := json.Unmarshal(rawDepth, &depth); err != nil {
+		return "", 0, errors.New("pathSearch node depth is not an int")
+	}
+	return id, depth, nil
+}
+
+func decodeNonNullArray(raw json.RawMessage) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("JSON array is absent or null")
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, errors.New("value is not a JSON array")
+	}
+	return items, nil
 }
 
 func validatePathSearchProbe(raw json.RawMessage, worldPrefix, locationID string) error {
 	if !isScopedEntityID(locationID, worldPrefix) {
 		return errors.New("pathSearch start entity is outside configured world scope")
 	}
-	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		return errors.New("pathSearch result is absent")
+	obj, err := decodeExactObject(raw, "entities", "paths", "truncated")
+	if err != nil {
+		return fmt.Errorf("pathSearch result is malformed: %w", err)
 	}
-	var result struct {
-		Entities []struct {
-			ID    string `json:"id"`
-			Depth *int   `json:"depth"`
-		} `json:"entities"`
-		Paths     []json.RawMessage `json:"paths"`
-		Truncated *bool             `json:"truncated"`
-	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return errors.New("pathSearch result is malformed")
-	}
-	if result.Truncated == nil {
+	rawTruncated, okTrunc := obj["truncated"]
+	if !okTrunc {
 		return errors.New("pathSearch truncated field is absent")
 	}
-	if *result.Truncated {
+	var truncated bool
+	if err := json.Unmarshal(rawTruncated, &truncated); err != nil {
+		return errors.New("pathSearch truncated field is not a boolean")
+	}
+	if truncated {
 		return errors.New("pathSearch result was truncated")
 	}
-	if len(result.Entities) == 0 || len(result.Entities) > maxPathSearchNodes {
+	rawEntities, okEntities := obj["entities"]
+	rawPaths, okPaths := obj["paths"]
+	if !okEntities || !okPaths {
+		return errors.New("pathSearch entities or paths is absent")
+	}
+	entities, err := decodeNonNullArray(rawEntities)
+	if err != nil {
+		return fmt.Errorf("pathSearch entities malformed: %w", err)
+	}
+	paths, err := decodeNonNullArray(rawPaths)
+	if err != nil {
+		return fmt.Errorf("pathSearch paths malformed: %w", err)
+	}
+	if len(entities) == 0 || len(entities) > maxPathSearchNodes {
 		return errors.New("pathSearch entity count is outside [1, 500]")
 	}
-	if result.Entities[0].ID != locationID || result.Entities[0].Depth == nil || *result.Entities[0].Depth != 0 {
-		return errors.New("pathSearch start entity is missing or mismatched")
-	}
-	if len(result.Paths) != len(result.Entities) || !bytes.Equal(bytes.TrimSpace(result.Paths[0]), []byte("[]")) {
+	if len(paths) != len(entities) {
 		return errors.New("pathSearch paths do not align with entities")
 	}
+	startID, startDepth, err := decodeExactPathNode(entities[0])
+	if err != nil || startID != locationID || startDepth != 0 {
+		return errors.New("pathSearch start entity is missing or mismatched")
+	}
+	startPath, err := decodeNonNullArray(paths[0])
+	if err != nil || len(startPath) != 0 {
+		return errors.New("pathSearch start path must be a non-null empty array")
+	}
+
 	seen := map[string]bool{locationID: true}
-	for idx := 1; idx < len(result.Entities); idx++ {
-		node := result.Entities[idx]
-		if node.Depth == nil || *node.Depth != 1 {
+	for idx := 1; idx < len(entities); idx++ {
+		nodeID, nodeDepth, err := decodeExactPathNode(entities[idx])
+		if err != nil || nodeDepth != 1 {
 			return errors.New("pathSearch neighbor depth is missing or not 1")
 		}
-		if !isScopedEntityID(node.ID, worldPrefix) {
+		if !isScopedEntityID(nodeID, worldPrefix) {
 			return errors.New("pathSearch neighbor is outside configured world scope")
 		}
-		if seen[node.ID] {
+		if seen[nodeID] {
 			return errors.New("pathSearch repeated a node")
 		}
-		seen[node.ID] = true
+		seen[nodeID] = true
 
-		if bytes.Equal(bytes.TrimSpace(result.Paths[idx]), []byte("null")) {
-			return errors.New("pathSearch depth-1 path is null")
-		}
-		var path []map[string]json.RawMessage
-		if err := json.Unmarshal(result.Paths[idx], &path); err != nil || len(path) != 1 {
+		pathEdges, err := decodeNonNullArray(paths[idx])
+		if err != nil || len(pathEdges) != 1 {
 			return errors.New("pathSearch depth-1 path is malformed")
 		}
-		edge := path[0]
-		for _, retired := range []string{"from_entity_id", "to_entity_id", "edge_type"} {
-			if _, present := edge[retired]; present {
-				return errors.New("pathSearch edge contains a retired beta.159 member")
-			}
+		edge, err := decodeExactObject(pathEdges[0], "from", "to", "predicate")
+		if err != nil {
+			return fmt.Errorf("pathSearch edge malformed: %w", err)
 		}
 		normalized, ok, err := readRelationshipRepresentation(edge, [3]string{"from", "to", "predicate"})
 		if err != nil {
 			return err
 		}
-		if !ok || normalized.From != locationID || normalized.To != node.ID {
+		if !ok || normalized.From != locationID || normalized.To != nodeID {
 			return errors.New("pathSearch edge does not match start and neighbor")
 		}
 		if !isScopedEntityID(normalized.From, worldPrefix) || !isScopedEntityID(normalized.To, worldPrefix) {

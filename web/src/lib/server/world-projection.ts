@@ -205,18 +205,26 @@ export const KNOWN_STRING_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
 	'companion.bond.policy'
 ]);
 
-export const KNOWN_NUMERIC_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
+export const KNOWN_HINT_LEVEL_VALUES: ReadonlySet<string> = new Set([
+	'nudge',
+	'connect',
+	'next-step'
+]);
+
+export const KNOWN_ORDINAL_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
+	'case.requirement.suspects',
+	'case.requirement.evidence',
+	'case.timeline.order'
+]);
+
+export const KNOWN_INTEGER_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
 	'character.attribute.health',
 	'character.attribute.stamina',
 	'character.attribute.resolve',
 	'item.attribute.quantity',
 	'scene.attribute.tension',
 	'turn.roll.total',
-	'turn.resume.attempts',
-	'case.requirement.suspects',
-	'case.requirement.evidence',
-	'case.timeline.order',
-	'companion.bond.hint-level'
+	'turn.resume.attempts'
 ]);
 
 export const KNOWN_BOOLEAN_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
@@ -235,6 +243,9 @@ export function validateDeclaredTripleObject(
 	if (KNOWN_WORLD_REFERENCE_PREDICATES.has(predicate)) {
 		if (typeof object !== 'string' || !isCanonicalEntityId(object)) return 'malformed';
 		return isScopedEntityId(object, scope.basePrefix) ? 'ok' : 'out_of_scope';
+	}
+	if (predicate === 'companion.bond.hint-level') {
+		return typeof object === 'string' && KNOWN_HINT_LEVEL_VALUES.has(object) ? 'ok' : 'malformed';
 	}
 	if (predicate === LATITUDE) {
 		return typeof object === 'number' && Number.isFinite(object) && object >= -90 && object <= 90
@@ -257,8 +268,13 @@ export function validateDeclaredTripleObject(
 	if (KNOWN_STRING_LITERAL_PREDICATES.has(predicate)) {
 		return typeof object === 'string' ? 'ok' : 'malformed';
 	}
-	if (KNOWN_NUMERIC_LITERAL_PREDICATES.has(predicate)) {
-		return typeof object === 'number' && Number.isFinite(object) ? 'ok' : 'malformed';
+	if (KNOWN_ORDINAL_LITERAL_PREDICATES.has(predicate)) {
+		return typeof object === 'number' && Number.isSafeInteger(object) && object >= 1
+			? 'ok'
+			: 'malformed';
+	}
+	if (KNOWN_INTEGER_LITERAL_PREDICATES.has(predicate)) {
+		return typeof object === 'number' && Number.isSafeInteger(object) ? 'ok' : 'malformed';
 	}
 	if (KNOWN_BOOLEAN_LITERAL_PREDICATES.has(predicate)) {
 		return typeof object === 'boolean' ? 'ok' : 'malformed';
