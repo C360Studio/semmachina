@@ -6,7 +6,7 @@ Approved-by:
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- **Stop durable subscription lanes immediately on lost delivery ownership.** Triggered when a durable consumer loses its delivery lease or receives unusable delivery metadata. The affected subscription stops right away and logs and reports the failure cause instead of continuing to pull messages after ownership loss, while ordinary retryable work errors keep the subscription running normally.
+- **Fence and stop durable subscriptions immediately on lost delivery ownership.** Triggered when a durable consumer loses its delivery lease or receives unusable delivery metadata. That subscription is fenced before its callback returns so any subsequent delivery arriving before startup finishes stays unsettled and never runs application work, the subscription handle stops as soon as available, and the failure is logged once with stream, consumer, and aggregate error, while ordinary retries and other subscriptions keep running.
 - **Reject persona tasks missing required role and turn identity before any model call.** Triggered when a queued persona task arrives without the turn or role identity metadata required by its role. The runner rejects the task permanently at intake before contacting any model provider, preventing unattributed model spend while keeping valid tasks unchanged.
 
 ## Why
@@ -18,9 +18,9 @@ Whole-repository review #25 (`review/whole/2026-12-09-cdc430c`) found two runtim
 
 ## What Changes
 
-- Honor `DeliveryResult.OwnerStopRequired()` in both `internal/graphio/durable.go` and `internal/persona/runner.go`, stopping the affected subscription lane safely (including if triggered before consumer setup returns), surfacing the cause via structured error logging and an optional lane-stop callback, and keeping the lane running on ordinary `Ack`, `Retry`, and `Terminate` decisions.
-- Validate role-required turn/entity identity metadata (`IdentityFrom`, plus `BandFrom`, `CaseIdentityFrom`, or `CompanionIdentityFrom` per `Spec`) in `Runner.validateTaskBoundary` before any model provider dispatch so malformed deliveries terminate permanently with zero model requests.
-- Add unit and real-NATS integration tests plus non-destructive `task mutate:check` verification for both guards.
+- Add one small internal bind/stop helper in `internal/graphio` shared by `DurableConsumer.ConsumeDurable` (`internal/graphio/durable.go`) and `Runner.Start` (`internal/persona/runner.go`) that checks `DeliveryResult.OwnerStopRequired()`, fences that specific subscription before the callback returns (leaving any pre-handle-publication delivery unsettled without entering `ConsumeDeliveryWithHeartbeat` or work), stops the handle as soon as available, logs stream, consumer, and `result.Err()` once, and leaves ordinary retries and other subscriptions running.
+- Validate role-required turn/entity identity metadata (`CaseIdentityFrom`, `CompanionIdentityFrom`, or `IdentityFrom`, plus `BandFrom` where required) in `Runner.validateTaskBoundary` before any model provider dispatch so malformed deliveries terminate permanently with zero model requests.
+- Add unit and real-NATS integration tests (including second-callback-before-handle-publish ordering) plus non-destructive `task mutate:check` verification for both guards.
 
 ## Track
 
@@ -29,5 +29,5 @@ Whole-repository review #25 (`review/whole/2026-12-09-cdc430c`) found two runtim
 ## Non-goals
 
 - Changing `SemEngine` upstream `natsclient.ConsumeDeliveryWithHeartbeat` semantics (all required primitives already exist in `semengine@v0.1.0-alpha.15`).
-- Removing `DurableConsumer` (`// shortcut:` tracked for later cleanup) or adding automatic lane restart/supervision loops.
+- Adding new lane-stop notification/option APIs (`DurableOption`, `OnLaneStop`) or automatic lane restart/supervision loops.
 - Changing `TaskMessage` wire format or `payload.TaskMessage.Validate()` for non-runner callers.

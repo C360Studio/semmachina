@@ -1,16 +1,18 @@
 ## ADDED Requirements
 
 ### Requirement: Durable consumers stop on lost delivery ownership
-Durable JetStream consumers using `ConsumeDeliveryWithHeartbeat` (`graphio.DurableConsumer` and
-`persona.Runner`) SHALL inspect the returned `DeliveryResult`. Whenever `OwnerStopRequired()` is
-true (heartbeat lease loss, unavailable delivery metadata, or quarantined delivery), the consumer
-SHALL stop the affected subscription lane immediately and surface the cause, while keeping the
-subscription running on ordinary `Ack`, `Retry`, and `Terminate` decisions.
+Durable consumers using `ConsumeDeliveryWithHeartbeat` (`graphio.DurableConsumer`, `persona.Runner`)
+SHALL inspect `DeliveryResult.OwnerStopRequired()`. When true, the consumer SHALL fence that
+subscription before its callback returns so any delivery arriving before handle publication stays
+unsettled without entering work, stop that handle as soon as available, and log stream, consumer,
+and `result.Err()` once, while keeping ordinary retries and other subscriptions running.
 
-#### Scenario: Heartbeat or metadata loss stops the affected consumer lane
+#### Scenario: Heartbeat or metadata loss fences and stops the affected subscription
 - **WHEN** `ConsumeDeliveryWithHeartbeat` returns `DeliveryResult` with `OwnerStopRequired() == true`
-- **THEN** the affected consumer stops its subscription lane, removes it from active handles, and
-  logs and surfaces the underlying cause without stopping unrelated lanes
+- **THEN** that specific subscription is fenced before its callback returns, any delivery reaching
+  it before the native handle becomes available stays unsettled without entering application work,
+  the handle stops as soon as available, stream, consumer, and `result.Err()` are logged once, and
+  other subscriptions (including later bindings of the same durable) remain running
 
 #### Scenario: Ordinary retry keeps the durable consumer lane running
 - **WHEN** a durable consumer handler returns a retryable error (`DeliveryDecisionRetry`)
