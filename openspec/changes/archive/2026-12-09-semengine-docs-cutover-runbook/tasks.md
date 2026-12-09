@@ -25,4 +25,4 @@
 - [x] 6.1 Restore RED-before-implementation ordering in `openspec/changes/mystery-companion-hardening/design.md` (`Migration Plan`) to match Tasks `1.2`, `2.2`, and `3.2`, and update `openspec/changes/mystery-companion-hardening/README.md:3` to reflect `SemMachina` persona-layer durable companion-dispatch hardening.
 
 ## 7. Archive OpenSpec Change
-- [ ] 7.1 After approving review record, archive `openspec/changes/semengine-docs-cutover-runbook/` to `openspec/changes/archive/<date>-semengine-docs-cutover-runbook/` in one docs-only commit with all tasks checked.
+- [x] 7.1 After approving review record, archive `openspec/changes/semengine-docs-cutover-runbook/` to `openspec/changes/archive/<date>-semengine-docs-cutover-runbook/` in one docs-only commit with all tasks checked.
