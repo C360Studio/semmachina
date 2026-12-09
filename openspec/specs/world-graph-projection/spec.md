@@ -75,14 +75,11 @@ response with no silent filtering.
 - **THEN** the adapter refuses by default before dialing the fixed GraphQL endpoint
 
 ### Requirement: Raw GraphQL responses become closed DTOs only after full validation
-The server SHALL decode and validate the complete upstream response, including GraphQL errors,
-known and unknown fields, bounds, canonical IDs, relationships, and typed values, before constructing
-a closed browser DTO. Exact entity reads SHALL consume `ExactEntity { entity, kvRevision }`, prefix
-reads SHALL consume `EntityPage { entities, next_cursor }`, and relationships SHALL consume only
-canonical `from`, `to`, and `predicate`. Retired aliases and unknown envelope fields SHALL fail the
-whole response. Raw response bodies, upstream error details, revision values, cursors, arbitrary
-triples, and secret values SHALL NOT be logged, cached, embedded in errors, or returned to the
-browser.
+The server SHALL validate the full upstream response (errors, bounds, IDs, path edges, declared
+predicate meanings) before building a closed DTO. Reads SHALL use `ExactEntity`, `EntityPage {
+entities, next_cursor }`, and `PathSearchResult { entities, paths, truncated }` (`from`, `to`,
+`predicate`). Triples SHALL select and accept only `subject`, `predicate`, `object` (reject extra
+keys). Retired aliases, `truncated`, and `damagedEntities > 0` SHALL fail closed; no raw/secret leak.
 
 #### Scenario: Raw secret fields are stripped at the boundary
 - **WHEN** a fully valid in-scope entity response contains fields or triples outside the closed place
@@ -91,30 +88,35 @@ browser.
   returns, nor embeds the raw or secret content in an error
 
 #### Scenario: A retired relationship alias is refused
-- **WHEN** a relationship response uses a beta.159 alias instead of canonical `from`, `to`, and
-  `predicate`
+- **WHEN** a connectivity response uses a retired beta.159 alias or omits canonical `from`, `to`,
+  and `predicate` fields
 - **THEN** the adapter fails the entire response and returns no partial topology
 
-### Requirement: Exhaustive map discovery follows bounded beta.160 pages
-The exhaustive map SHALL use only `entity`, `entitiesByPrefix`, and `relationships`; it SHALL NOT
-call `spatialSearch`. It SHALL follow opaque `EntityPage.next_cursor` values until completion while
-enforcing a page size of 200, at most 10 pages, fewer than 1,000 aggregate entities, 2,048 triples
-per entity, and a 1 MiB cap per GraphQL response. A repeated cursor, empty page with a continuation,
-malformed page, out-of-scope entity on any page, or aggregate-cap breach SHALL return typed failure
-and no map.
+#### Scenario: Declared predicate validation covers literals, known references, and unknown triples
+- **WHEN** a map or exact-clock response carries a display name shaped like a six-part entity ID, an
+  out-of-world `world.location.current` occupancy triple on a character clock entity, an out-of-world
+  `case.solution.method` or `case.solution.motive` reference on a case clock entity, an extra triple
+  key (`datatype`/`source`/`timestamp`/`confidence`), or a genuinely unknown predicate
+- **THEN** the display name is accepted as text, each out-of-world known reference fails closed with
+  no value returned, any extra triple key fails closed, and the genuinely unknown predicate is
+  validated structurally and stripped from the DTO
 
-For a supported location set, the adapter SHALL make at most 999 relationship calls, accept at most
-999 relationships per location and 998001 total, and require every raw edge to be well-formed and in
-exact scope before predicate selection. Every `location.relation.connects-to` edge SHALL connect two
-locations in the validated set. Other valid in-scope predicates MAY be omitted only after complete
-validation because they are outside the closed map DTO. Any exceeded bound, dangling topology
-endpoint, malformed relationship, or out-of-scope edge SHALL fail the whole projection.
+#### Scenario: Damaged entities fail closed
+- **WHEN** any GraphQL response carries top-level `extensions.damagedEntities > 0`
+- **THEN** the adapter fails the entire projection without returning a partial map or clock DTO
+
+### Requirement: Exhaustive map discovery follows bounded beta.160 pages
+Map discovery SHALL use only `entity`, `entitiesByPrefix`, and unfiltered `pathSearch` (`outgoing`,
+`maxDepth: 1`, `maxNodes: 500`), never `spatialSearch` or `relationships`. Pagination SHALL follow
+`next_cursor` (200/page, ≤10 pages, <1,000 entities, 2,048 triples/entity, 1 MiB/response). ≤999
+`pathSearch` calls SHALL accept ≤499 distinct neighbors/place, checking every raw edge's scope
+before matching `location.relation.connects-to`. Any breach, `truncated`, or bad edge fails closed.
 
 #### Scenario: A multi-page map is supported
 - **WHEN** `entitiesByPrefix` returns fully valid in-scope pages whose opaque cursors terminate
   within every aggregate bound
-- **THEN** the adapter completes bounded location and relationship validation before returning the
-  exhaustive map DTO
+- **THEN** the adapter completes bounded location and unfiltered `pathSearch` validation before
+  returning the exhaustive map DTO
 
 #### Scenario: Pagination cannot claim partial completeness
 - **WHEN** a cursor repeats, a continuation follows an empty page, a later page is malformed or out
@@ -126,9 +128,15 @@ endpoint, malformed relationship, or out-of-scope edge SHALL fail the whole proj
 - **THEN** no `spatialSearch` operation is issued
 
 #### Scenario: A relationship response is unsafe
-- **WHEN** relationship bounds are exceeded or any edge is malformed, dangling, or outside exact
-  component scope
+- **WHEN** `pathSearch` returns an unrelated out-of-scope indexed edge, a dangling or malformed
+  edge, or a `location.relation.connects-to` set that disagrees with authored connections
 - **THEN** the complete map projection fails without returning a filtered or partial topology
+
+#### Scenario: Per-place neighbor boundary at 499 and 500 distinct neighbors
+- **WHEN** a place has 499 distinct outgoing neighbors (`truncated: false`) versus 500 distinct
+  outgoing neighbors (`truncated: true` at `maxNodes: 500`)
+- **THEN** the 499-neighbor place projects cleanly and the 500-neighbor place fails closed with
+  `projection_capacity_exceeded` and no partial map
 
 ### Requirement: Transient index readiness has an accessible explicit retry
 An upstream `index_not_ready` error SHALL remain distinguishable from permanent projection errors.

@@ -37,4 +37,4 @@
 - [x] 9.1 Move `case.transition.source` (`internal/caseflow/caseflow.go:58`, `SemEngine v0.1.0-alpha.15` `pkg/lifecycle/transition_records.go:207`) into `KNOWN_CLOSED_STRING_PREDICATES` (`rule`, `operator`, `component`, `framework`) in `web/src/lib/server/world-projection.ts`, audit all remaining free-string predicates against `internal/**` and `SemEngine v0.1.0-alpha.15`, and add registered vs unregistered source tests on both `projectClockFact` (`clock-projection.test.ts`) and `createWorldProjectionAdapter(...).projectWorld` (`world-projection.test.ts`).
 
 ## 10. Archive OpenSpec Change
-- [ ] 10.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.
+- [x] 10.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.
