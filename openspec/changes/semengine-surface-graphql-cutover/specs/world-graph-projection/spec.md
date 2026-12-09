@@ -20,10 +20,11 @@ keys). Retired aliases, `truncated`, and `damagedEntities > 0` SHALL fail closed
 
 #### Scenario: Declared predicate validation covers literals, known references, and unknown triples
 - **WHEN** a map or exact-clock response carries a display name shaped like a six-part entity ID, an
-  out-of-world `world.location.current` occupancy triple on a character clock entity, an extra triple
+  out-of-world `world.location.current` occupancy triple on a character clock entity, an out-of-world
+  `case.solution.method` or `case.solution.motive` reference on a case clock entity, an extra triple
   key (`datatype`/`source`/`timestamp`/`confidence`), or a genuinely unknown predicate
-- **THEN** the display name is accepted as text, the out-of-world location reference fails closed
-  with `scope_violation`, any extra triple key fails closed, and the genuinely unknown predicate is
+- **THEN** the display name is accepted as text, each out-of-world known reference fails closed with
+  no value returned, any extra triple key fails closed, and the genuinely unknown predicate is
   validated structurally and stripped from the DTO
 
 #### Scenario: Damaged entities fail closed
