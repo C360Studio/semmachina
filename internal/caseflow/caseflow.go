@@ -45,6 +45,11 @@ func Workflow() lifecycle.Workflow {
 			string(vocabulary.CasePhaseAccusation),
 			string(vocabulary.CasePhaseDenouement),
 		},
+		// Intentionally linear: an incorrect accusation leaves the case in
+		// CasePhaseAccusation (no backward edge to investigation) per
+		// openspec/specs/mystery-case/spec.md, so the player can keep
+		// investigating or submit another accusation until a correct one
+		// enters terminal CasePhaseDenouement.
 		Transitions: lifecycle.Transitions{
 			string(vocabulary.CasePhaseColdOpen):      {string(vocabulary.CasePhaseDiscovery)},
 			string(vocabulary.CasePhaseDiscovery):     {string(vocabulary.CasePhaseInvestigation)},

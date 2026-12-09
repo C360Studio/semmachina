@@ -337,3 +337,52 @@ func TestConsumerStartBindsSeparateAccusationDurableOnTurnStages(t *testing.T) {
 		t.Fatalf("consumer config = %+v", durable.cfg)
 	}
 }
+
+// spec: mystery-case / Case lifecycle owns visible progression
+// spec: mystery-case / Accusation verification is deterministic and non-revealing
+func TestConsumerTwoSuccessiveAccusations_WrongStaysInAccusationAndCorrectReachesDenouement(t *testing.T) {
+	wrongCulprit := "c360.semmachina.bellweather.world.character.suspect-wrong"
+	consumer, loader, committer, lc, failer := newHandleConsumer(t, vocabulary.CasePhaseAccusation, wrongCulprit)
+
+	// First accusation: wrong culprit -> non-revealing incorrect outcome, case stays in accusation.
+	if err := consumer.Handle(t.Context(), consumerTrigger(t)); err != nil {
+		t.Fatalf("first (wrong) Handle: %v", err)
+	}
+	if len(failer.reasons) != 0 {
+		t.Fatalf("wrong accusation unexpectedly failed turn: %v", failer.reasons)
+	}
+	if len(committer.results) != 1 || committer.results[0].Outcome != payload.AccusationIncorrect {
+		t.Fatalf("first result = %+v, want single incorrect result", committer.results)
+	}
+	for _, req := range lc.requests {
+		if req.Kind == vocabulary.CaseEventAccusationCorrect {
+			t.Fatalf("wrong accusation requested denouement transition: %+v", req)
+		}
+	}
+
+	// Second accusation against the same case (still in accusation): correct solution -> requests denouement.
+	secondDecision := *loader.preflight.Decision
+	secondDecision.TurnID = "turn-action-2"
+	secondDecision.ActionID = "action-2"
+	secondDecision.CulpritRef = consumerCulprit
+	secondDecision.DecisionID = payload.CaseDecisionID(
+		secondDecision.TurnID, secondDecision.ActionID, secondDecision.CaseID, secondDecision.ActorID)
+	loader.preflight.TurnID = secondDecision.TurnID
+	loader.preflight.Decision = &secondDecision
+
+	if err := consumer.Handle(t.Context(), consumerTrigger(t)); err != nil {
+		t.Fatalf("second (correct) Handle: %v", err)
+	}
+	if len(committer.results) != 2 || committer.results[1].Outcome != payload.AccusationCorrect {
+		t.Fatalf("second result = %+v, want correct outcome", committer.results)
+	}
+	var reachedDenouement bool
+	for _, req := range lc.requests {
+		if req.Kind == vocabulary.CaseEventAccusationCorrect && req.EventID == committer.results[1].ResultID {
+			reachedDenouement = true
+		}
+	}
+	if !reachedDenouement {
+		t.Fatalf("second correct accusation did not request CaseEventAccusationCorrect: %+v", lc.requests)
+	}
+}

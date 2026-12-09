@@ -1337,6 +1337,36 @@ func TestRecordCapExhausted_EndsTheTurnEvenWhenTheExplanationCannotBeStored(t *t
 		t.Fatalf("the reported transition is %q; a caller reading it would think the turn is still running",
 			lost.Transition.Phase)
 	}
+	if failer.loop.LoopID != "loop-7" || failer.loop.Iterations != persona.AdjudicatorMaxIterations || failer.loop.Cap != persona.AdjudicatorMaxIterations {
+		t.Fatalf("loop facts after detail loss = %+v, want {loop-7 %d %d}",
+			failer.loop, persona.AdjudicatorMaxIterations, persona.AdjudicatorMaxIterations)
+	}
+}
+
+// spec: turn-sequencing / Turn timing, failing persona loop, and cap facts are graph predicates
+func TestRecordLoopFailed_ProjectsZeroIterationsAndCapEvenWhenDetailStoreFails(t *testing.T) {
+	artifacts := newFakeArtifacts(&journal{})
+	artifacts.failureErr = errors.New("content store unreachable")
+	failer := &fakeFailer{}
+
+	transition, err := persona.RecordLoopFailed(t.Context(), failer, artifacts, testIdentity(),
+		persona.LoopFailure{
+			Role:       persona.RoleNarrator,
+			LoopID:     "loop-zero-err",
+			Reason:     "model_error",
+			Iterations: 0,
+			LastError:  "upstream 502 before first turn",
+		})
+	if transition.Phase != vocabulary.PhaseFailed {
+		t.Fatalf("phase = %q, want failed", transition.Phase)
+	}
+	var lost *persona.DetailLostError
+	if !errors.As(err, &lost) {
+		t.Fatalf("err = %v, want *DetailLostError", err)
+	}
+	if failer.loop.LoopID != "loop-zero-err" || failer.loop.Iterations != 0 || failer.loop.Cap != persona.NarratorMaxIterations {
+		t.Fatalf("loop facts = %+v, want {loop-zero-err 0 %d}", failer.loop, persona.NarratorMaxIterations)
+	}
 }
 
 func TestRecordCapExhausted_RefusesARoleThisEngineDoesNotRun(t *testing.T) {
@@ -1347,19 +1377,21 @@ func TestRecordCapExhausted_RefusesARoleThisEngineDoesNotRun(t *testing.T) {
 	}
 }
 
-// fakeFailer records the one call the cap-exhaustion path makes.
+// fakeFailer records the one call the cap-exhaustion / loop-failure path makes.
 type fakeFailer struct {
 	journal *journal
 	reason  vocabulary.FailureReason
 	detail  content.Ref
+	loop    payload.TurnLoopFailure
 	err     error
 }
 
-func (f *fakeFailer) Fail(
+func (f *fakeFailer) FailLoop(
 	_ context.Context,
 	turnID, turnEntityID string,
 	reason vocabulary.FailureReason,
 	detail content.Ref,
+	loop payload.TurnLoopFailure,
 ) (turn.Transition, error) {
 	if f.journal != nil {
 		f.journal.add("fail " + turnEntityID)
@@ -1373,8 +1405,12 @@ func (f *fakeFailer) Fail(
 	if _, err := vocabulary.ParseFailureReason(string(reason)); err != nil {
 		return turn.Transition{}, err
 	}
+	if err := loop.Validate(); err != nil {
+		return turn.Transition{}, err
+	}
 	f.reason = reason
 	f.detail = detail
+	f.loop = loop
 	return turn.Transition{
 		Previous: vocabulary.PhaseAdjudicating,
 		Phase:    vocabulary.PhaseFailed,

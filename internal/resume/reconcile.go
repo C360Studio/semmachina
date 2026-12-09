@@ -12,6 +12,7 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/pkg/projection"
 	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/content"
@@ -85,7 +86,9 @@ const maxPages = 1000
 // response and no error, and a bound that has silently stopped bounding.
 type TurnStore interface {
 	EntitiesWithPrefix(ctx context.Context, prefix, cursor string, limit int) (graphio.PrefixPage, error)
+	GetEntityExact(ctx context.Context, id string) (*graph.EntityState, uint64, error)
 	Reconcile(context.Context, projectioncontract.Target, string, []message.Triple) (*graph.EntityState, error)
+	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, error)
 }
 
 // TriggerPublisher puts a stage trigger back on the stage stream.
@@ -108,6 +111,15 @@ type TurnFailer interface {
 		reason vocabulary.FailureReason,
 		detail content.Ref,
 	) (turn.Transition, error)
+	FailAt(
+		ctx context.Context,
+		turnID, turnEntityID string,
+		expectedPhase vocabulary.TurnPhase,
+		expectedRevision uint64,
+		reason vocabulary.FailureReason,
+		detail content.Ref,
+	) (turn.Transition, error)
+	RepairResolvedPointer(ctx context.Context, turnID, turnEntityID string) error
 }
 
 // DetailStore is the durable home of an abandoned turn's explanation.
@@ -676,9 +688,183 @@ func resumeSubject(phase vocabulary.TurnPhase) (string, error) {
 	return subject, nil
 }
 
+// StallOutcome reports whether a live stalled-turn check finished its work for
+// that phase or should be revisited after the delayed-redelivery interval.
+type StallOutcome uint8
+
+const (
+	// StallOutcomeDone means the turn left expectedPhase, does not exist, or is
+	// terminal (with guarded resolved-pointer repair complete for stranded turns).
+	StallOutcomeDone StallOutcome = iota + 1
+	// StallOutcomeRevisit means the turn remains in expectedPhase and the durable
+	// stall delivery should be retried after revisitDelay.
+	StallOutcomeRevisit
+)
+
+// ReconcileTurn evaluates one turn for a live operational phase-deadline check.
+//
+// It enforces:
+//   - Stale phase notifications (turn left expectedPhase or became terminal)
+//     acknowledge harmlessly, EXCEPT redelivery after a stranded failure runs
+//     Recorder's guarded resolved-pointer repair before acknowledging.
+//   - At most one recovery attempt or artifact sighting per revisitDelay window,
+//     gated on the existing turn.resume.attempts triple's Timestamp.
+//   - A failed queue read is retryable and never treated as absence of work.
+//   - Both attempt writes and terminal FailureTurnStranded writes fence on the
+//     authoritative KVRevision read while expectedPhase was current.
+func (r *Reconciler) ReconcileTurn(
+	ctx context.Context,
+	turnEntityID string,
+	expectedPhase vocabulary.TurnPhase,
+	revisitDelay time.Duration,
+) (StallOutcome, error) {
+	turnID, err := turnIDOf(turnEntityID)
+	if err != nil {
+		return StallOutcomeDone, natsclient.TerminateDelivery(err)
+	}
+	if _, err := vocabulary.ParseTurnPhase(string(expectedPhase)); err != nil || expectedPhase.IsTerminal() {
+		return StallOutcomeDone, natsclient.TerminateDelivery(
+			fmt.Errorf("live stall check requires a non-terminal phase, got %q", expectedPhase))
+	}
+
+	state, rev, err := r.turns.GetEntityExact(ctx, turnEntityID)
+	if err != nil {
+		if errors.Is(err, graphio.ErrEntityNotFound) {
+			return StallOutcomeDone, nil
+		}
+		return StallOutcomeRevisit, fmt.Errorf("read turn %s for live stall check: %w", turnEntityID, err)
+	}
+	phase, err := recordedPhase(state)
+	if err != nil {
+		return StallOutcomeRevisit, err
+	}
+	if phase.IsTerminal() {
+		if phase == vocabulary.PhaseFailed && recordedFailureReason(state) == vocabulary.FailureTurnStranded {
+			if err := r.failer.RepairResolvedPointer(ctx, turnID, turnEntityID); err != nil {
+				return StallOutcomeRevisit, fmt.Errorf("repair resolved pointer for stranded turn %s: %w", turnEntityID, err)
+			}
+		}
+		return StallOutcomeDone, nil
+	}
+	if phase != expectedPhase {
+		return StallOutcomeDone, nil
+	}
+
+	lastAttemptAt, hasAttempt, err := payload.ResumeAttemptTimestampFromTriples(state.Triples)
+	if err != nil {
+		return StallOutcomeRevisit, fmt.Errorf("read resume attempt timestamp for turn %s: %w", turnEntityID, err)
+	}
+	if hasAttempt && revisitDelay > 0 && r.now().UTC().Sub(lastAttemptAt) < revisitDelay {
+		return StallOutcomeRevisit, nil
+	}
+
+	queued, err := r.queued.Pending(ctx)
+	if err != nil {
+		return StallOutcomeRevisit, fmt.Errorf("read queued stage triggers for live stall check: %w", err)
+	}
+	if count := queued[turnEntityID]; count > 0 {
+		r.logger.Info("live stall check found queued work; leaving turn alone until next revisit",
+			"turn", turnEntityID, "phase", phase, "queued", count)
+		return StallOutcomeRevisit, nil
+	}
+
+	spent, err := recordedAttempts(state)
+	if err != nil {
+		return StallOutcomeRevisit, err
+	}
+	subject, subjectErr := resumeSubject(phase)
+	present, artifact := carriesStageArtifact(state, phase)
+
+	if spent >= r.attempts {
+		explanation := exhaustedExplanation(phase, spent)
+		if subjectErr != nil {
+			explanation = "the turn was found parked in " + string(phase) + " and this pass has no stage to re-run for it: " +
+				subjectErr.Error() + ". It was seen this way on every one of its " + fmt.Sprint(r.attempts+1) + " recovery checks."
+		} else if present {
+			explanation = fmt.Sprintf(
+				"the turn was found parked in %s carrying %s with no work queued for it across %d recovery checks",
+				phase, artifact, r.attempts+1)
+		}
+		return r.abandonFenced(ctx, turnID, turnEntityID, expectedPhase, rev, explanation)
+	}
+
+	if err := r.countAttemptAt(ctx, turnID, turnEntityID, rev, spent+1); err != nil {
+		return StallOutcomeRevisit, err
+	}
+	if subjectErr != nil || present {
+		r.logger.Warn("live stall check saw unadvanceable turn; counted sighting and scheduled revisit",
+			"turn", turnEntityID, "phase", phase, "sighting", spent+1, "budget", r.attempts)
+		return StallOutcomeRevisit, nil
+	}
+	if err := r.publish(ctx, turnEntityID, subject); err != nil {
+		return StallOutcomeRevisit, err
+	}
+	r.logger.Warn("live stall check re-triggered parked stage; scheduled revisit",
+		"turn", turnEntityID, "phase", phase, "attempt", spent+1, "budget", r.attempts, "subject", subject)
+	return StallOutcomeRevisit, nil
+}
+
+func (r *Reconciler) abandonFenced(
+	ctx context.Context,
+	turnID, turnEntityID string,
+	expectedPhase vocabulary.TurnPhase,
+	expectedRevision uint64,
+	explanation string,
+) (StallOutcome, error) {
+	detail := &content.FailureDetail{
+		TurnID:  turnID,
+		Reason:  vocabulary.FailureTurnStranded,
+		Class:   content.FailureClassDeterministic,
+		Message: explanation,
+	}
+	ref, storeErr := r.details.PutFailureDetail(ctx, turnEntityID, detail)
+	if storeErr != nil {
+		r.logger.Error("an abandoned turn's explanation could not be stored; ending it without one",
+			"turn", turnEntityID, "phase", expectedPhase, "reason", vocabulary.FailureTurnStranded,
+			"class", content.FailureClassDeterministic)
+		ref = content.Ref{}
+	}
+	tr, err := r.failer.FailAt(ctx, turnID, turnEntityID, expectedPhase, expectedRevision, vocabulary.FailureTurnStranded, ref)
+	if err != nil {
+		var mutErr *projection.MutationError
+		if errors.As(err, &mutErr) && mutErr.Kind == projection.MutationRevisionConflict {
+			return StallOutcomeRevisit, fmt.Errorf("turn %s changed before fenced abandonment: %w", turnEntityID, err)
+		}
+		return StallOutcomeRevisit, fmt.Errorf("fenced abandonment of turn %s: %w", turnEntityID, err)
+	}
+	r.logger.Error("live stall check ended a stranded turn explicitly",
+		"turn", turnEntityID, "phase", expectedPhase, "budget", r.attempts,
+		"outcome", tr.Outcome, "reason", vocabulary.FailureTurnStranded,
+		"class", content.FailureClassDeterministic)
+	return StallOutcomeDone, nil
+}
+
+func (r *Reconciler) countAttemptAt(ctx context.Context, turnID, turnEntityID string, expectedRevision uint64, attempt int) error {
+	record := &payload.TurnResume{TurnID: turnID, Attempts: attempt, Cap: r.attempts}
+	triples, err := record.Triples(turnEntityID, Source, r.now().UTC())
+	if err != nil {
+		return err
+	}
+	if _, err := r.turns.ReconcileAt(ctx, projectioncontract.TurnResume, turnEntityID, expectedRevision, triples); err != nil {
+		return fmt.Errorf("record fenced resume attempt %d on turn %s: %w", attempt, turnEntityID, err)
+	}
+	return nil
+}
+
+func recordedFailureReason(state *graph.EntityState) vocabulary.FailureReason {
+	for _, triple := range state.Triples {
+		if triple.Predicate == vocabulary.TurnFailureReason.String() {
+			if value, ok := triple.Object.(string); ok {
+				return vocabulary.FailureReason(value)
+			}
+		}
+	}
+	return ""
+}
+
 // countAttempt records this pass's mark on the turn.
 func (r *Reconciler) countAttempt(ctx context.Context, turnID, turnEntityID string, attempt int) error {
-	record := &payload.TurnResume{TurnID: turnID, Attempts: attempt}
+	record := &payload.TurnResume{TurnID: turnID, Attempts: attempt, Cap: r.attempts}
 	triples, err := record.Triples(turnEntityID, Source, r.now().UTC())
 	if err != nil {
 		return err

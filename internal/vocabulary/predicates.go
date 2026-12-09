@@ -85,8 +85,24 @@ const (
 	// correctness bug, an unreferenced orphan object is only garbage.
 	TurnNarrationRef Predicate = "turn.narration.ref"
 
-	// TurnResumeAttempts counts how many times the boot-time stranded-turn pass
-	// has re-triggered this turn.
+	// TurnTimeStarted records the turn's UTC creation instant (RFC3339Nano),
+	// stamped once in the atomic birth record and preserved across later phase writes.
+	TurnTimeStarted Predicate = "turn.time.started"
+	// TurnTimeEnded records the turn's first terminal UTC instant (RFC3339Nano),
+	// stamped on transition to complete or failed and preserved across duplicates.
+	TurnTimeEnded Predicate = "turn.time.ended"
+
+	// TurnLoopID records the failing persona loop's identifier on a failed turn.
+	TurnLoopID Predicate = "turn.loop.id"
+	// TurnLoopIterations records how many iterations the failing persona loop ran
+	// (including 0 when the loop failed before completing an iteration).
+	TurnLoopIterations Predicate = "turn.loop.iterations"
+	// TurnLoopCap records the failing persona role's per-spawn iteration budget
+	// (Spec.MaxIterations).
+	TurnLoopCap Predicate = "turn.loop.cap"
+
+	// TurnResumeAttempts counts how many times the stranded-turn pass
+	// has re-triggered or sighted this turn.
 	//
 	// SINGLE-VALUED, and that is the whole reason it is declared here rather than
 	// tracked wherever the pass happens to run. A counter is the one predicate
@@ -98,8 +114,11 @@ const (
 	//
 	// It is rule-matchable on purpose. The object is a number, not fiction, and a
 	// future rule pack thresholding on "this turn has been rescued twice" is
-	// exactly the kind of branch the rule layer is for. Nothing matches it today.
+	// exactly the kind of branch the rule layer is for.
 	TurnResumeAttempts Predicate = "turn.resume.attempts"
+	// TurnResumeCap records the reconciler's active per-turn resume attempt cap
+	// alongside TurnResumeAttempts so rules and queries can compare attempts to cap.
+	TurnResumeCap Predicate = "turn.resume.cap"
 
 	// TurnFailureReason records why a turn entered the failed phase. Its object
 	// is a closed FailureReason code, never a sentence: the turn entity is
@@ -414,7 +433,13 @@ var allPredicates = []Predicate{
 	TurnEffectsBatch,
 	TurnEffectsRef,
 	TurnNarrationRef,
+	TurnTimeStarted,
+	TurnTimeEnded,
+	TurnLoopID,
+	TurnLoopIterations,
+	TurnLoopCap,
 	TurnResumeAttempts,
+	TurnResumeCap,
 	TurnFailureReason,
 	TurnFailureRef,
 	CampaignSeedValue,
@@ -592,26 +617,50 @@ var (
 		TurnPhaseCurrent,
 		TurnActionPlayer,
 		TurnActionScene,
+		TurnTimeStarted,
 	}
 
-	// turnPhasePredicates is an ordinary phase transition: one single-valued
-	// fact, replacing its own prior value.
+	// turnPhasePredicates is an ordinary non-terminal phase transition: one
+	// single-valued fact, replacing its own prior value.
 	turnPhasePredicates = []Predicate{TurnPhaseCurrent}
 
-	// turnFailurePredicates is a terminal failure: the phase and the closed
-	// reason land in ONE write, because a crash between two writes would leave
-	// either a failed turn nobody can explain or a reason on a turn that is
-	// still reported as running.
-	turnFailurePredicates = []Predicate{TurnPhaseCurrent, TurnFailureReason}
+	// turnCompletePredicates is a terminal completion: the phase and the end
+	// timestamp land in ONE write.
+	turnCompletePredicates = []Predicate{TurnPhaseCurrent, TurnTimeEnded}
 
-	// turnResumePredicates is the stranded-turn pass's attempt counter, written
-	// WITHOUT the phase.
+	// turnFailurePredicates is a terminal failure: the phase, closed reason, and
+	// end timestamp land in ONE write, because a crash between writes would leave
+	// either a failed turn nobody can explain or a reason on a turn still running.
+	turnFailurePredicates = []Predicate{TurnPhaseCurrent, TurnFailureReason, TurnTimeEnded}
+
+	// turnFailureLoopPredicates extends turnFailurePredicates with the failing
+	// persona loop's structured identity, observed iteration count, and role cap.
+	turnFailureLoopPredicates = []Predicate{
+		TurnPhaseCurrent,
+		TurnFailureReason,
+		TurnTimeEnded,
+		TurnLoopID,
+		TurnLoopIterations,
+		TurnLoopCap,
+	}
+
+	// turnFailureLoopNoIDPredicates is the same shape when a caller supplies no loop ID.
+	turnFailureLoopNoIDPredicates = []Predicate{
+		TurnPhaseCurrent,
+		TurnFailureReason,
+		TurnTimeEnded,
+		TurnLoopIterations,
+		TurnLoopCap,
+	}
+
+	// turnResumePredicates is the stranded-turn pass's attempt counter and active
+	// attempt cap, written WITHOUT the phase.
 	//
 	// Deliberately without it: the pass re-triggers a turn into the phase it is
 	// already in, so it has no phase to record, and a write that resent the phase
-	// would make the boot pass a second owner of the single-valued fact the turn
+	// would make recovery a second owner of the single-valued fact the turn
 	// recorder owns.
-	turnResumePredicates = []Predicate{TurnResumeAttempts}
+	turnResumePredicates = []Predicate{TurnResumeAttempts, TurnResumeCap}
 )
 
 // playerTurnPredicates is the pointer the turn recorder writes on the PLAYER
@@ -648,11 +697,20 @@ func PlayerResolvedTurnPredicates() []Predicate { return slices.Clone(playerReso
 // TurnAcceptedPredicates returns the predicates the turn's birth record writes.
 func TurnAcceptedPredicates() []Predicate { return slices.Clone(turnAcceptedPredicates) }
 
-// TurnPhasePredicates returns the predicates an ordinary phase transition writes.
+// TurnPhasePredicates returns the predicates an ordinary non-terminal phase transition writes.
 func TurnPhasePredicates() []Predicate { return slices.Clone(turnPhasePredicates) }
+
+// TurnCompletePredicates returns the predicates a terminal completion writes.
+func TurnCompletePredicates() []Predicate { return slices.Clone(turnCompletePredicates) }
 
 // TurnFailurePredicates returns the predicates a terminal failure writes.
 func TurnFailurePredicates() []Predicate { return slices.Clone(turnFailurePredicates) }
+
+// TurnFailureLoopPredicates returns the predicates a persona-loop terminal failure writes.
+func TurnFailureLoopPredicates() []Predicate { return slices.Clone(turnFailureLoopPredicates) }
+
+// TurnFailureLoopNoIDPredicates returns the predicates a persona-loop failure writes without a loop ID.
+func TurnFailureLoopNoIDPredicates() []Predicate { return slices.Clone(turnFailureLoopNoIDPredicates) }
 
 // TurnResumePredicates returns the predicates the stranded-turn pass writes.
 func TurnResumePredicates() []Predicate { return slices.Clone(turnResumePredicates) }

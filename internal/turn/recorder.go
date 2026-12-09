@@ -9,6 +9,7 @@ import (
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/projection"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -48,8 +49,13 @@ type Store interface {
 	// GetEntity reads one entity, reporting an absent one as
 	// graphio.ErrEntityNotFound rather than as an empty state.
 	GetEntity(ctx context.Context, id string) (*graph.EntityState, error)
+	// GetEntityExact reads one entity alongside its authoritative KVRevision for
+	// optimistic revision-fenced transitions.
+	GetEntityExact(ctx context.Context, id string) (*graph.EntityState, uint64, error)
 	// Reconcile writes one complete declared predicate group.
 	Reconcile(context.Context, projectioncontract.Target, string, []message.Triple) (*graph.EntityState, error)
+	// ReconcileAt writes one complete declared predicate group fenced at expectedRevision.
+	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, error)
 }
 
 // The claim above, enforced by the compiler rather than by a doc comment.
@@ -637,7 +643,7 @@ func (r *Recorder) Advance(
 		return Transition{}, &IllegalTransitionError{
 			TurnEntityID: turnEntityID, To: to, Fault: FaultFailureNeedsReason}
 	}
-	return r.transition(ctx, turnID, turnEntityID, to, "", content.Ref{})
+	return r.transition(ctx, turnID, turnEntityID, to, "", content.Ref{}, nil, "", 0)
 }
 
 // Fail ends the turn explicitly, recording a closed reason.
@@ -674,67 +680,183 @@ func (r *Recorder) Fail(
 			return Transition{}, err
 		}
 	}
-	return r.transition(ctx, turnID, turnEntityID, vocabulary.PhaseFailed, reason, detail)
+	return r.transition(ctx, turnID, turnEntityID, vocabulary.PhaseFailed, reason, detail, nil, "", 0)
 }
 
-// transition is the one guarded write both Advance and Fail run through.
+// FailLoop ends the turn explicitly after a persona loop failure, projecting
+// the failing loop's structured identity, observed iteration count (including 0),
+// and role per-spawn iteration cap atomically into the phase-state write.
+func (r *Recorder) FailLoop(
+	ctx context.Context,
+	turnID, turnEntityID string,
+	reason vocabulary.FailureReason,
+	detail content.Ref,
+	loop payload.TurnLoopFailure,
+) (Transition, error) {
+	if _, err := vocabulary.ParseFailureReason(string(reason)); err != nil {
+		return Transition{}, fmt.Errorf(
+			"refusing to record a turn failure: %w; the reason lands on rule-matching surface, so it is a "+
+				"code and never a sentence", err)
+	}
+	if !detail.IsZero() {
+		if err := detail.Validate(); err != nil {
+			return Transition{}, err
+		}
+	}
+	if err := loop.Validate(); err != nil {
+		return Transition{}, fmt.Errorf("refusing to record a persona loop failure: %w", err)
+	}
+	return r.transition(ctx, turnID, turnEntityID, vocabulary.PhaseFailed, reason, detail, &loop, "", 0)
+}
+
+// FailAt ends the turn explicitly only if it still holds expectedPhase at
+// expectedRevision. On a revision conflict or phase drift, it returns a
+// SemEngine MutationRevisionConflict without retrying so callers (such as live
+// stall recovery) repeat their queue check before any fresh attempt.
+func (r *Recorder) FailAt(
+	ctx context.Context,
+	turnID, turnEntityID string,
+	expectedPhase vocabulary.TurnPhase,
+	expectedRevision uint64,
+	reason vocabulary.FailureReason,
+	detail content.Ref,
+) (Transition, error) {
+	if _, err := vocabulary.ParseTurnPhase(string(expectedPhase)); err != nil {
+		return Transition{}, fmt.Errorf("refusing revision-fenced failure: %w", err)
+	}
+	if expectedRevision == 0 {
+		return Transition{}, errors.New("refusing revision-fenced failure: expected revision must be positive")
+	}
+	if _, err := vocabulary.ParseFailureReason(string(reason)); err != nil {
+		return Transition{}, fmt.Errorf(
+			"refusing to record a turn failure: %w; the reason lands on rule-matching surface, so it is a "+
+				"code and never a sentence", err)
+	}
+	if !detail.IsZero() {
+		if err := detail.Validate(); err != nil {
+			return Transition{}, err
+		}
+	}
+	return r.transition(ctx, turnID, turnEntityID, vocabulary.PhaseFailed, reason, detail, nil, expectedPhase, expectedRevision)
+}
+
+// RepairResolvedPointer runs the recorder's guarded player.turn.resolved repair
+// for an already-terminal turn without rewriting its terminal phase-state facts.
+func (r *Recorder) RepairResolvedPointer(ctx context.Context, turnID, turnEntityID string) error {
+	if err := payload.RequireTurnEntityID(turnID, turnEntityID); err != nil {
+		return err
+	}
+	stored, phase, err := r.currentState(ctx, turnEntityID)
+	if err != nil {
+		return err
+	}
+	if !phase.IsTerminal() {
+		return nil
+	}
+	return r.repairResolvedPointer(ctx, stored, turnID, turnEntityID)
+}
+
+const maxRevisionConflictRetries = 8
+
+func isRevisionConflict(err error) bool {
+	var mutErr *projection.MutationError
+	return errors.As(err, &mutErr) && mutErr.Kind == projection.MutationRevisionConflict
+}
+
+// transition is the one shared guarded write Advance, Fail, FailLoop, and FailAt run through.
+// It classifies from an exact authoritative read and commits phase-state against that read's
+// KVRevision via ReconcileAt. On MutationRevisionConflict, ordinary transitions re-read and
+// reclassify (preserving any winning terminal facts), while caller-fenced abandonment returns
+// the conflict immediately so recovery repeats its queue check before any fresh attempt.
 func (r *Recorder) transition(
 	ctx context.Context,
 	turnID, turnEntityID string,
 	to vocabulary.TurnPhase,
 	reason vocabulary.FailureReason,
 	detail content.Ref,
+	loop *payload.TurnLoopFailure,
+	expectedPhase vocabulary.TurnPhase,
+	expectedRevision uint64,
 ) (Transition, error) {
-	// The entity and the turn id are one turn wearing two shapes, and this is
-	// the pairing seam: a stage handed turn A's entity with turn B's id would
-	// advance a turn nobody is running and strand the one that is. The
-	// projection checks it again on the way to the graph; checking it here means
-	// a mismatch is refused before a read is even issued.
 	if err := payload.RequireTurnEntityID(turnID, turnEntityID); err != nil {
 		return Transition{}, err
 	}
 
-	stored, previous, err := r.currentState(ctx, turnEntityID)
-	if err != nil {
-		return Transition{}, err
+	maxAttempts := maxRevisionConflictRetries
+	if expectedRevision != 0 {
+		maxAttempts = 1
 	}
 
-	outcome, fault := classify(previous, to)
-	if fault != "" {
-		return Transition{}, &IllegalTransitionError{
-			TurnEntityID: turnEntityID, From: previous, To: to, Fault: fault}
-	}
-	if outcome != OutcomeAdvanced {
-		// A DECLINED terminal transition is the redelivery of a transition that
-		// already happened, and it is the only thing that can still land a
-		// resolved-turn pointer whose first write was lost. See
-		// repairResolvedPointer for why the repair is guarded and the write on
-		// the advancing path below is not.
-		if to.IsTerminal() && previous.IsTerminal() {
-			if err := r.repairResolvedPointer(ctx, stored, turnID, turnEntityID); err != nil {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		stored, rev, err := r.store.GetEntityExact(ctx, turnEntityID)
+		if err != nil {
+			return Transition{}, fmt.Errorf("read turn entity %s: %w", turnEntityID, err)
+		}
+		previous, err := PhaseOf(stored, turnEntityID)
+		if err != nil {
+			return Transition{}, err
+		}
+
+		outcome, fault := classify(previous, to)
+		if fault != "" {
+			return Transition{}, &IllegalTransitionError{
+				TurnEntityID: turnEntityID, From: previous, To: to, Fault: fault}
+		}
+		if outcome != OutcomeAdvanced {
+			// A DECLINED terminal transition is the redelivery of a transition that
+			// already happened, and it is the only thing that can still land a
+			// resolved-turn pointer whose first write was lost.
+			if to.IsTerminal() && previous.IsTerminal() {
+				if err := r.repairResolvedPointer(ctx, stored, turnID, turnEntityID); err != nil {
+					return Transition{}, err
+				}
+			}
+			return Transition{Previous: previous, Phase: previous, Outcome: outcome}, nil
+		}
+
+		if expectedPhase != "" && previous != expectedPhase {
+			return Transition{}, &projection.MutationError{
+				Operation: projection.MutationOperationReconcile,
+				Kind:      projection.MutationRevisionConflict,
+				Err:       fmt.Errorf("turn %s moved from %q to %q before fenced transition", turnEntityID, expectedPhase, previous),
+			}
+		}
+		fenceRev := rev
+		if expectedRevision != 0 {
+			if rev != expectedRevision {
+				return Transition{}, &projection.MutationError{
+					Operation: projection.MutationOperationReconcile,
+					Kind:      projection.MutationRevisionConflict,
+					Err:       fmt.Errorf("turn %s revision moved from %d to %d before fenced transition", turnEntityID, expectedRevision, rev),
+				}
+			}
+			fenceRev = expectedRevision
+		}
+
+		state := &payload.TurnState{
+			TurnID: turnID, Phase: to, Reason: reason, DetailRef: detail.String(), Loop: loop,
+		}
+		triples, err := state.Triples(turnEntityID, Source, r.now().UTC())
+		if err != nil {
+			return Transition{}, err
+		}
+		if _, err := r.store.ReconcileAt(ctx, projectioncontract.TurnPhaseState, turnEntityID, fenceRev, triples); err != nil {
+			if expectedRevision == 0 && isRevisionConflict(err) {
+				continue
+			}
+			return Transition{}, fmt.Errorf("record phase %q on turn %s: %w", to, turnEntityID, err)
+		}
+
+		if to.IsTerminal() {
+			if err := r.pointPlayerAtResolvedTurn(ctx, stored, turnID, turnEntityID); err != nil {
 				return Transition{}, err
 			}
 		}
-		return Transition{Previous: previous, Phase: previous, Outcome: outcome}, nil
+		return Transition{Previous: previous, Phase: to, Outcome: OutcomeAdvanced}, nil
 	}
 
-	state := &payload.TurnState{
-		TurnID: turnID, Phase: to, Reason: reason, DetailRef: detail.String(),
-	}
-	triples, err := state.Triples(turnEntityID, Source, r.now().UTC())
-	if err != nil {
-		return Transition{}, err
-	}
-	if _, err := r.store.Reconcile(ctx, projectioncontract.TurnPhaseState, turnEntityID, triples); err != nil {
-		return Transition{}, fmt.Errorf("record phase %q on turn %s: %w", to, turnEntityID, err)
-	}
-
-	if to.IsTerminal() {
-		if err := r.pointPlayerAtResolvedTurn(ctx, stored, turnID, turnEntityID); err != nil {
-			return Transition{}, err
-		}
-	}
-	return Transition{Previous: previous, Phase: to, Outcome: OutcomeAdvanced}, nil
+	return Transition{}, fmt.Errorf("record phase %q on turn %s: exceeded %d revision-conflict retries",
+		to, turnEntityID, maxRevisionConflictRetries)
 }
 
 // pointPlayerAtResolvedTurn records on the PLAYER entity which turn most

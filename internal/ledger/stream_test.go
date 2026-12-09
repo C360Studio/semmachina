@@ -112,9 +112,8 @@ func TestConsumerConfig_BindsTheSubjectTheRulePackPublishes(t *testing.T) {
 	if cfg.AckPolicy != "explicit" {
 		t.Errorf("AckPolicy = %q; the ack is the archive's own resume point", cfg.AckPolicy)
 	}
-	if cfg.MaxDeliver != 0 {
-		t.Errorf("MaxDeliver = %d; a delivery ceiling silently discards a turn's only archive record",
-			cfg.MaxDeliver)
+	if cfg.MaxDeliver != 10 {
+		t.Errorf("MaxDeliver = %d, want 10 total deliveries", cfg.MaxDeliver)
 	}
 	// The subject is one the pack knows about, checked against the pack rather
 	// than against a literal here.

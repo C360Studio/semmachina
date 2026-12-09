@@ -38,6 +38,14 @@ func (loggingTurnFailer) Fail(
 	return turn.Transition{Phase: vocabulary.PhaseFailed, Outcome: turn.OutcomeAdvanced}, nil
 }
 
+func (loggingTurnFailer) FailAt(
+	context.Context, string, string, vocabulary.TurnPhase, uint64, vocabulary.FailureReason, content.Ref,
+) (turn.Transition, error) {
+	return turn.Transition{Phase: vocabulary.PhaseFailed, Outcome: turn.OutcomeAdvanced}, nil
+}
+
+func (loggingTurnFailer) RepairResolvedPointer(context.Context, string, string) error { return nil }
+
 type loggingTurnStore struct{}
 
 func (loggingTurnStore) EntitiesWithPrefix(
@@ -46,8 +54,18 @@ func (loggingTurnStore) EntitiesWithPrefix(
 	return graphio.PrefixPage{}, nil
 }
 
+func (loggingTurnStore) GetEntityExact(context.Context, string) (*graph.EntityState, uint64, error) {
+	return &graph.EntityState{}, 1, nil
+}
+
 func (loggingTurnStore) Reconcile(
 	context.Context, projectioncontract.Target, string, []message.Triple,
+) (*graph.EntityState, error) {
+	return &graph.EntityState{}, nil
+}
+
+func (loggingTurnStore) ReconcileAt(
+	context.Context, projectioncontract.Target, string, uint64, []message.Triple,
 ) (*graph.EntityState, error) {
 	return &graph.EntityState{}, nil
 }

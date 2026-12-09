@@ -29,6 +29,7 @@ type recordedFailure struct {
 	turnEntityID string
 	reason       vocabulary.FailureReason
 	detail       content.Ref
+	loop         payload.TurnLoopFailure
 }
 
 type fakeFailer struct {
@@ -37,13 +38,14 @@ type fakeFailer struct {
 	err        error
 }
 
-func (f *fakeFailer) Fail(
+func (f *fakeFailer) FailLoop(
 	_ context.Context,
 	turnID, turnEntityID string,
 	reason vocabulary.FailureReason,
 	detail content.Ref,
+	loop payload.TurnLoopFailure,
 ) (turn.Transition, error) {
-	f.failures = append(f.failures, recordedFailure{turnID, turnEntityID, reason, detail})
+	f.failures = append(f.failures, recordedFailure{turnID, turnEntityID, reason, detail, loop})
 	return f.transition, f.err
 }
 
@@ -362,9 +364,8 @@ func TestLoopFailureWatcher_BindsTheAgenticLoopsOwnStream(t *testing.T) {
 		t.Errorf("ack policy %q; the whole point of moving off core NATS is that this message is acknowledged",
 			cfg.AckPolicy)
 	}
-	if cfg.MaxDeliver != 0 {
-		t.Errorf("max deliver %d; a transport failure must not silently drop the message that ends a turn",
-			cfg.MaxDeliver)
+	if cfg.MaxDeliver != 10 {
+		t.Errorf("max deliver = %d, want 10 total deliveries", cfg.MaxDeliver)
 	}
 }
 

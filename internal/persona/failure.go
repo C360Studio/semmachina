@@ -7,17 +7,19 @@ import (
 	"unicode/utf8"
 
 	"github.com/c360studio/semmachina/internal/content"
+	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/turn"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
-// TurnFailer ends a turn explicitly, with a closed reason.
+// TurnFailer ends a turn explicitly, with a closed reason and failing loop facts.
 type TurnFailer interface {
-	Fail(
+	FailLoop(
 		ctx context.Context,
 		turnID, turnEntityID string,
 		reason vocabulary.FailureReason,
 		detail content.Ref,
+		loop payload.TurnLoopFailure,
 	) (turn.Transition, error)
 }
 
@@ -115,8 +117,13 @@ func RecordCapExhausted(
 	if err != nil {
 		return turn.Transition{}, err
 	}
+	loop := payload.TurnLoopFailure{
+		LoopID:     clip(exhaustion.LoopID, MaxLoopIDBytes),
+		Iterations: exhaustion.Iterations,
+		Cap:        spec.MaxIterations,
+	}
 	return record(ctx, failer, details, identity,
-		vocabulary.FailurePersonaCapExhausted, content.FailureClassAgentLimit, exhaustion.describe(spec))
+		vocabulary.FailurePersonaCapExhausted, content.FailureClassAgentLimit, exhaustion.describe(spec), loop)
 }
 
 // LoopFailure is what a watcher knows about a persona loop that ended without
@@ -166,8 +173,13 @@ func RecordLoopFailed(
 	if err != nil {
 		return turn.Transition{}, err
 	}
+	loop := payload.TurnLoopFailure{
+		LoopID:     clip(failure.LoopID, MaxLoopIDBytes),
+		Iterations: failure.Iterations,
+		Cap:        spec.MaxIterations,
+	}
 	return record(ctx, failer, details, identity,
-		vocabulary.FailurePersonaLoopFailed, classifyLoopFailure(failure.Reason), failure.describe(spec))
+		vocabulary.FailurePersonaLoopFailed, classifyLoopFailure(failure.Reason), failure.describe(spec), loop)
 }
 
 // classifyLoopFailure maps only upstream's structured Reason field. It never
@@ -200,6 +212,7 @@ func record(
 	reason vocabulary.FailureReason,
 	class content.FailureClass,
 	explanation string,
+	loop payload.TurnLoopFailure,
 ) (turn.Transition, error) {
 	if failer == nil {
 		return turn.Transition{}, errors.New("recording a persona failure requires a turn recorder")
@@ -210,15 +223,18 @@ func record(
 	if err := identity.Validate(); err != nil {
 		return turn.Transition{}, err
 	}
+	if err := loop.Validate(); err != nil {
+		return turn.Transition{}, fmt.Errorf("recording a persona failure: %w", err)
+	}
 
 	detail := &content.FailureDetail{
 		TurnID: identity.TurnID, Reason: reason, Class: class, Message: explanation,
 	}
 	ref, storeErr := details.PutFailureDetail(ctx, identity.TurnEntityID, detail)
 	if storeErr != nil {
-		return failWithoutDetail(ctx, failer, identity, reason, storeErr)
+		return failWithoutDetail(ctx, failer, identity, reason, loop, storeErr)
 	}
-	return failer.Fail(ctx, identity.TurnID, identity.TurnEntityID, reason, ref)
+	return failer.FailLoop(ctx, identity.TurnID, identity.TurnEntityID, reason, ref, loop)
 }
 
 // failWithoutDetail ends the turn when its explanation could not be stored.
@@ -243,11 +259,12 @@ func failWithoutDetail(
 	failer TurnFailer,
 	identity Identity,
 	reason vocabulary.FailureReason,
+	loop payload.TurnLoopFailure,
 	storeErr error,
 ) (turn.Transition, error) {
 	stored := fmt.Errorf("store the %s detail for turn %s: %w", reason, identity.TurnEntityID, storeErr)
-	transition, failErr := failer.Fail(
-		ctx, identity.TurnID, identity.TurnEntityID, reason, content.Ref{})
+	transition, failErr := failer.FailLoop(
+		ctx, identity.TurnID, identity.TurnEntityID, reason, content.Ref{}, loop)
 	if failErr != nil {
 		// Both halves are reported: the turn is genuinely stalled now, and which
 		// of the two surfaces is down decides where an operator looks.

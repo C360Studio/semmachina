@@ -45,6 +45,9 @@ const (
 	DefaultAckWait = 30 * time.Second
 	// DefaultHeartbeat resets the ack clock while the writer is working.
 	DefaultHeartbeat = 10 * time.Second
+	// DefaultMaxDeliver caps total broker deliveries for one resolved-turn
+	// archival message so a permanently failing delivery cannot redeliver forever.
+	DefaultMaxDeliver = 10
 )
 
 // SubjectFor returns the subject one turn's manifest is appended to.
@@ -114,9 +117,9 @@ func StreamConfig() jetstream.StreamConfig {
 // construction rather than by luck — Append reads the turn's own subject before
 // it writes, so a redelivery of any age converges on one manifest.
 //
-// MaxDeliver is unlimited for the reason intake's is: a transport failure must
-// not silently drop a turn's only archive record, and the Nth attempt is not a
-// better moment to give up than the first.
+// MaxDeliver is capped at DefaultMaxDeliver (10 total deliveries), including
+// when rebinding a pre-existing durable via CreateOrUpdateConsumer, so a
+// permanently failing archival delivery cannot redeliver indefinitely.
 func ConsumerConfig() natsclient.StreamConsumerConfig {
 	return natsclient.StreamConsumerConfig{
 		StreamName:    rulepack.StageStream,
@@ -124,7 +127,7 @@ func ConsumerConfig() natsclient.StreamConsumerConfig {
 		FilterSubject: rulepack.SubjectResolved,
 		DeliverPolicy: "all",
 		AckPolicy:     "explicit",
-		MaxDeliver:    0,
+		MaxDeliver:    DefaultMaxDeliver,
 		AckWait:       DefaultAckWait,
 	}
 }

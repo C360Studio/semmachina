@@ -281,11 +281,12 @@ var wantDependencies = map[boot.StepID][]boot.StepID{
 	},
 	boot.StepLoopFailures: {boot.StepResume, boot.StepAgentStream, boot.StepWorld},
 	boot.StepStages:       {boot.StepLoopFailures, boot.StepAgentic, boot.StepWorld},
+	boot.StepStallWatcher: {boot.StepStages, boot.StepResume},
 	boot.StepEgress:       {boot.StepStageStream, boot.StepResume},
 	boot.StepLedger:       {boot.StepWorld, boot.StepResume},
 	boot.StepActionStream: {boot.StepStreams},
 	boot.StepIntake: {
-		boot.StepActionStream, boot.StepStages, boot.StepEgress, boot.StepLedger, boot.StepWorld,
+		boot.StepActionStream, boot.StepStages, boot.StepStallWatcher, boot.StepEgress, boot.StepLedger, boot.StepWorld,
 	},
 	boot.StepIngress: {boot.StepIntake},
 }

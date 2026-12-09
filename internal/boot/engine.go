@@ -80,6 +80,9 @@ const (
 	StepLoopFailures StepID = "loop-failures"
 	// StepStages binds the executable stage runners.
 	StepStages StepID = "stages"
+	// StepStallWatcher binds the live stalled-turn deadline consumer after boot
+	// recovery and stage runners are active.
+	StepStallWatcher StepID = "stall-watcher"
 	// StepEgress binds the resolved-turn notifier.
 	StepEgress StepID = "egress"
 	// StepLedger creates the archive, reconciles it, and binds its consumer.
@@ -484,6 +487,11 @@ func (e *Engine) steps() []Step {
 			Run:   e.startStages,
 		},
 		{
+			ID:    StepStallWatcher,
+			Needs: []StepID{StepStages, StepResume},
+			Run:   e.startStallWatcher,
+		},
+		{
 			ID: StepEgress,
 			// Before intake, because the notifier's durable is DeliverPolicy
 			// "new": a turn that resolved before it bound is retrievable and is
@@ -499,7 +507,7 @@ func (e *Engine) steps() []Step {
 			// The last step before a stranger can add work, and the one the
 			// marker gate exists for: a partial-world boot that consumed an action
 			// would create a turn against a world it is about to re-import.
-			Needs: []StepID{StepActionStream, StepStages, StepEgress, StepLedger, StepWorld},
+			Needs: []StepID{StepActionStream, StepStages, StepStallWatcher, StepEgress, StepLedger, StepWorld},
 			Check: e.checkImportMarked,
 			Run:   e.startIntake,
 		},
@@ -862,6 +870,34 @@ func (e *Engine) reconcileStrandedTurns(ctx context.Context) error {
 		e.log().Error("the stranded-turn pass could not resolve every turn it found", "error", err)
 	}
 	return nil
+}
+
+// startStallWatcher binds the live stalled-turn deadline consumer on TURN_STAGES
+// reusing the same Reconciler and WorkQueues semantics as boot recovery.
+func (e *Engine) startStallWatcher(ctx context.Context) error {
+	stages, err := e.client.GetStream(ctx, rulepack.StageStream)
+	if err != nil {
+		return fmt.Errorf("read the %s stream for stall watcher: %w", rulepack.StageStream, err)
+	}
+	agent, err := e.client.GetStream(ctx, persona.TaskStream)
+	if err != nil {
+		return fmt.Errorf("read the %s stream for stall watcher: %w", persona.TaskStream, err)
+	}
+	queues, err := resume.NewWorkQueues(stages, agent)
+	if err != nil {
+		return err
+	}
+	reconciler, err := resume.NewReconciler(
+		e.graph, e.client, e.recorder, e.content, queues, e.gate.CampaignID(),
+		resume.WithLogger(e.log()))
+	if err != nil {
+		return err
+	}
+	watcher, err := resume.NewStallWatcher(e.durable, reconciler)
+	if err != nil {
+		return err
+	}
+	return watcher.Start(ctx)
 }
 
 // checkStagePreconditions is everything that must hold before a stage can spawn a
