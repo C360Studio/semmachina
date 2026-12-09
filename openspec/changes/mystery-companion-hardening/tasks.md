@@ -19,7 +19,7 @@
 
 - [ ] 3.1 Finish acceptance task 8.5: prove one companion provider call and one resolution at
   most per triggering turn across restart and duplicate delivery
-  - Hold: BLOCKED awaits SemEngine persona-layer durable dispatch fencing (formerly SemStreams #807)
+  - Hold: BLOCKED awaits SemMachina persona-layer durable dispatch fencing (formerly SemStreams #807)
 - [ ] 3.2 After #807 ships, test every claim/publication crash boundary before wiring the durable
   `TaskID → LoopID → initial RequestID` binding and idempotent request publication
 

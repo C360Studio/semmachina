@@ -21,7 +21,9 @@ my-world/
 `manifest.yaml` is the closed v0 manifest. It requires `id`, `name`, canonical semantic `version`,
 `engine_compat`, and `description`; unknown fields fail package load. `entities.jsonl` contains one
 strict JSON entity per non-empty line. Template references use `local:<local-id>` and resolve to
-instance-specific six-part entity IDs only after an operator supplies `org` and `world_ns`.
+instance-specific ADR-102 six-part entity IDs (`{org}.{platform}.{world_ns}.{domain}.{type}.{local_id}`)
+only after an operator supplies `org`, `world_ns`, and optional `platform` (defaults to `local`).
+Template provenance is recorded on the `campaign` entity (`campaign.template.id`).
 
 Persona JSON is required for a runnable package. Rules are optional: a world with no automatic
 reactions is valid. Package loading validates every manifest field, entity, persona, declared rule,
@@ -108,9 +110,12 @@ turn stages.
 
 Downloaded mechanics have a categorical capability boundary. The only admitted actions are:
 
-- `add_triple`, `remove_triple`, `update_triple`, and `reconcile_predicates` for bounded graph
-  changes;
-- `deny` for a bounded refusal returned to the rule caller.
+- `remove_triple`, `update_triple`, and `reconcile_predicates` for bounded graph changes
+  (`add_triple` is refused at boot; `remove_triple` discards any authored `object` and binds as
+  `reconcile_predicates` with an empty desired set).
+
+Wall-clock `deadline`/`on_deadline` triggers and `type: "cron"` rules are refused in untrusted world
+mechanics packs under reactive pacing.
 
 Every executable action is bounded. Omitting `max_iterations` uses the upstream default of 3; an
 explicit value must be from 1 through 4. Zero is unlimited upstream and is refused. The bound is on
@@ -130,14 +135,15 @@ Every `reconcile_predicates` action names its case-sensitive `projection_contrac
 contract inventory before graph materialization. A predicate outside that declared group, or inside
 a protected engine namespace, fails startup rather than widening the group's authority.
 
-Boot narrows primary and related entity patterns to the selected `org`, `world_ns`, and template.
-Conditions may inspect world facts, but not turn, sealed campaign, protected player, secret truth,
-or lifecycle-managed engine state.
+Boot narrows primary and related six-position entity patterns to the selected `org`, `platform`, and
+`world_ns`. Conditions may inspect world facts, but not turn, sealed campaign, protected player,
+secret truth, or lifecycle-managed engine state.
 
-Packages cannot `publish`, dispatch an agent/persona, `approve`, write arbitrary KV, or transition,
-complete, or fail a lifecycle. Unknown action types fail closed. Graph integration is enabled only
-when the selected mechanics actually contain a graph-mutating action; non-graph selections,
-including bounded `deny`-only packs, retain the baseline processor configuration.
+Packages cannot `publish`, dispatch an agent/persona (`publish_agent`), `approve`, `deny`, write
+arbitrary KV (`update_kv`), or transition, complete, or fail a lifecycle (`lifecycle_*`). Unknown or
+retired action types fail closed. Graph integration is enabled only when the selected mechanics
+actually contain a graph-mutating action; non-graph selections retain the baseline processor
+configuration.
 
 ## Locations, scenes, and geometry
 
@@ -205,9 +211,8 @@ world and never switches its experience.
 
 ## Deployment boundary
 
-`world_ns` isolates entity IDs, but selected persona records are written to the broker-global
-`PERSONAS` bucket under stable persona IDs. Consequently the supported MVP deployment is one active
-experience/world per broker and process. Run separate brokers/stacks for concurrently active worlds
-that need different voices. Sequential boots may replace the global records, which is why the
-two-experience acceptance proof is deliberately serial and does not claim concurrent voice
+`world_ns` isolates both ADR-102 entity IDs and selected persona voice fragments, which are stored
+in a world-scoped NATS KV bucket (`PERSONAS_<world_ns>`). The supported MVP deployment remains one
+active experience/world per process and broker, because SemEngine's vocabulary registries are
+process-global. Run separate brokers/stacks for concurrently active worlds that require full process
 isolation.

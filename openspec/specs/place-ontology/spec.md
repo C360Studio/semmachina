@@ -50,7 +50,7 @@ out-of-range value SHALL fail package validation. Locations without geometry SHA
 
 #### Scenario: Authored point geometry survives import
 - **WHEN** a location declares an in-range latitude/longitude pair
-- **THEN** both canonical predicates materialize unchanged and are available to SemStreams spatial
+- **THEN** both canonical predicates materialize unchanged and are available to `SemEngine` spatial
   indexing without a SemMachina alias
 
 #### Scenario: Topology does not require coordinates

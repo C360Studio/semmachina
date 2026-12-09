@@ -1,26 +1,26 @@
 # SemMachina
 
 A fiction-first AI RPG built framework-native on
-[SemStreams](https://github.com/C360Studio/semstreams).
+[SemEngine](https://github.com/C360Studio/semengine).
 
-Narrative positioning dictates mechanics (PbtA-style); SemStreams is the
+Narrative positioning dictates mechanics (PbtA-style); SemEngine is the
 connective tissue between the LLM storyteller and authoritative game state. The
 world has a truth independent of any story told about it — narrative drift
 becomes detectable and correctable because narration can be diffed against the
 graph. Secondary product: the chronicler/writer loop — a running prose
 collection during play, replayable into long-form manuscript.
 
-**Status:** Stage 3, the template/place proof, and the minimal creator surface are complete and
-archived. The repository currently targets SemStreams `v1.0.0-beta.160` and contains a bootable
-turn-loop engine, durable world import and restart gates, mystery and companion proofs, and one
-immutable world package that can select different bounded voice and mechanics overlays while engine
-sequencing remains fixed. The creator surface adds a one-world, one-player SvelteKit session over
-the existing player and graph contracts.
+**Status:** Stage 3, the template/place proof, the minimal creator surface, and the SemEngine
+substrate cutover are complete. The repository targets SemEngine `v0.1.0-alpha.15` on NATS `2.15.3`
+and contains a bootable turn-loop engine, durable world import and restart gates, mystery and
+companion proofs, and one immutable world package that can select different bounded voice and
+mechanics overlays while engine sequencing remains fixed. The creator surface adds a one-world,
+one-player SvelteKit session over the existing player and strict GraphQL contracts.
 
-The MVP deployment boundary is one active world and experience per process/broker. Persona records
-live in the broker-global `PERSONAS` bucket, so two concurrently active worlds with different voices
-must use separate brokers/stacks; a different `world_ns` isolates graph identity but not persona
-voice.
+The MVP deployment boundary is one active world and experience per process/broker. World-authored
+persona fragments live in world-scoped NATS KV buckets (`PERSONAS_<world_ns>`), isolating voice
+fragments per world namespace while keeping the supported MVP deployment at one active world per
+process/broker.
 
 ## Start here
 
@@ -31,13 +31,13 @@ voice.
 | [`World authoring guide`](docs/guides/world-authoring.md) | Packages, overlays, places, rules, and migration |
 | [`Testing guide`](docs/guides/testing.md) | Test tiers, harness rules, anti-omission gates, and commands |
 | [`Gemini smoke runbook`](docs/runbooks/bellweather-gemini-smoke.md) | Operator-only paid smoke |
-| [`Beta.160 migration`](docs/runbooks/semstreams-beta160-migration.md) | Cutover and rollback checklist |
+| [`SemEngine cutover`](docs/runbooks/semengine-cutover.md) | Greenfield deployment and verification checklist |
 | [`openspec/project.md`](openspec/project.md) | Purpose, product boundary (game repo vs engine asks), conventions |
 | [`CLAUDE.md`](CLAUDE.md) | Working context for AI-assisted development |
 
 ## Try the Bellweather creator surface
 
-This is a local presenter demo of the actual Go, SvelteKit, NATS, SemStreams, and GraphQL stack. It
+This is a local presenter demo of the actual Go, SvelteKit, NATS `2.15.3`, SemEngine, and GraphQL stack. It
 starts one Bellweather world for one player. The browser opens headed, signs in with a fresh
 ephemeral creator credential, waits for the world and action controls, and then hands control to
 you; it does not submit an action during bootstrap.

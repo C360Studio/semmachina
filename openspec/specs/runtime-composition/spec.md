@@ -1,23 +1,26 @@
 # runtime-composition Specification
 
 ## Purpose
-TBD - created by archiving change semstreams-beta160-migration. Update Purpose after archive.
+Defines SemMachina's runtime composition on `SemEngine v0.1.0-alpha.15` and NATS `2.15.3`: initial
+fresh-storage verification and durable restarts, activation barriers, exact port/readiness/storage
+resolution, case lifecycle binding, owned bounded persona execution, world-scoped persona storage,
+and strict read-surface GraphQL composition.
 ## Requirements
-### Requirement: Beta.160 adoption uses isolated fresh storage
-SemMachina SHALL start beta.160 only against newly provisioned NATS storage whose identity is
-recorded independently from the beta.159 deployment. The beta.159 application and storage SHALL
-remain one untouched rollback unit. Discovery of retained state on the intended beta.160 storage
-SHALL stop adoption without deleting, reseeding, or interpreting that state.
+### Requirement: SemEngine adoption uses isolated fresh storage
+For initial greenfield deployment, SemMachina SHALL verify the intended NATS `2.15.3` storage is
+fresh. If it contains unexpected state, startup SHALL stop before materialization and preserve it
+for investigation. Restart an existing deployment against its own recorded storage.
 
-#### Scenario: Retained state blocks adoption
-- **WHEN** the beta.160 preflight discovers retained deployed state on its intended NATS storage
-- **THEN** startup stops before materialization, and the operator opens a separate owner-reviewed
-  migration or recovery design instead of wiping or converting the state
+#### Scenario: Unexpected state blocks initial greenfield deployment
+- **WHEN** initial deployment preflight discovers unexpected state on the intended NATS `2.15.3`
+  storage
+- **THEN** startup stops before materialization and preserves the storage for investigation without
+  deleting, reseeding, or interpreting it
 
-#### Scenario: Rollback preserves release boundaries
-- **WHEN** the green beta.160 stack fails before or after traffic moves
-- **THEN** rollback stops the green stack and selects the complete beta.159 application and its
-  original storage without opening beta.160-created state
+#### Scenario: Existing deployment restarts against its own recorded storage
+- **WHEN** an existing `SemEngine` deployment restarts after shutdown or a crash
+- **THEN** it restarts against its own recorded NATS `2.15.3` storage so durable world and turn
+  state recover in place
 
 ### Requirement: Activation barriers use registered upstream component managers
 The composition root SHALL validate the combined manifest once with `composition.Validate` and

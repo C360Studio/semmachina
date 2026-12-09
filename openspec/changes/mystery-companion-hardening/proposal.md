@@ -25,7 +25,7 @@ without local substrate workarounds.
 - Reset a companion hint ladder once per newly committed companion knowledge grant using
   `SemEngine`'s revision-fenced conditional mutation (formerly SemStreams #851).
 - Guarantee at most one initial companion provider call across process crashes using durable
-  dispatch identity and idempotent publication (formerly SemStreams #807) in the `SemEngine`
+  dispatch identity and idempotent publication (formerly SemStreams #807) in `SemMachina`'s
   persona layer.
 
 ## Capabilities

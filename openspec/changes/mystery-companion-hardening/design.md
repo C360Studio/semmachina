@@ -2,11 +2,12 @@
 
 ## Context
 
-The archived acceptance intentionally stops at the guarantees the current SemStreams release can
-support. Package validation, import classification, world-rule checks, and effect gates protect
-canonical truth locally. Hint progression is deterministic and bounded. Sequential companion
-redelivery converges on one logical task and resolution. The remaining guarantees cross substrate
-atomicity or revision boundaries and therefore stay blocked upstream.
+The archived acceptance intentionally stops at the guarantees the pinned `SemEngine` substrate
+and current `SemMachina` persona runner support. Package validation, import classification,
+world-rule checks, and effect gates protect canonical truth locally. Hint progression is
+deterministic and bounded. Sequential companion redelivery converges on one logical task and
+resolution. The remaining guarantees cross substrate atomicity, revision, or durable dispatch
+fencing boundaries and therefore stay tracked here.
 
 ## Goals / Non-Goals
 
@@ -49,13 +50,13 @@ request publication, response processing, and resolution commit.
 
 - Upstream APIs may differ from the issue sketches; update this design before implementation if
   their released contracts change the authority boundary.
-- A dependency bump may affect unrelated SemStreams integration; run the complete repository gate.
+- A substrate dependency bump may affect unrelated `SemEngine` integration; run the complete repository gate.
 - Provider-side behavior beyond an idempotently published request remains outside SemMachina's
   authority unless the provider offers and honors its own idempotency contract.
 
 ## Migration Plan
 
-1. Wait for each linked issue to close in a released SemStreams tag and update the pinned module.
+1. Wait for each linked substrate capability (`#818`, `#851`) to ship in a released `SemEngine` tag and wire durable dispatch fencing (`#807`) in `SemMachina`'s persona layer.
 2. Add failing domain and integration tests against the released primitive.
 3. Implement the smallest SemMachina wiring at the existing component boundary.
 4. Run architecture, code, security, race, deterministic E2E, lint, build, and strict spec gates.
