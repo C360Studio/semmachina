@@ -14,12 +14,13 @@ extra backend, protocol, or projection authority.
 
 #### Scenario: /play renders fiction-first player framing without creator controls
 - **WHEN** a player opens `/play` and signs in
-- **THEN** the sign-in screen and session header show player-first framing without creator labels or
-  Fiction/Crunch toggles, and terminal resolution cards default their mechanics disclosure closed
+- **THEN** the sign-in screen (`World sign-in`) and session header show player-first framing
+  without creator labels or Fiction/Crunch toggles, and terminal resolution cards default their
+  mechanics disclosure closed
 
 #### Scenario: /creator toggles presentation locally without extra authority or traffic
 - **WHEN** a creator opens `/creator`, signs in, receives a terminal resolution, and toggles between
-  Fiction and Crunch presentation controls
+  Fiction and Crunch presentation controls in the creator header
 - **THEN** the mechanics disclosure expands in Crunch mode and collapses in Fiction mode while the
   browser uses only the existing same-origin session endpoints and emits zero extra HTTP, GraphQL,
   or WebSocket requests on toggle
@@ -27,23 +28,27 @@ extra backend, protocol, or projection authority.
 ### Requirement: Authenticated sessions provide an explicit accessible Sign out control
 Every authenticated state of the shared session surface SHALL expose an accessible `Sign out`
 button wired to `LogoutRequested` and `POST /api/auth/logout`. Activating `Sign out` SHALL
-invalidate the server session, close the player WebSocket, return to an empty sign-in screen, and
-clear client draft text, turn history, and world state while ignoring stale in-flight world loads.
+immediately close the player WebSocket, return to an empty sign-in screen, clear client draft text,
+turn history, and world state (ignoring stale world loads), and dispatch `POST /api/auth/logout` so
+a `204` response revokes the server session.
 
-#### Scenario: Clicking Sign out invalidates server authority and clears client state
-- **WHEN** an authenticated participant on `/play` or `/creator` activates `Sign out`
-- **THEN** the surface dispatches `LogoutRequested`, sends `POST /api/auth/logout` with the session
-  CSRF token, closes the player WebSocket, returns to the sign-in screen with cleared draft text,
-  turn history, and world view, and subsequent `GET /api/world` requests with the prior session
-  return HTTP `401`
+#### Scenario: Clicking Sign out tears down client state and revokes the server session on 204
+- **WHEN** an authenticated participant on `/play` or `/creator` activates `Sign out` and
+  `POST /api/auth/logout` succeeds with HTTP `204`
+- **THEN** the surface immediately dispatches `LogoutRequested`, closes the player WebSocket,
+  returns to the sign-in screen with cleared draft text, turn history, and world view, and an
+  isolated client replaying the pre-logout session cookie against `GET /api/world` receives HTTP
+  `401`
 
 #### Scenario: Sign out remains available during world-load failure and protocol error
 - **WHEN** an authenticated session enters world-projection failure or authenticated `protocol_error`
-- **THEN** the `Sign out` control remains enabled in the session header and activating it still
-  terminates the session and returns to the signed-out screen
+- **THEN** the `Sign out` button remains enabled in the session header and activating it
+  immediately returns to the signed-out screen and dispatches `LogoutRequested`
 
-#### Scenario: Re-signing in after Sign out reloads world projection cleanly without prior history
-- **WHEN** a participant signs out (including while a world load is in flight or after completing
-  turns) and signs in again
-- **THEN** any stale world load from the prior session is ignored, world projection loads freshly
-  for the new session, and no prior turn history or draft text appears
+#### Scenario: Re-signing in after Sign out ignores stale world loads and clears prior history
+- **WHEN** a participant signs out while a world load is in flight (or after completing turns),
+  signs in again, and the prior session's world load settles while the new session's world load is
+  still pending
+- **THEN** the stale world load from the prior authentication generation does not overwrite world
+  state, error state, or loading status, the new session loads world projection freshly, and no
+  prior turn history or draft text appears
