@@ -20,6 +20,14 @@ type caseEdge struct {
 	to   vocabulary.CasePhase
 }
 
+// caseEdges declares the four legal case lifecycle transitions.
+//
+// There is deliberately NO edge out of CasePhaseAccusation on an incorrect
+// accusation (openspec/specs/mystery-case/spec.md: "A wrong accusation SHALL
+// remain in `accusation`, and a correct accusation SHALL enter terminal
+// `denouement`"). Staying in `accusation` lets the player continue
+// investigating or submit a corrected accusation without revealing partial
+// dimensions, until a correct accusation unlocks `denouement`.
 var caseEdges = []caseEdge{
 	{"case-body-observed-enters-discovery", vocabulary.CaseEventBodyObserved, vocabulary.CasePhaseColdOpen, vocabulary.CasePhaseDiscovery},
 	{"case-investigation-started-enters-investigation", vocabulary.CaseEventInvestigationStarted, vocabulary.CasePhaseDiscovery, vocabulary.CasePhaseInvestigation},

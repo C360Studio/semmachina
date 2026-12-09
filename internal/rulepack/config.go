@@ -34,7 +34,12 @@ func ProcessorConfig() (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	stallDefinitions, err := StallDeadlineDefinitions()
+	if err != nil {
+		return nil, err
+	}
 	definitions = append(definitions, caseDefinitions...)
+	definitions = append(definitions, stallDefinitions...)
 
 	inlineRules := make([]json.RawMessage, 0, len(definitions))
 	for _, definition := range definitions {
@@ -67,6 +72,13 @@ func ProcessorConfig() (json.RawMessage, error) {
 	outputs = append(outputs, stagePort("knowledge", SubjectKnowledge))
 	outputs = append(outputs, stagePort("accusation", SubjectAccusation))
 	outputs = append(outputs, stagePort("case-progress", SubjectCaseProgress))
+	for _, phase := range NonTerminalTurnPhases() {
+		subject, subjectErr := StallSubjectForPhase(phase)
+		if subjectErr != nil {
+			return nil, subjectErr
+		}
+		outputs = append(outputs, stagePort("stalled-"+string(phase), subject))
+	}
 
 	doc := ProcessorConfigDoc{
 		PackID: PackID,

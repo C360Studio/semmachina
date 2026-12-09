@@ -77,6 +77,33 @@ type TurnState struct {
 	// closed reason code survivable: without somewhere for "which intent?" to
 	// live, the only place left for it is the reason itself.
 	DetailRef string `json:"detail_ref,omitempty"`
+
+	// Loop optionally carries the failing persona loop's structured identity,
+	// observed iteration count (including 0), and role per-spawn iteration cap
+	// (Spec.MaxIterations). Set only on PhaseFailed persona-loop endings.
+	Loop *TurnLoopFailure `json:"loop,omitempty"`
+}
+
+// TurnLoopFailure carries the structured graph facts for a failing persona loop.
+type TurnLoopFailure struct {
+	LoopID     string `json:"loop_id"`
+	Iterations int    `json:"iterations"`
+	Cap        int    `json:"cap"`
+}
+
+// Validate checks that the failing loop facts are bounded and structurally valid.
+func (l *TurnLoopFailure) Validate() error {
+	if len(l.LoopID) > MaxTripleObjectBytes {
+		return fmt.Errorf("loop_id is %d bytes, exceeding the %d-byte triple-object budget",
+			len(l.LoopID), MaxTripleObjectBytes)
+	}
+	if l.Iterations < 0 {
+		return fmt.Errorf("loop iterations %d must be non-negative", l.Iterations)
+	}
+	if l.Cap < 1 {
+		return fmt.Errorf("loop cap %d must be positive", l.Cap)
+	}
+	return nil
 }
 
 // Schema implements message.Payload.
@@ -128,6 +155,11 @@ func (s *TurnState) Validate() error {
 		if _, err := vocabulary.ParseFailureReason(string(s.Reason)); err != nil {
 			return err
 		}
+		if s.Loop != nil {
+			if err := s.Loop.Validate(); err != nil {
+				return err
+			}
+		}
 	} else {
 		if s.Reason != "" {
 			return fmt.Errorf("phase %q carries failure reason %q; only a failed turn has a reason",
@@ -137,6 +169,11 @@ func (s *TurnState) Validate() error {
 			return fmt.Errorf(
 				"phase %q carries a failure detail reference; %s explains a failure and a turn that did not "+
 					"fail has none", s.Phase, vocabulary.TurnFailureRef)
+		}
+		if s.Loop != nil {
+			return fmt.Errorf(
+				"phase %q carries persona loop failure facts; only a failed turn records failing loop facts",
+				s.Phase)
 		}
 	}
 	return nil
@@ -185,15 +222,35 @@ func (s *TurnState) Triples(turnEntityID, source string, at time.Time) ([]messag
 			vocabulary.TurnPhaseCurrent: string(s.Phase),
 			vocabulary.TurnActionPlayer: s.PlayerID,
 			vocabulary.TurnActionScene:  s.SceneID,
+			vocabulary.TurnTimeStarted:  at.UTC().Format(time.RFC3339Nano),
 		}
 		projection.refPredicate = vocabulary.TurnActionRef
 		projection.refName = "action ref"
 		projection.ref = s.ActionRef
+	case vocabulary.PhaseComplete:
+		projection.registered = vocabulary.TurnCompletePredicates()
+		projection.objects = map[vocabulary.Predicate]any{
+			vocabulary.TurnPhaseCurrent: string(s.Phase),
+			vocabulary.TurnTimeEnded:    at.UTC().Format(time.RFC3339Nano),
+		}
+		projection.refless = true
 	case vocabulary.PhaseFailed:
-		projection.registered = vocabulary.TurnFailurePredicates()
 		projection.objects = map[vocabulary.Predicate]any{
 			vocabulary.TurnPhaseCurrent:  string(s.Phase),
 			vocabulary.TurnFailureReason: string(s.Reason),
+			vocabulary.TurnTimeEnded:     at.UTC().Format(time.RFC3339Nano),
+		}
+		if s.Loop != nil {
+			if s.Loop.LoopID != "" {
+				projection.registered = vocabulary.TurnFailureLoopPredicates()
+				projection.objects[vocabulary.TurnLoopID] = s.Loop.LoopID
+			} else {
+				projection.registered = vocabulary.TurnFailureLoopNoIDPredicates()
+			}
+			projection.objects[vocabulary.TurnLoopIterations] = s.Loop.Iterations
+			projection.objects[vocabulary.TurnLoopCap] = s.Loop.Cap
+		} else {
+			projection.registered = vocabulary.TurnFailurePredicates()
 		}
 		if s.DetailRef == "" {
 			projection.refless = true

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/c360studio/semmachina/internal/epistemic"
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
+	"github.com/c360studio/semmachina/internal/projectioncontract"
 	"github.com/c360studio/semmachina/internal/rulepack"
 	"github.com/c360studio/semmachina/internal/turn"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -335,5 +337,156 @@ func TestConsumerStartBindsSeparateAccusationDurableOnTurnStages(t *testing.T) {
 		durable.cfg.ConsumerName != rulepack.AccusationConsumerName ||
 		durable.cfg.FilterSubject != rulepack.SubjectAccusation || durable.cfg.DeliverPolicy != "all" {
 		t.Fatalf("consumer config = %+v", durable.cfg)
+	}
+}
+
+type keyedPreflightLoader struct {
+	caseGraph  *caseLifecycleGraph
+	preflights map[string]Preflight
+}
+
+func (l *keyedPreflightLoader) Load(_ context.Context, turnEntityID string) (Preflight, error) {
+	pf, ok := l.preflights[turnEntityID]
+	if !ok {
+		return Preflight{}, fmt.Errorf("unexpected turn entity %s", turnEntityID)
+	}
+	pf.CasePhase = l.caseGraph.phase
+	return pf, nil
+}
+
+// caseLifecycleGraph backs caseflow.NewRecorder and applies caseflow.Workflow()'s
+// declared transition table when a CaseLifecycleReceipt lands.
+type caseLifecycleGraph struct {
+	caseID   string
+	phase    vocabulary.CasePhase
+	receipts [][]message.Triple
+}
+
+func (g *caseLifecycleGraph) GetEntity(_ context.Context, id string) (*graph.EntityState, error) {
+	if id != g.caseID {
+		return nil, graphio.ErrEntityNotFound
+	}
+	return &graph.EntityState{
+		ID: g.caseID,
+		Triples: []message.Triple{{
+			Subject:   g.caseID,
+			Predicate: vocabulary.CaseLifecyclePhase.String(),
+			Object:    string(g.phase),
+		}},
+	}, nil
+}
+
+func (g *caseLifecycleGraph) Reconcile(
+	_ context.Context, target projectioncontract.Target, id string, triples []message.Triple,
+) (*graph.EntityState, error) {
+	if target != projectioncontract.CaseLifecycleReceipt || id != g.caseID {
+		return nil, fmt.Errorf("unexpected reconcile %v on %s", target, id)
+	}
+	g.receipts = append(g.receipts, append([]message.Triple(nil), triples...))
+	var from, to string
+	for _, tr := range triples {
+		switch tr.Predicate {
+		case vocabulary.CaseLifecycleFromPhase.String():
+			from, _ = tr.Object.(string)
+		case vocabulary.CaseLifecycleToPhase.String():
+			to, _ = tr.Object.(string)
+		}
+	}
+	allowed := caseflow.Workflow().Transitions[from]
+	if !slices.Contains(allowed, to) {
+		return nil, fmt.Errorf("workflow %s forbids transition %q -> %q", caseflow.WorkflowName, from, to)
+	}
+	if from == string(g.phase) {
+		g.phase = vocabulary.CasePhase(to)
+	}
+	return g.GetEntity(context.Background(), id)
+}
+
+func turnTrigger(t *testing.T, turnEntityID string) []byte {
+	t.Helper()
+	wire, err := json.Marshal(map[string]any{
+		"entity_id": turnEntityID, "subject": rulepack.SubjectAccusation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
+}
+
+// spec: mystery-case / Case lifecycle owns visible progression
+// spec: mystery-case / Accusation verification is deterministic and non-revealing
+func TestConsumerTwoSuccessiveAccusations_WrongStaysInAccusationAndCorrectReachesDenouement(t *testing.T) {
+	const (
+		turn1Entity = "c360.semmachina.bellweather.campaign.turn.turn-action-1"
+		turn2Entity = "c360.semmachina.bellweather.campaign.turn.turn-action-2"
+	)
+	wrongCulprit := "c360.semmachina.bellweather.world.character.suspect-wrong"
+	caseGraph := &caseLifecycleGraph{caseID: consumerCase, phase: vocabulary.CasePhaseAccusation}
+	lifecycleRecorder, err := caseflow.NewRecorder(caseGraph)
+	if err != nil {
+		t.Fatalf("caseflow.NewRecorder: %v", err)
+	}
+
+	firstDecision := consumerDecision(wrongCulprit)
+	secondDecision := &payload.CaseDecision{
+		TurnID: "turn-action-2", ActionID: "action-2", CaseID: consumerCase, ActorID: consumerActor,
+		Kind: payload.CaseDecisionAccuse, CulpritRef: consumerCulprit, MethodRef: consumerMethod, MotiveRef: consumerMotive,
+		TargetRefs: []string{}, RevealRefs: []string{},
+	}
+	secondDecision.DecisionID = payload.CaseDecisionID(
+		secondDecision.TurnID, secondDecision.ActionID, secondDecision.CaseID, secondDecision.ActorID)
+
+	solution := epistemic.Solution{Culprit: consumerCulprit, Method: consumerMethod, Motive: consumerMotive}
+	loader := &keyedPreflightLoader{
+		caseGraph: caseGraph,
+		preflights: map[string]Preflight{
+			turn1Entity: {
+				TurnEntityID: turn1Entity, TurnID: firstDecision.TurnID, Applicable: true, CaseID: consumerCase,
+				Decision: firstDecision, Solution: solution,
+			},
+			turn2Entity: {
+				TurnEntityID: turn2Entity, TurnID: secondDecision.TurnID, Applicable: true, CaseID: consumerCase,
+				Decision: secondDecision, Solution: solution,
+			},
+		},
+	}
+	committer := &captureCommitter{}
+	failer := &captureFailer{}
+	consumer := &Consumer{loader: loader, committer: committer, lifecycle: lifecycleRecorder, failer: failer}
+
+	// First accusation (distinct turn 1): wrong culprit -> non-revealing incorrect outcome,
+	// no lifecycle receipt recorded, and case remains in accusation (no backward transition).
+	if err := consumer.Handle(t.Context(), turnTrigger(t, turn1Entity)); err != nil {
+		t.Fatalf("first (wrong) Handle: %v", err)
+	}
+	if len(failer.reasons) != 0 {
+		t.Fatalf("wrong accusation unexpectedly failed turn: %v", failer.reasons)
+	}
+	if len(committer.results) != 1 || committer.results[0].Outcome != payload.AccusationIncorrect {
+		t.Fatalf("first result = %+v, want single incorrect result", committer.results)
+	}
+	if len(caseGraph.receipts) != 0 {
+		t.Fatalf("wrong accusation recorded unexpected lifecycle receipts: %+v", caseGraph.receipts)
+	}
+	if caseGraph.phase != vocabulary.CasePhaseAccusation {
+		t.Fatalf("case phase after wrong accusation = %q, want %q", caseGraph.phase, vocabulary.CasePhaseAccusation)
+	}
+	if got := caseflow.Workflow().Transitions[string(vocabulary.CasePhaseAccusation)]; !slices.Equal(got, []string{string(vocabulary.CasePhaseDenouement)}) {
+		t.Fatalf("accusation outgoing transitions = %v, want only [denouement]", got)
+	}
+
+	// Second accusation (distinct turn 2) against the same case still in accusation:
+	// correct solution -> records accusation-correct receipt and advances case to denouement.
+	if err := consumer.Handle(t.Context(), turnTrigger(t, turn2Entity)); err != nil {
+		t.Fatalf("second (correct) Handle: %v", err)
+	}
+	if len(committer.results) != 2 || committer.results[1].Outcome != payload.AccusationCorrect {
+		t.Fatalf("second result = %+v, want correct outcome", committer.results)
+	}
+	if len(caseGraph.receipts) != 1 {
+		t.Fatalf("expected 1 lifecycle receipt after correct accusation, got %d", len(caseGraph.receipts))
+	}
+	if caseGraph.phase != vocabulary.CasePhaseDenouement {
+		t.Fatalf("case phase after correct accusation = %q, want %q", caseGraph.phase, vocabulary.CasePhaseDenouement)
 	}
 }

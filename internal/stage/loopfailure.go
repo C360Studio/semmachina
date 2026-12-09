@@ -50,6 +50,9 @@ const (
 	// DefaultFailureHeartbeat resets the ack clock while the watcher is
 	// working.
 	DefaultFailureHeartbeat = 10 * time.Second
+	// DefaultFailureMaxDeliver caps total broker deliveries for one loop-failure
+	// message so an unhandled permanent failure cannot redeliver indefinitely.
+	DefaultFailureMaxDeliver = 10
 	// failureCatchUpPoll is the broker-state polling cadence used only during
 	// boot. Completion is authoritative consumer state, not elapsed time.
 	failureCatchUpPoll = 10 * time.Millisecond
@@ -278,9 +281,9 @@ func NewLoopFailureWatcher(
 // turn recorder DECLINES a terminal turn, so a replayed failure for a turn that
 // has since ended writes nothing.
 //
-// MaxDeliver is unlimited for the reason intake's is: a transport failure must
-// not silently drop the one message that ends a turn a player is waiting on, and
-// the Nth attempt is not a better moment to give up than the first.
+// MaxDeliver is capped at DefaultFailureMaxDeliver (10 total deliveries),
+// including when rebinding a pre-existing durable via CreateOrUpdateConsumer,
+// so an unclassified permanent failure cannot spin forever on AGENT.
 func (w *LoopFailureWatcher) ConsumerConfig() natsclient.StreamConsumerConfig {
 	return natsclient.StreamConsumerConfig{
 		StreamName:    TaskStream,
@@ -288,7 +291,7 @@ func (w *LoopFailureWatcher) ConsumerConfig() natsclient.StreamConsumerConfig {
 		FilterSubject: w.subject,
 		DeliverPolicy: "all",
 		AckPolicy:     "explicit",
-		MaxDeliver:    0,
+		MaxDeliver:    DefaultFailureMaxDeliver,
 		AckWait:       w.ackWait,
 	}
 }

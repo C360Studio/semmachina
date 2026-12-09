@@ -14,6 +14,7 @@ import (
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/pkg/projection"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -78,8 +79,9 @@ func (j *journal) add(entry string) { j.entries = append(j.entries, entry) }
 // every property that depends on the real lanes is proven against real
 // graph-ingest in turn_integration_test.go instead.
 type fakeStore struct {
-	entities map[string]*graph.EntityState
-	journal  *journal
+	entities  map[string]*graph.EntityState
+	revisions map[string]uint64
+	journal   *journal
 
 	createErr error
 	getErr    error
@@ -104,6 +106,7 @@ func (s *fakeStore) mergesInto(entityID string) int { return s.mergesBySubject[e
 func newFakeStore() *fakeStore {
 	store := &fakeStore{
 		entities:        map[string]*graph.EntityState{},
+		revisions:       map[string]uint64{},
 		journal:         &journal{},
 		mergesBySubject: map[string]int{},
 	}
@@ -118,6 +121,7 @@ func newFakeStore() *fakeStore {
 			Timestamp: testTime,
 		}},
 	}
+	store.revisions[testPlayerID] = 1
 	return store
 }
 
@@ -135,7 +139,8 @@ func (s *fakeStore) CreateEntity(_ context.Context, contract string, entity *gra
 	}
 	stored := clone(entity)
 	s.entities[entity.ID] = stored
-	return graphio.CreateResult{Entity: clone(stored), Revision: uint64(s.creates)}, nil
+	s.revisions[entity.ID] = 1
+	return graphio.CreateResult{Entity: clone(stored), Revision: 1}, nil
 }
 
 func (s *fakeStore) GetEntity(_ context.Context, id string) (*graph.EntityState, error) {
@@ -149,10 +154,33 @@ func (s *fakeStore) GetEntity(_ context.Context, id string) (*graph.EntityState,
 	return clone(stored), nil
 }
 
+func (s *fakeStore) GetEntityExact(ctx context.Context, id string) (*graph.EntityState, uint64, error) {
+	stored, err := s.GetEntity(ctx, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	rev := s.revisions[id]
+	if rev == 0 {
+		rev = 1
+		s.revisions[id] = rev
+	}
+	return stored, rev, nil
+}
+
 func (s *fakeStore) Reconcile(
+	ctx context.Context,
+	target projectioncontract.Target,
+	entityID string,
+	triples []message.Triple,
+) (*graph.EntityState, error) {
+	return s.ReconcileAt(ctx, target, entityID, 0, triples)
+}
+
+func (s *fakeStore) ReconcileAt(
 	_ context.Context,
 	target projectioncontract.Target,
 	entityID string,
+	expectedRevision uint64,
 	triples []message.Triple,
 ) (*graph.EntityState, error) {
 	s.merges++
@@ -168,16 +196,22 @@ func (s *fakeStore) Reconcile(
 	if !ok {
 		return nil, fmt.Errorf("merge into %s: %w", entityID, graphio.ErrEntityNotFound)
 	}
+	currentRev := s.revisions[entityID]
+	if currentRev == 0 {
+		currentRev = 1
+	}
+	if expectedRevision != 0 && expectedRevision != currentRev {
+		return nil, &projection.MutationError{
+			Operation: projection.MutationOperationReconcile,
+			Kind:      projection.MutationRevisionConflict,
+			Err:       fmt.Errorf("stale revision %d != %d", expectedRevision, currentRev),
+		}
+	}
 	for _, triple := range triples {
 		if triple.Subject != entityID {
 			return nil, fmt.Errorf("triple %q targets %q, not %q", triple.Predicate, triple.Subject, entityID)
 		}
 		// EVERY prior value of the predicate is dropped, not just the first.
-		// Measured against real graph-ingest, not assumed: a merge onto an
-		// entity already holding two values of one predicate leaves ONE (see
-		// TestIntegration_AMergeConvergesAPredicateThatAlreadyHoldsTwoValues).
-		// A fake that replaced only the first would keep the stale value and
-		// make an append anomaly look permanent to every unit test.
 		kept := stored.Triples[:0]
 		for _, existing := range stored.Triples {
 			if existing.Predicate != triple.Predicate {
@@ -186,6 +220,7 @@ func (s *fakeStore) Reconcile(
 		}
 		stored.Triples = append(kept, triple)
 	}
+	s.revisions[entityID] = currentRev + 1
 	return clone(stored), nil
 }
 
@@ -215,9 +250,19 @@ func clone(entity *graph.EntityState) *graph.EntityState {
 type appendingStore struct{ *fakeStore }
 
 func (s *appendingStore) Reconcile(
+	ctx context.Context,
+	target projectioncontract.Target,
+	entityID string,
+	triples []message.Triple,
+) (*graph.EntityState, error) {
+	return s.ReconcileAt(ctx, target, entityID, 0, triples)
+}
+
+func (s *appendingStore) ReconcileAt(
 	_ context.Context,
 	_ projectioncontract.Target,
 	entityID string,
+	_ uint64,
 	triples []message.Triple,
 ) (*graph.EntityState, error) {
 	s.merges++
@@ -228,6 +273,7 @@ func (s *appendingStore) Reconcile(
 		return nil, fmt.Errorf("merge into %s: %w", entityID, graphio.ErrEntityNotFound)
 	}
 	stored.Triples = append(stored.Triples, triples...)
+	s.revisions[entityID]++
 	return clone(stored), nil
 }
 

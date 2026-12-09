@@ -710,7 +710,7 @@ func TestBootstrapReplay_PublishesForATurnWrittenWhileItWasDown(t *testing.T) {
 	// live and the boot has nothing left to replay.
 	world.stopRules()
 	time.Sleep(500 * time.Millisecond)
-	record := &payload.TurnResume{TurnID: turnID, Attempts: 1}
+	record := &payload.TurnResume{TurnID: turnID, Attempts: 1, Cap: 2}
 	triples, err := record.Triples(entityID, "test", time.Now().UTC())
 	if err != nil {
 		t.Fatalf("triples: %v", err)

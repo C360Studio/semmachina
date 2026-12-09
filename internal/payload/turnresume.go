@@ -44,6 +44,31 @@ func ResumeAttemptsFromTriples(triples []message.Triple) (int, error) {
 	return attempts, nil
 }
 
+// ResumeAttemptTimestampFromTriples returns the UTC timestamp stamped on the
+// single-valued turn.resume.attempts triple, if present. Live stall recovery
+// uses it to enforce at most one attempt or artifact sighting per scheduled
+// revisit without introducing a separate predicate.
+func ResumeAttemptTimestampFromTriples(triples []message.Triple) (time.Time, bool, error) {
+	var found []time.Time
+	for _, triple := range triples {
+		if triple.Predicate == vocabulary.TurnResumeAttempts.String() {
+			found = append(found, triple.Timestamp)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return time.Time{}, false, nil
+	case 1:
+		if found[0].IsZero() {
+			return time.Time{}, false, fmt.Errorf("records zero timestamp for %s", vocabulary.TurnResumeAttempts)
+		}
+		return found[0].UTC(), true, nil
+	default:
+		return time.Time{}, false, fmt.Errorf("holds %d values for the single-valued %s",
+			len(found), vocabulary.TurnResumeAttempts)
+	}
+}
+
 func wholeInt(object any) (int, bool) {
 	switch value := object.(type) {
 	case int:
@@ -95,6 +120,9 @@ type TurnResume struct {
 	// a crash between the two spends an attempt rather than repeating one — the
 	// only direction of error a bound may tolerate.
 	Attempts int `json:"attempts"`
+	// Cap is the reconciler's active per-turn resume attempt cap, stored alongside
+	// Attempts so rules and queries can compare attempts against cap directly.
+	Cap int `json:"cap"`
 }
 
 // Schema implements message.Payload.
@@ -117,6 +145,10 @@ func (r *TurnResume) Validate() error {
 			"turn %s records %d resume attempts; the predicate is written only when an attempt is being made, "+
 				"so an absent count and a zero count would be two spellings of the same fact",
 			r.TurnID, r.Attempts)
+	}
+	if r.Cap < 1 {
+		return fmt.Errorf("turn %s records resume cap %d; the active resume cap must be positive",
+			r.TurnID, r.Cap)
 	}
 	return nil
 }
@@ -146,7 +178,10 @@ func (r *TurnResume) Triples(turnEntityID, source string, at time.Time) ([]messa
 		source:     source,
 		at:         at,
 		registered: vocabulary.TurnResumePredicates(),
-		objects:    map[vocabulary.Predicate]any{vocabulary.TurnResumeAttempts: r.Attempts},
+		objects: map[vocabulary.Predicate]any{
+			vocabulary.TurnResumeAttempts: r.Attempts,
+			vocabulary.TurnResumeCap:      r.Cap,
+		},
 		// No bulky half: the count IS the record, and the reason the turn needed
 		// rescuing is the phase it was parked in, which is already on the graph.
 		refless: true,

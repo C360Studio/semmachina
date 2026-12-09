@@ -15,12 +15,15 @@ integration	internal/egress/egress_integration_test.go
 integration	internal/gateway/gateway_integration_test.go
 integration	internal/graphio/store_integration_test.go
 integration	internal/ledger/ledger_integration_test.go
+integration	internal/ledger/maxdeliver_integration_test.go
 integration	internal/ledger/reconcile_integration_test.go
 integration	internal/persona/persona_integration_test.go
 integration	internal/persona/runner_integration_test.go
 integration	internal/playersocket/playersocket_integration_test.go
 recovery	internal/resume/pending_integration_test.go
+recovery	internal/resume/stall_integration_test.go
 integration	internal/scene/scene_integration_test.go
+pipeline	internal/stage/maxdeliver_integration_test.go
 pipeline	internal/stage/resume_integration_test.go
 pipeline	internal/stage/spawn_integration_test.go
 pipeline	internal/stage/stage_integration_test.go

@@ -1,6 +1,8 @@
 package content
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -197,4 +199,65 @@ func KeyFor(refPredicate vocabulary.Predicate, kind SubjectKind, subjectID strin
 		return "", fmt.Errorf("artifact key needs a %s id: %w", kind, err)
 	}
 	return strings.Join([]string{string(kind), subjectID, slot}, refSeparator), nil
+}
+
+// FailureDetailKeyFor derives an immutable content-addressed object key for one
+// candidate failure detail: turn/<turnID>/<sha256-hex>/failure.
+//
+// Distinct failure writers (persona failure, applier, knowledge, bootstrap
+// abandonment, live stall abandonment) may race to store an explanation before
+// their terminal graph write checks the turn's KVRevision fence. Keying by the
+// canonical JSON SHA-256 ensures a losing candidate never overwrites the
+// winning terminal explanation, while identical redeliveries converge on the
+// same key. Worst-case reference length (obj:// + 32-byte instance + / +
+// turn/ + 128-byte turnID + / + 64-byte hex + /failure = 245 bytes) fits
+// within payload.MaxTripleObjectBytes (256).
+func FailureDetailKeyFor(turnID string, canonicalJSON []byte) (string, error) {
+	slot, err := vocabulary.ArtifactSlot(vocabulary.TurnFailureRef)
+	if err != nil {
+		return "", err
+	}
+	if err := vocabulary.ValidateIDSegment(turnID); err != nil {
+		return "", fmt.Errorf("failure detail key needs a turn id: %w", err)
+	}
+	sum := sha256.Sum256(canonicalJSON)
+	return strings.Join([]string{
+		string(SubjectTurn), turnID, hex.EncodeToString(sum[:]), slot,
+	}, refSeparator), nil
+}
+
+// IsFailureDetailKeyForTurn reports whether key addresses a failure detail
+// belonging to turnID, accepting both legacy keys (turn/<turnID>/failure) and
+// content-addressed keys (turn/<turnID>/<64-lower-hex>/failure).
+func IsFailureDetailKeyForTurn(turnID, key string) bool {
+	if err := vocabulary.ValidateIDSegment(turnID); err != nil {
+		return false
+	}
+	slot, err := vocabulary.ArtifactSlot(vocabulary.TurnFailureRef)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(key, refSeparator)
+	switch len(parts) {
+	case 3:
+		return parts[0] == string(SubjectTurn) && parts[1] == turnID && parts[2] == slot
+	case 4:
+		return parts[0] == string(SubjectTurn) && parts[1] == turnID &&
+			isLowerSHA256Hex(parts[2]) && parts[3] == slot
+	default:
+		return false
+	}
+}
+
+func isLowerSHA256Hex(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }

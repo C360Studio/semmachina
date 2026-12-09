@@ -46,6 +46,7 @@ func TestTurnState_AcceptedRecordCarriesThePhasePlayerSceneAndActionReference(t 
 		vocabulary.TurnPhaseCurrent.String(): string(vocabulary.PhaseAccepted),
 		vocabulary.TurnActionPlayer.String(): testPlayerID,
 		vocabulary.TurnActionScene.String():  testSceneID,
+		vocabulary.TurnTimeStarted.String():  testTime.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
 		vocabulary.TurnActionRef.String():    testActionRef,
 	}
 	if len(triples) != len(want) {
@@ -85,7 +86,7 @@ func TestTurnState_AnAcceptedRecordWithNoActionReferenceIsRefused(t *testing.T) 
 func TestTurnState_OrdinaryTransitionWritesOnlyThePhase(t *testing.T) {
 	for _, phase := range []vocabulary.TurnPhase{
 		vocabulary.PhaseAdjudicating, vocabulary.PhaseResolving,
-		vocabulary.PhaseApplying, vocabulary.PhaseCompanion, vocabulary.PhaseNarrating, vocabulary.PhaseComplete,
+		vocabulary.PhaseApplying, vocabulary.PhaseCompanion, vocabulary.PhaseNarrating,
 	} {
 		t.Run(string(phase), func(t *testing.T) {
 			triples, err := phaseState(phase).Triples(testTurnEntity, "turn-recorder", testTime)
@@ -105,17 +106,36 @@ func TestTurnState_OrdinaryTransitionWritesOnlyThePhase(t *testing.T) {
 	}
 }
 
-// The phase and the reason land in ONE write. Two writes would leave a window in
-// which the turn is failed with nothing to explain it, or carries a reason while
-// still reporting itself as running.
+// spec: turn-sequencing / Turn timing, failing persona loop, and cap facts are graph predicates
+func TestTurnState_CompleteTransitionWritesPhaseAndEndTime(t *testing.T) {
+	triples, err := phaseState(vocabulary.PhaseComplete).Triples(testTurnEntity, "turn-recorder", testTime)
+	if err != nil {
+		t.Fatalf("Triples: %v", err)
+	}
+	want := map[string]any{
+		vocabulary.TurnPhaseCurrent.String(): string(vocabulary.PhaseComplete),
+		vocabulary.TurnTimeEnded.String():    testTime.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
+	}
+	if len(triples) != len(want) {
+		t.Fatalf("emitted %d triples, want %d: %+v", len(triples), len(want), triples)
+	}
+	for _, triple := range triples {
+		if want[triple.Predicate] != triple.Object {
+			t.Fatalf("%q = %v, want %v", triple.Predicate, triple.Object, want[triple.Predicate])
+		}
+	}
+}
+
+// The phase, reason, and end time land in ONE write.
+// spec: turn-sequencing / Turn timing, failing persona loop, and cap facts are graph predicates
 func TestTurnState_FailureWritesThePhaseAndTheReasonTogether(t *testing.T) {
 	triples, err := failedState(vocabulary.FailureEffectInvalid).
 		Triples(testTurnEntity, "turn-recorder", testTime)
 	if err != nil {
 		t.Fatalf("Triples: %v", err)
 	}
-	if len(triples) != 2 {
-		t.Fatalf("emitted %d triples, want the phase and the reason: %+v", len(triples), triples)
+	if len(triples) != 3 {
+		t.Fatalf("emitted %d triples, want phase, reason, and end time: %+v", len(triples), triples)
 	}
 
 	got := map[string]any{}
@@ -140,8 +160,8 @@ func TestTurnState_FailureDetailRidesAsAReference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Triples: %v", err)
 	}
-	if len(triples) != 3 {
-		t.Fatalf("emitted %d triples, want phase, reason, and the detail reference: %+v", len(triples), triples)
+	if len(triples) != 4 {
+		t.Fatalf("emitted %d triples, want phase, reason, end time, and detail reference: %+v", len(triples), triples)
 	}
 	last := triples[len(triples)-1]
 	if last.Predicate != vocabulary.TurnFailureRef.String() || last.Object != detail {

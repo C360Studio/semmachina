@@ -72,6 +72,48 @@ type fakeTurns struct {
 	merges  []merge
 	listErr error
 	mergeFn func(entityID string) error
+	exact   map[string]*graph.EntityState
+	revs    map[string]uint64
+}
+
+func (f *fakeTurns) GetEntityExact(_ context.Context, id string) (*graph.EntityState, uint64, error) {
+	if f.exact != nil {
+		if ent, ok := f.exact[id]; ok {
+			rev := f.revs[id]
+			if rev == 0 {
+				rev = 1
+			}
+			return ent.Clone(), rev, nil
+		}
+	}
+	return nil, 0, graphio.ErrEntityNotFound
+}
+
+func (f *fakeTurns) ReconcileAt(
+	ctx context.Context, target projectioncontract.Target, entityID string, expectedRevision uint64, triples []message.Triple,
+) (*graph.EntityState, error) {
+	if f.revs != nil && expectedRevision != 0 && f.revs[entityID] != 0 && f.revs[entityID] != expectedRevision {
+		return nil, errors.New("stale revision")
+	}
+	res, err := f.Reconcile(ctx, target, entityID, triples)
+	if err == nil && f.exact != nil {
+		if ent, ok := f.exact[entityID]; ok {
+			for _, tr := range triples {
+				kept := ent.Triples[:0]
+				for _, existing := range ent.Triples {
+					if existing.Predicate != tr.Predicate {
+						kept = append(kept, existing)
+					}
+				}
+				ent.Triples = append(kept, tr)
+			}
+			if f.revs == nil {
+				f.revs = map[string]uint64{}
+			}
+			f.revs[entityID]++
+		}
+	}
+	return res, err
 }
 
 func (f *fakeTurns) EntitiesWithPrefix(
@@ -151,8 +193,10 @@ type recordedFailure struct {
 }
 
 type fakeFailer struct {
-	failures []recordedFailure
-	err      error
+	failures  []recordedFailure
+	repairs   []string
+	err       error
+	repairErr error
 }
 
 func (f *fakeFailer) Fail(
@@ -166,6 +210,18 @@ func (f *fakeFailer) Fail(
 	return turn.Transition{
 		Previous: vocabulary.PhaseAdjudicating, Phase: vocabulary.PhaseFailed, Outcome: turn.OutcomeAdvanced,
 	}, nil
+}
+
+func (f *fakeFailer) FailAt(
+	ctx context.Context, turnID, turnEntityID string,
+	_ vocabulary.TurnPhase, _ uint64, reason vocabulary.FailureReason, detail content.Ref,
+) (turn.Transition, error) {
+	return f.Fail(ctx, turnID, turnEntityID, reason, detail)
+}
+
+func (f *fakeFailer) RepairResolvedPointer(_ context.Context, _, turnEntityID string) error {
+	f.repairs = append(f.repairs, turnEntityID)
+	return f.repairErr
 }
 
 type fakeDetails struct {

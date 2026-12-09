@@ -51,6 +51,16 @@ const SubjectAccusation = StageSubjectPrefix + "accusation"
 // SubjectCaseProgress requests deterministic case lifecycle receipt handling.
 const SubjectCaseProgress = StageSubjectPrefix + "case-progress"
 
+// SubjectStalledPrefix is the subject prefix for per-phase operational stalled-turn
+// deadline triggers published onto TURN_STAGES.
+const SubjectStalledPrefix = StageSubjectPrefix + "stalled."
+
+// SubjectStalledFilter captures every per-phase stalled-turn deadline trigger.
+const SubjectStalledFilter = SubjectStalledPrefix + "*"
+
+// StallConsumerName is the durable consumer name bound by the live stalled-turn watcher.
+const StallConsumerName = "semmachina-turn-stalled"
+
 // KnowledgeConsumerName is the separate durable bound by KnowledgeGranter.
 const KnowledgeConsumerName = "semmachina-knowledge-granter"
 
@@ -82,6 +92,46 @@ func StagePhases() []vocabulary.TurnPhase {
 	out := make([]vocabulary.TurnPhase, len(stagePhases))
 	copy(out, stagePhases)
 	return out
+}
+
+var nonTerminalTurnPhases = []vocabulary.TurnPhase{
+	vocabulary.PhaseAccepted,
+	vocabulary.PhaseInterpreting,
+	vocabulary.PhaseAdjudicating,
+	vocabulary.PhaseResolving,
+	vocabulary.PhaseApplying,
+	vocabulary.PhaseCompanion,
+	vocabulary.PhaseNarrating,
+}
+
+// NonTerminalTurnPhases returns every non-terminal turn phase in turn order.
+func NonTerminalTurnPhases() []vocabulary.TurnPhase {
+	out := make([]vocabulary.TurnPhase, len(nonTerminalTurnPhases))
+	copy(out, nonTerminalTurnPhases)
+	return out
+}
+
+// StallSubjectForPhase returns the phase-scoped stalled-turn deadline subject
+// for one non-terminal turn phase.
+func StallSubjectForPhase(phase vocabulary.TurnPhase) (string, error) {
+	for _, known := range nonTerminalTurnPhases {
+		if known == phase {
+			return SubjectStalledPrefix + string(phase), nil
+		}
+	}
+	return "", fmt.Errorf("turn phase %q has no stalled-turn deadline subject (non-terminal phases: %v)",
+		phase, nonTerminalTurnPhases)
+}
+
+// PhaseForStallSubject returns the non-terminal turn phase a stalled-turn
+// deadline subject was armed for.
+func PhaseForStallSubject(subject string) (vocabulary.TurnPhase, bool) {
+	for _, phase := range nonTerminalTurnPhases {
+		if got, err := StallSubjectForPhase(phase); err == nil && got == subject {
+			return phase, true
+		}
+	}
+	return "", false
 }
 
 // StageConsumerName returns the durable consumer one stage binds.
