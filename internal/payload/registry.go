@@ -4,15 +4,24 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/pkg/lifecycle"
 	"github.com/c360studio/semengine/storage/objectstore"
-	// shortcut: mirror core payload registrations into semstreams/payloadregistry for live semstreams processors in boot/testinfra/cmd; remove in #7-#8
-	legacymsg "github.com/c360studio/semstreams/message"
-	legacypayloadregistry "github.com/c360studio/semstreams/payloadregistry"
-	legacyobj "github.com/c360studio/semstreams/storage/objectstore"
 )
+
+// entityProvenancePayload is a minimal message.Payload carrier for entity-only
+// projection-contract MessageTypes (never published on wire streams) that
+// SemEngine's graph-ingest validates against the deployment PayloadRegistry on
+// entity.create.
+type entityProvenancePayload struct {
+	schema message.Type
+}
+
+func (p *entityProvenancePayload) Schema() message.Type       { return p.schema }
+func (*entityProvenancePayload) Validate() error              { return nil }
+func (*entityProvenancePayload) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
+func (*entityProvenancePayload) UnmarshalJSON([]byte) error   { return nil }
 
 type payloadSpec struct {
 	domain      string
@@ -92,6 +101,51 @@ func payloadSpecs() []payloadSpec {
 	}
 }
 
+func entityProvenanceSpecs() []payloadSpec {
+	return []payloadSpec{
+		{
+			domain: Domain, category: CategoryCampaignEntity, version: SchemaVersion,
+			description: "Campaign entity provenance envelope for atomic entity.create",
+			factory: func() any {
+				return &entityProvenancePayload{schema: message.Type{Domain: Domain, Category: CategoryCampaignEntity, Version: SchemaVersion}}
+			},
+		},
+		{
+			domain: Domain, category: CategoryTurnState, version: SchemaVersion,
+			description: "Turn entity provenance envelope for atomic entity.create",
+			factory:     func() any { return &TurnState{} },
+		},
+		{
+			domain: Domain, category: "knowledge_grant_entity", version: SchemaVersion,
+			description: "Knowledge grant entity provenance envelope for atomic entity.create",
+			factory: func() any {
+				return &entityProvenancePayload{schema: message.Type{Domain: Domain, Category: "knowledge_grant_entity", Version: SchemaVersion}}
+			},
+		},
+		{
+			domain: Domain, category: "revelation_receipt_entity", version: SchemaVersion,
+			description: "Revelation receipt entity provenance envelope for atomic entity.create",
+			factory: func() any {
+				return &entityProvenancePayload{schema: message.Type{Domain: Domain, Category: "revelation_receipt_entity", Version: SchemaVersion}}
+			},
+		},
+	}
+}
+
+func registerEntityProvenancePayloads(reg *payloadregistry.Registry) error {
+	var errs []error
+	for _, s := range entityProvenanceSpecs() {
+		r := &payloadregistry.Registration{
+			Domain: s.domain, Category: s.category, Version: s.version,
+			Description: s.description, Factory: s.factory,
+		}
+		if err := reg.Register(r); err != nil {
+			errs = append(errs, fmt.Errorf("register %s: %w", r.MessageType(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // RegisterPayloads registers every SemMachina turn-loop payload with the
 // supplied SemEngine registry. Call it at binary bootstrap, after explicit
 // substrate registrations (message.RegisterPayloads, objectstore.RegisterPayloads)
@@ -112,108 +166,14 @@ func RegisterPayloads(reg *payloadregistry.Registry) error {
 }
 
 // RegisterAllPayloads registers SemEngine's explicit substrate payloads
-// (message + objectstore) together with SemMachina's core payloads.
+// (message + objectstore + lifecycle), SemMachina's wire payloads, and
+// SemMachina's entity.create provenance envelopes.
 func RegisterAllPayloads(reg *payloadregistry.Registry) error {
 	return errors.Join(
 		message.RegisterPayloads(reg),
 		objectstore.RegisterPayloads(reg),
+		lifecycle.RegisterPayloads(reg),
 		RegisterPayloads(reg),
+		registerEntityProvenancePayloads(reg),
 	)
-}
-
-// RegisterLegacyPayloads mirrors the same core payload definitions into a
-// legacy semstreams payload registry alongside explicit per-package legacy
-// substrate registrations for live semstreams processor consumers until issues
-// #7-#8 migrate them to SemEngine.
-// shortcut: remove in #7-#8 when semstreams component/service managers leave boot/testinfra/cmd
-func RegisterLegacyPayloads(reg *legacypayloadregistry.Registry) error {
-	errs := []error{
-		legacymsg.RegisterPayloads(reg),
-		legacyobj.RegisterPayloads(reg),
-	}
-	for _, s := range payloadSpecs() {
-		factory := s.factory
-		r := &legacypayloadregistry.Registration{
-			Domain: s.domain, Category: s.category, Version: s.version,
-			Description: s.description,
-			Factory:     func() any { return wrapLegacyPayload(factory()) },
-		}
-		if err := reg.Register(r); err != nil {
-			errs = append(errs, fmt.Errorf("register legacy %s: %w", r.MessageType(), err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-type legacyPayloadAdapter struct {
-	inner message.Payload
-}
-
-func (a *legacyPayloadAdapter) Schema() legacymsg.Type {
-	t := a.inner.Schema()
-	return legacymsg.Type{Domain: t.Domain, Category: t.Category, Version: t.Version}
-}
-
-func (a *legacyPayloadAdapter) Validate() error                { return a.inner.Validate() }
-func (a *legacyPayloadAdapter) MarshalJSON() ([]byte, error)   { return a.inner.MarshalJSON() }
-func (a *legacyPayloadAdapter) UnmarshalJSON(raw []byte) error { return a.inner.UnmarshalJSON(raw) }
-
-type legacyGraphablePayloadAdapter struct {
-	legacyPayloadAdapter
-	graphable graph.Graphable
-}
-
-func (a *legacyGraphablePayloadAdapter) EntityID() string { return a.graphable.EntityID() }
-
-func (a *legacyGraphablePayloadAdapter) Triples() []legacymsg.Triple {
-	src := a.graphable.Triples()
-	out := make([]legacymsg.Triple, len(src))
-	for i, tr := range src {
-		legacy := legacymsg.Triple{
-			Subject:    tr.Subject,
-			Predicate:  tr.Predicate,
-			Object:     tr.Object,
-			Source:     tr.Source,
-			Timestamp:  tr.Timestamp,
-			Confidence: tr.Confidence,
-			Context:    tr.Context,
-			Datatype:   tr.Datatype,
-		}
-		if tr.ExpiresAt != nil {
-			exp := *tr.ExpiresAt
-			legacy.ExpiresAt = &exp
-		}
-		out[i] = legacy
-	}
-	return out
-}
-
-type legacyIndexingGraphableAdapter struct {
-	legacyGraphablePayloadAdapter
-	profiler message.IndexingProfiler
-}
-
-func (a *legacyIndexingGraphableAdapter) IndexingProfile() string {
-	return a.profiler.IndexingProfile()
-}
-
-func wrapLegacyPayload(v any) any {
-	p, ok := v.(message.Payload)
-	if !ok {
-		return v
-	}
-	if g, ok := v.(graph.Graphable); ok {
-		base := legacyGraphablePayloadAdapter{
-			legacyPayloadAdapter: legacyPayloadAdapter{inner: p},
-			graphable:            g,
-		}
-		if profiler, ok := v.(message.IndexingProfiler); ok {
-			return &legacyIndexingGraphableAdapter{
-				legacyGraphablePayloadAdapter: base,
-				profiler:                      profiler,
-			}
-		}
-		return &base
-	}
-	return &legacyPayloadAdapter{inner: p}
 }

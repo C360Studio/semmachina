@@ -1,13 +1,14 @@
 package world
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/processor/rule/expression"
 	ssvocab "github.com/c360studio/semengine/vocabulary"
-	"github.com/c360studio/semstreams/processor/rule"
-	"github.com/c360studio/semstreams/processor/rule/expression"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -212,8 +213,11 @@ func enginePredicateNamespaces() ([]reservedDomain, error) {
 	return domains, nil
 }
 
-// checkRuleScope refuses a world rule that reaches the engine.
-func checkRuleScope(definition rule.Definition) error {
+// checkRuleScope refuses a world rule that reaches the engine or declares
+// wall-clock scheduling under reactive pacing, and normalizes package
+// remove_triple actions by discarding any ignored object key before native
+// action validation.
+func checkRuleScope(definition *rule.Definition) error {
 	domains, err := enginePredicateNamespaces()
 	if err != nil {
 		return err
@@ -225,35 +229,46 @@ func checkRuleScope(definition rule.Definition) error {
 		}
 	}
 
-	// Every action list, including cron's. A world rule that could reach the
-	// engine from `actions` while being refused from `on_enter` would have the
-	// boundary depend on which list an author typed.
+	// Walk every action list (including on_deadline and cron's actions) so
+	// reserved-predicate, capability, and bound checks never depend on which
+	// list an author wrote.
 	lists := []struct {
 		label   string
-		actions []rule.Action
+		actions *[]rule.Action
 	}{
-		{"on_enter", definition.OnEnter},
-		{"on_exit", definition.OnExit},
-		{"while_true", definition.WhileTrue},
-		{"on_recovery", definition.OnRecovery},
-		{"actions", definition.Actions},
+		{"on_enter", &definition.OnEnter},
+		{"on_exit", &definition.OnExit},
+		{"while_true", &definition.WhileTrue},
+		{"on_recovery", &definition.OnRecovery},
+		{"on_deadline", &definition.OnDeadline},
+		{"actions", &definition.Actions},
 	}
 	for _, list := range lists {
-		for index, action := range list.actions {
+		for index := range *list.actions {
 			where := fmt.Sprintf("%s[%d]", list.label, index)
-			if err := checkActionScope(
-				definition.ID, where, action, len(definition.RelatedPatterns) > 0, domains,
-			); err != nil {
+			if err := checkActionScope(definition.ID, where, &(*list.actions)[index], domains); err != nil {
 				return err
 			}
 		}
+	}
+
+	if definition.Type == "cron" || definition.Schedule != "" {
+		return fmt.Errorf(
+			"rule %q uses wall-clock cron scheduling (%q), which is refused in downloadable world packages "+
+				"under reactive pacing; model in-fiction durations as world-clock or phase threshold rules",
+			definition.ID, definition.Type)
+	}
+	if definition.Deadline != "" || len(definition.OnDeadline) > 0 {
+		return fmt.Errorf(
+			"rule %q declares wall-clock deadline/on_deadline (%q), which is refused in downloadable world "+
+				"packages under reactive pacing; model in-fiction durations as world-clock or phase threshold rules",
+			definition.ID, definition.Deadline)
 	}
 	return nil
 }
 
 func checkActionScope(
-	ruleID, where string, action rule.Action, hasRelatedPattern bool,
-	domains []reservedDomain,
+	ruleID, where string, action *rule.Action, domains []reservedDomain,
 ) error {
 	for index, guard := range action.When {
 		guardWhere := fmt.Sprintf("%s when[%d]", where, index)
@@ -261,24 +276,17 @@ func checkActionScope(
 			return err
 		}
 	}
-	if err := checkActionBound(ruleID, where, action); err != nil {
+	if err := checkActionBound(ruleID, where, *action); err != nil {
 		return err
 	}
 
 	switch action.Type {
 	case rule.ActionTypeAddTriple, rule.ActionTypeRemoveTriple,
 		rule.ActionTypeUpdateTriple, rule.ActionTypeReconcilePredicates:
-		return checkGraphActionScope(ruleID, where, action, hasRelatedPattern, domains)
+		return checkGraphActionScope(ruleID, where, action, domains)
 
-	case rule.ActionTypeDeny:
-		// Cannot reach the turn loop: deny returns a verdict to its caller and
-		// emits a governance audit event. It publishes to no author-named
-		// subject and writes no triple.
-		return nil
-
-	case rule.ActionTypePublish, rule.ActionTypePublishAgent, rule.ActionTypeApprove,
-		rule.ActionTypeUpdateKV, rule.ActionTypeLifecycleTransition,
-		rule.ActionTypeLifecycleComplete, rule.ActionTypeLifecycleFail:
+	case rule.ActionTypePublish, rule.ActionTypeUpdateKV,
+		rule.ActionTypeLifecycleTransition, rule.ActionTypeLifecycleComplete, rule.ActionTypeLifecycleFail:
 		return fmt.Errorf(
 			"rule %q %s uses action capability %q, which is not assigned to downloadable world packages: %s",
 			ruleID, where, action.Type, unassignedCapabilityReason(action.Type))
@@ -295,20 +303,25 @@ func checkActionScope(
 // maxWorldPackageActionIterations is the package ceiling. Four preserves the
 // shipped spent-supplies reaction, whose fourth bounded pass is intentional,
 // while still keeping downloaded work inside a small, reviewable envelope.
-const maxWorldPackageActionIterations = 4
+const (
+	maxWorldPackageActionIterations = 4
+	// semengineDefaultActionMaxIterations matches SemEngine's
+	// processor/rule/action_id.go defaultActionMaxIterations (3).
+	semengineDefaultActionMaxIterations = 3
+)
 
 func checkActionBound(ruleID, where string, action rule.Action) error {
 	if action.MaxIterations == nil {
 		// Omission is safe only while upstream's default remains inside this
-		// loader's contract. Fail closed if the pinned dependency ever drifts.
-		if rule.DefaultActionMaxIterations >= 1 &&
-			rule.DefaultActionMaxIterations <= maxWorldPackageActionIterations {
+		// loader's contract.
+		if semengineDefaultActionMaxIterations >= 1 &&
+			semengineDefaultActionMaxIterations <= maxWorldPackageActionIterations {
 			return nil
 		}
 		return fmt.Errorf(
 			"rule %q %s omits max_iterations, but upstream's default %d is outside the downloadable-world "+
 				"range 1..%d",
-			ruleID, where, rule.DefaultActionMaxIterations, maxWorldPackageActionIterations)
+			ruleID, where, semengineDefaultActionMaxIterations, maxWorldPackageActionIterations)
 	}
 	if *action.MaxIterations > 0 && *action.MaxIterations <= maxWorldPackageActionIterations {
 		return nil
@@ -316,17 +329,13 @@ func checkActionBound(ruleID, where string, action rule.Action) error {
 	return fmt.Errorf(
 		"rule %q %s action max_iterations must be between 1 and %d when explicit; 0 is unlimited upstream "+
 			"(omit the field to use the bounded default of %d)",
-		ruleID, where, maxWorldPackageActionIterations, rule.DefaultActionMaxIterations)
+		ruleID, where, maxWorldPackageActionIterations, semengineDefaultActionMaxIterations)
 }
 
 func unassignedCapabilityReason(actionType string) string {
 	switch actionType {
 	case rule.ActionTypePublish:
 		return "no world-owned NATS subject contract exists at Stage 3"
-	case rule.ActionTypePublishAgent:
-		return "persona dispatch and paid model work are owned by engine stages"
-	case rule.ActionTypeApprove:
-		return "tool approval is an engine and operator authority"
 	case rule.ActionTypeUpdateKV:
 		return "no package-owned KV bucket namespace exists at Stage 3"
 	default:
@@ -334,55 +343,76 @@ func unassignedCapabilityReason(actionType string) string {
 	}
 }
 
-// checkGraphActionScope closes both coordinates by which a downloaded rule can
-// escape the instance that boot narrows its entity patterns onto.
-//
-// Subject is the mutation target. The trigger entity is provably in-instance;
-// an arbitrary literal or graph-derived template is not. Every string Object
-// also faces the relationship rule used by message.Triple.IsRelationship:
-// canonical IDs become edges even when the predicate is scalar, because rule
-// actions emit no datatype. Related IDs are safe when a related pattern exists
-// because boot narrows every related pattern through the same four instance
-// positions as the primary.
+// DiscardRemoveTripleObject removes any ignored "object" key from a
+// remove_triple action's JSON body and re-decodes it so SemEngine's strict
+// remove_triple validator and empty-set reconcile binding never see a stale
+// object value.
+func DiscardRemoveTripleObject(action *rule.Action) error {
+	if action == nil || action.Type != rule.ActionTypeRemoveTriple || len(action.Body) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(action.Body, &fields); err != nil {
+		return fmt.Errorf("decode remove_triple action body: %w", err)
+	}
+	if _, hasObject := fields["object"]; !hasObject {
+		return nil
+	}
+	delete(fields, "object")
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return fmt.Errorf("encode normalized remove_triple action body: %w", err)
+	}
+	var normalized rule.Action
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return fmt.Errorf("re-decode normalized remove_triple action: %w", err)
+	}
+	*action = normalized
+	return nil
+}
+
 func checkGraphActionScope(
 	ruleID, where string,
-	action rule.Action,
-	hasRelatedPattern bool,
+	action *rule.Action,
 	domains []reservedDomain,
 ) error {
-	if err := checkReservedPredicate(ruleID, where, action.Predicate, domains); err != nil {
+	var body struct {
+		Subject   string `json:"subject"`
+		Predicate string `json:"predicate"`
+		Object    string `json:"object"`
+	}
+	if err := json.Unmarshal(action.Body, &body); err != nil {
+		return fmt.Errorf("rule %q %s decode graph action body: %w", ruleID, where, err)
+	}
+	if err := checkReservedPredicate(ruleID, where, body.Predicate, domains); err != nil {
 		return err
 	}
-	if action.Subject != "" && action.Subject != "$entity.id" {
+	if body.Subject != "" && body.Subject != "$entity.id" {
 		return fmt.Errorf(
 			"rule %q %s graph action subject %q is not provably in the same instance as its narrowed entity "+
 				"pattern; omit subject or use exactly $entity.id",
-			ruleID, where, action.Subject)
+			ruleID, where, body.Subject)
 	}
 
-	// remove_triple clears a predicate and upstream ignores Action.Object.
+	// remove_triple clears a predicate and ignores any authored object;
+	// discard it now before native action validation or reconcile binding.
 	if action.Type == rule.ActionTypeRemoveTriple {
-		return nil
+		return DiscardRemoveTripleObject(action)
 	}
 	// Empty reconcile_predicates is the explicit "clear this group" operation,
 	// so it creates no entity link and is safe.
-	if action.Type == rule.ActionTypeReconcilePredicates && action.Object == "" {
+	if action.Type == rule.ActionTypeReconcilePredicates && body.Object == "" {
 		return nil
 	}
-	switch action.Object {
-	case "$entity.id":
+	if body.Object == "$entity.id" {
 		return nil
-	case "$related.id":
-		if hasRelatedPattern {
-			return nil
-		}
 	}
-	if strings.Contains(action.Object, "$") || message.IsValidEntityID(action.Object) ||
-		ObjectShapeFor(vocabulary.Predicate(action.Predicate)) == ShapeReference {
+	if strings.Contains(body.Object, "$") || message.IsValidEntityID(body.Object) ||
+		ObjectShapeFor(vocabulary.Predicate(body.Predicate)) == ShapeReference {
 		return fmt.Errorf(
 			"rule %q %s graph action object %q is an entity reference that is not provably in the same instance "+
-				"as its narrowed entity patterns; use $entity.id, or $related.id with a declared related pattern",
-			ruleID, where, action.Object)
+				"as its narrowed entity pattern; use $entity.id",
+			ruleID, where, body.Object)
 	}
 	// A non-ID literal on a non-reference predicate cannot become a graph edge.
 	return nil

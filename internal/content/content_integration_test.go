@@ -50,7 +50,7 @@ func liveStore(t *testing.T, bucket string) (*content.Store, *content.ObjectBack
 	t.Helper()
 	harness := testinfra.Require(t)
 
-	backend, err := content.NewObjectStore(t.Context(), harness.SEClient, content.WithBucket(bucket))
+	backend, err := content.NewObjectStore(t.Context(), harness.Client, content.WithBucket(bucket))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestIntegration_IncompatibleExactClaimBucketBlocksContentStartup(t *testing
 		t.Run(name, func(t *testing.T) {
 			bucket := testBucket(t)
 			harness := testinfra.Require(t)
-			_, err := objectstore.NewStoreWithConfig(t.Context(), harness.SEClient,
+			_, err := objectstore.NewStoreWithConfig(t.Context(), harness.Client,
 				objectstore.Config{BucketName: bucket, InstanceName: bucket})
 			if err != nil {
 				t.Fatal(err)
@@ -210,7 +210,7 @@ func TestIntegration_IncompatibleExactClaimBucketBlocksContentStartup(t *testing
 			if _, err := js.CreateKeyValue(t.Context(), cfg); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := content.NewObjectStore(t.Context(), harness.SEClient,
+			if _, err := content.NewObjectStore(t.Context(), harness.Client,
 				content.WithBucket(bucket)); err == nil {
 				t.Fatal("content startup adopted an incompatible exact-resident claim bucket")
 			}

@@ -111,7 +111,7 @@ func startScene(t *testing.T) *liveScene {
 	harness := testinfra.Require(t)
 	harness.RequireIndex(t)
 
-	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -170,7 +170,7 @@ func startScene(t *testing.T) *liveScene {
 func (l *liveScene) submitAction(t *testing.T) {
 	t.Helper()
 
-	backend, err := content.NewObjectStore(t.Context(), l.harness.SEClient,
+	backend, err := content.NewObjectStore(t.Context(), l.harness.Client,
 		content.WithBucket("SCENE_CONTENT_"+l.namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)

@@ -36,7 +36,7 @@ const integrationTurnEntity = "c360.dep1.diceworld1.engine.turn.turn-act-1"
 func realStore(t *testing.T) (*graphio.Store, *testinfra.Harness) {
 	t.Helper()
 	harness := testinfra.Require(t)
-	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -280,7 +280,7 @@ func appendRollTriples(
 ) projection.MutationReceipt {
 	t.Helper()
 	client, err := projection.NewMutationClient(projection.MutationClientConfig{
-		NATS: harness.SEClient,
+		NATS: harness.Client,
 		Contracts: []projection.Contract{{
 			Name:          "test-turn-roll-append",
 			MessageType:   types.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion},

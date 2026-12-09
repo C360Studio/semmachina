@@ -4,7 +4,7 @@ package caseflow
 import (
 	"reflect"
 
-	"github.com/c360studio/semstreams/pkg/lifecycle"
+	"github.com/c360studio/semengine/pkg/lifecycle"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )

@@ -8,12 +8,11 @@ import (
 	"net"
 	"time"
 
+	ssconfig "github.com/c360studio/semengine/config"
 	semessage "github.com/c360studio/semengine/message"
-	senats "github.com/c360studio/semengine/natsclient"
-	"github.com/c360studio/semstreams/natsclient"
-	legacypayloadregistry "github.com/c360studio/semstreams/payloadregistry"
-	"github.com/c360studio/semstreams/pkg/lifecycle"
-	"github.com/c360studio/semstreams/service"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/pkg/lifecycle"
+	"github.com/c360studio/semengine/service"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/accusation"
@@ -29,7 +28,6 @@ import (
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/knowledge"
 	"github.com/c360studio/semmachina/internal/ledger"
-	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/playersocket"
 	"github.com/c360studio/semmachina/internal/resume"
@@ -112,9 +110,7 @@ type Engine struct {
 	cfg Config
 
 	client         *natsclient.Client
-	seClient       *senats.Client
-	seDurable      *graphio.DurableConsumer
-	legacyPayloads *legacypayloadregistry.Registry
+	durable        *graphio.DurableConsumer
 	shutdownClient clientShutdown
 	graph          *graphio.Store
 	content        *content.Store
@@ -144,9 +140,10 @@ type Engine struct {
 	// ComponentManager barriers are stopped in reverse activation order. The
 	// Sequence remains the composition root and owns ordering between managers.
 	managers           []namedManager
+	configManagers     []*ssconfig.Manager
 	graphManager       *service.ComponentManager
 	agenticManager     *service.ComponentManager
-	ruleManager        *service.ComponentManager
+	ruleBarrier        *ruleComponentBarrier
 	ruleStatusBaseline uint64
 
 	seq    *Sequence
@@ -160,7 +157,7 @@ type namedManager struct {
 
 type componentManagerLifecycle interface {
 	Start(context.Context) error
-	Stop(time.Duration) error
+	Stop(context.Context) error
 }
 
 // New builds an engine from a validated configuration. It touches nothing.
@@ -175,12 +172,7 @@ func New(cfg Config) (*Engine, error) {
 	if err := checkPayloadRegistry(cfg.Registry); err != nil {
 		return nil, err
 	}
-	// shortcut: legacy semstreams payload registry derived from core definitions for live semstreams ComponentManagers and LoopFailureWatcher; remove in #6-#7
-	legacyPayloads := legacypayloadregistry.New()
-	if err := payload.RegisterLegacyPayloads(legacyPayloads); err != nil {
-		return nil, fmt.Errorf("register legacy payloads: %w", err)
-	}
-	engine := &Engine{cfg: cfg, legacyPayloads: legacyPayloads, served: make(chan error, 1)}
+	engine := &Engine{cfg: cfg, served: make(chan error, 1)}
 	if err := engine.loadWorld(); err != nil {
 		return nil, err
 	}
@@ -345,16 +337,6 @@ func (e *Engine) Stop() {
 		e.personaRunner = nil
 	}
 	e.stopComponents()
-	if e.seDurable != nil {
-		e.seDurable.StopAllConsumers()
-		e.seDurable = nil
-	}
-	if e.seClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), e.cfg.StopTimeout)
-		defer cancel()
-		_ = e.seClient.Close(ctx)
-		e.seClient = nil
-	}
 	if e.shutdownClient != nil {
 		// The consumers this engine bound itself — intake, the stages, the
 		// loop-failure watcher, the egress notifier, the ledger — which no
@@ -365,18 +347,46 @@ func (e *Engine) Stop() {
 		defer cancel()
 		_ = e.shutdownClient.Close(ctx)
 		e.shutdownClient = nil
+		e.durable = nil
 		e.client = nil
 	}
+}
+
+type engineClientShutdown struct {
+	client  *natsclient.Client
+	durable *graphio.DurableConsumer
+}
+
+func (s engineClientShutdown) StopAllConsumers() {
+	if s.durable != nil {
+		s.durable.StopAllConsumers()
+	}
+}
+
+func (s engineClientShutdown) Close(ctx context.Context) error {
+	if s.client != nil {
+		return s.client.Close(ctx)
+	}
+	return nil
 }
 
 func (e *Engine) stopComponents() {
 	for idx := len(e.managers) - 1; idx >= 0; idx-- {
 		entry := e.managers[idx]
-		if err := entry.manager.Stop(e.cfg.StopTimeout); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), e.cfg.StopTimeout)
+		err := entry.manager.Stop(ctx)
+		cancel()
+		if err != nil {
 			e.log().Warn("a component barrier did not stop cleanly", "barrier", entry.name, "error", err)
 		}
 	}
 	e.managers = nil
+	for idx := len(e.configManagers) - 1; idx >= 0; idx-- {
+		ctx, cancel := context.WithTimeout(context.Background(), e.cfg.StopTimeout)
+		_ = e.configManagers[idx].Stop(ctx)
+		cancel()
+	}
+	e.configManagers = nil
 }
 
 // steps declares the boot sequence: what runs, in what order, and what each step
@@ -542,26 +552,18 @@ func (e *Engine) connect(ctx context.Context) error {
 	if err := client.Connect(ctx); err != nil {
 		return fmt.Errorf("connect to %s: %w", e.cfg.NATSURL, err)
 	}
+	durable := graphio.NewDurableConsumer(client)
 	e.client = client
-	e.shutdownClient = client
+	e.durable = durable
+	e.shutdownClient = engineClientShutdown{client: client, durable: durable}
 
-	seClient, err := senats.NewClient(e.cfg.NATSURL, senats.WithLogger(e.log()))
-	if err != nil {
-		return fmt.Errorf("build the SemEngine NATS client: %w", err)
-	}
-	if err := seClient.Connect(ctx); err != nil {
-		return fmt.Errorf("connect SemEngine client to %s: %w", e.cfg.NATSURL, err)
-	}
-	e.seClient = seClient
-	e.seDurable = graphio.NewDurableConsumer(seClient)
-
-	personaStore, err := persona.NewStore(seClient, e.cfg.WorldNS)
+	personaStore, err := persona.NewStore(client, e.cfg.WorldNS)
 	if err != nil {
 		return fmt.Errorf("build the world-scoped persona store: %w", err)
 	}
 	e.personaStore = personaStore
 
-	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(client)
 	if err != nil {
 		return err
 	}
@@ -583,7 +585,7 @@ func (e *Engine) connect(ctx context.Context) error {
 	}
 	e.gate = gate
 
-	importer, err := world.NewImporter(seClient)
+	importer, err := world.NewImporter(client)
 	if err != nil {
 		return err
 	}
@@ -607,9 +609,6 @@ func (e *Engine) startGraph(ctx context.Context) error {
 func (e *Engine) attachCaseLifecycle(ctx context.Context) error {
 	if e.lifecycle == nil {
 		return errors.New("attach case lifecycle: lifecycle manager was not prepared")
-	}
-	if err := e.lifecycle.Register(caseflow.Workflow()); err != nil {
-		return fmt.Errorf("register case lifecycle: %w", err)
 	}
 	if e.pkg.Mystery == nil {
 		return nil
@@ -678,7 +677,7 @@ func (e *Engine) ensureStageStream(ctx context.Context) error {
 // ensureActionStream creates the player-action stream with the limits this
 // engine requires, before anything binds a consumer on it.
 func (e *Engine) ensureActionStream(ctx context.Context) error {
-	return turn.EnsureActionStream(ctx, e.seClient)
+	return turn.EnsureActionStream(ctx, e.client)
 }
 
 // startAgenticLoop registers both terminal tools and starts the three components
@@ -729,7 +728,7 @@ func (e *Engine) startAgenticLoop(ctx context.Context) error {
 		return err
 	}
 	runner, err := persona.NewRunner(persona.RunnerConfig{
-		Client:        e.seClient,
+		Client:        e.client,
 		Models:        e.cfg.Models,
 		Decoder:       semessage.NewDecoder(e.cfg.Registry),
 		Tools:         e.tools,
@@ -769,7 +768,7 @@ func (e *Engine) startRules(ctx context.Context) error {
 	if err := e.captureRuleStatusBaseline(ctx); err != nil {
 		return err
 	}
-	return e.startManager(ctx, "rule", e.ruleManager)
+	return e.activateManager(ctx, "rule", e.ruleBarrier, nil)
 }
 
 func (e *Engine) startKnowledge(ctx context.Context) error {
@@ -789,7 +788,7 @@ func (e *Engine) startKnowledge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	consumer, err := knowledge.NewConsumer(e.seDurable, loader, granter, e.recorder, e.content, authority, authority)
+	consumer, err := knowledge.NewConsumer(e.durable, loader, granter, e.recorder, e.content, authority, authority)
 	if err != nil {
 		return err
 	}
@@ -821,7 +820,7 @@ func (e *Engine) startAccusation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	consumer, err := accusation.NewConsumer(e.seDurable, loader, committer, lifecycleRecorder, e.recorder)
+	consumer, err := accusation.NewConsumer(e.durable, loader, committer, lifecycleRecorder, e.recorder)
 	if err != nil {
 		return err
 	}
@@ -837,7 +836,7 @@ func (e *Engine) startCaseProgress(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	consumer, err := caseflow.NewProgressConsumer(e.seDurable, progressor, e.recorder, e.turnIdentity())
+	consumer, err := caseflow.NewProgressConsumer(e.durable, progressor, e.recorder, e.turnIdentity())
 	if err != nil {
 		return err
 	}
@@ -877,7 +876,7 @@ func (e *Engine) reconcileStrandedTurns(ctx context.Context) error {
 		return err
 	}
 	reconciler, err := resume.NewReconciler(
-		e.graph, e.seClient, e.recorder, e.content, queues, e.gate.CampaignID(),
+		e.graph, e.client, e.recorder, e.content, queues, e.gate.CampaignID(),
 		resume.WithLogger(e.log()))
 	if err != nil {
 		return err
@@ -958,26 +957,26 @@ func (e *Engine) startStages(ctx context.Context) error {
 		return err
 	}
 	adjudicator, err := stage.NewSpawner(
-		adjudicatorSpec, e.recorder, guard, stageProjector, builder, e.seClient,
+		adjudicatorSpec, e.recorder, guard, stageProjector, builder, e.client,
 		stage.WithSpawnerLogger(e.log()))
 	if err != nil {
 		return err
 	}
 	casekeeper, err := stage.NewSpawner(
-		persona.Casekeeper(), e.recorder, guard, stageProjector, builder, e.seClient,
+		persona.Casekeeper(), e.recorder, guard, stageProjector, builder, e.client,
 		stage.WithSpawnerLogger(e.log()),
 		stage.WithCaseInterpretation(scope, e.content, e.graph))
 	if err != nil {
 		return err
 	}
 	narrator, err := stage.NewSpawner(
-		persona.Narrator(), e.recorder, guard, stageProjector, builder, e.seClient,
+		persona.Narrator(), e.recorder, guard, stageProjector, builder, e.client,
 		stage.WithSpawnerLogger(e.log()))
 	if err != nil {
 		return err
 	}
 	companionStage, err := stage.NewCompanionStage(
-		e.recorder, e.graph, e.content, authority, projector, builder, e.seClient)
+		e.recorder, e.graph, e.content, authority, projector, builder, e.client)
 	if err != nil {
 		return err
 	}
@@ -1012,7 +1011,7 @@ func (e *Engine) startStages(ctx context.Context) error {
 		return err
 	}
 
-	runner, err := stage.NewRunner(e.seDurable, e.seClient,
+	runner, err := stage.NewRunner(e.durable, e.client,
 		[]stage.Stage{casekeeper, adjudicator, diceStage, effector, companionStage, narrator, completer},
 		stage.WithLogger(e.log()))
 	if err != nil {
@@ -1061,7 +1060,7 @@ func (e *Engine) epistemicScope() (epistemic.Scope, error) {
 // step makes the ordering relative to stage consumers explicit and testable.
 func (e *Engine) startLoopFailures(ctx context.Context) error {
 	watcher, err := stage.NewLoopFailureWatcher(
-		e.seDurable, e.seClient, semessage.NewDecoder(e.cfg.Registry), e.recorder, e.content,
+		e.durable, e.client, semessage.NewDecoder(e.cfg.Registry), e.recorder, e.content,
 		stage.WithLoopFailureLogger(e.log()), stage.WithCompanionExhauster(e.companionExhaust))
 	if err != nil {
 		return err
@@ -1086,7 +1085,7 @@ func (e *Engine) startEgress(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	notifier, err := egress.NewNotifier(results, router, e.seDurable, egress.WithNotifierLogger(e.log()))
+	notifier, err := egress.NewNotifier(results, router, e.durable, egress.WithNotifierLogger(e.log()))
 	if err != nil {
 		return err
 	}
@@ -1109,7 +1108,7 @@ func (e *Engine) buildGateway() error {
 	if err != nil {
 		return err
 	}
-	gw, err := gateway.New(roster, e.graph, e.seClient, gateway.Config{
+	gw, err := gateway.New(roster, e.graph, e.client, gateway.Config{
 		CampaignID: e.gate.CampaignID(),
 		SceneID:    e.sceneID,
 	}, gateway.WithLogger(e.log()))
@@ -1134,7 +1133,7 @@ func (e *Engine) PlayerConnectionCount() int {
 // binds the resolved-turn consumer.
 func (e *Engine) startLedger(ctx context.Context) error {
 	writer, err := ledger.NewWriter(
-		e.graph, e.seClient, e.seClient, e.seDurable, semessage.NewDecoder(e.cfg.Registry),
+		e.graph, e.client, e.client, e.durable, semessage.NewDecoder(e.cfg.Registry),
 		e.gate.CampaignID(), ledger.WithLogger(e.log()))
 	if err != nil {
 		return err
@@ -1145,7 +1144,7 @@ func (e *Engine) startLedger(ctx context.Context) error {
 // startIntake binds the player-action consumer: the moment a submitted action
 // becomes a turn.
 func (e *Engine) startIntake(ctx context.Context) error {
-	intake, err := turn.NewIntake(e.seDurable, e.recorder, semessage.NewDecoder(e.cfg.Registry))
+	intake, err := turn.NewIntake(e.durable, e.recorder, semessage.NewDecoder(e.cfg.Registry))
 	if err != nil {
 		return err
 	}
@@ -1158,7 +1157,7 @@ func (e *Engine) startIngress(ctx context.Context) error {
 	if err := e.buildGateway(); err != nil {
 		return err
 	}
-	if err := e.gatewaySv.Start(ctx, e.seClient); err != nil {
+	if err := e.gatewaySv.Start(ctx, e.client); err != nil {
 		return err
 	}
 	server, err := playersocket.NewServer(e.gatewaySv, e.cfg.Socket,

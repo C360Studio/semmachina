@@ -5,15 +5,17 @@ import (
 	"fmt"
 	"io/fs"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
 
+	ssconfig "github.com/c360studio/semengine/config"
 	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/payloadregistry"
-	"github.com/c360studio/semstreams/pkg/projection"
-	"github.com/c360studio/semstreams/processor/rule"
+	"github.com/c360studio/semengine/pkg/projection"
+	entitytypes "github.com/c360studio/semengine/pkg/types"
+	"github.com/c360studio/semengine/processor/rule"
+	setypes "github.com/c360studio/semengine/types"
 
 	"github.com/c360studio/semmachina/fixtures"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -23,6 +25,20 @@ import (
 	"github.com/c360studio/semmachina/internal/world"
 )
 
+func decodeInlineRules(t *testing.T, rawRules []json.RawMessage) []rule.Definition {
+	t.Helper()
+	out := make([]rule.Definition, 0, len(rawRules))
+	for i, raw := range rawRules {
+		def, err := rule.DecodeDefinition(raw, fmt.Sprintf("inline[%d]", i))
+		if err != nil {
+			t.Fatalf("decode inline rule %d: %v", i, err)
+		}
+		out = append(out, def)
+	}
+	return out
+}
+
+// spec: runtime-composition / Runtime ports, readiness, and storage resolution are exact
 func TestRuleProcessorConfig_ComposesOnlySelectedMechanicsAfterFixedEngineRules(t *testing.T) {
 	registerRuleSelectionPredicates(t)
 	engine := ruleSelectionEngine(t,
@@ -31,7 +47,7 @@ func TestRuleProcessorConfig_ComposesOnlySelectedMechanicsAfterFixedEngineRules(
 			"rules/10-first.json":  worldRuleJSON("world-first", "item.attribute.quantity"),
 			"rules/20-second.json": worldRuleJSON("world-second", "item.attribute.quantity"),
 			// Canonical but undeclared: package preflight accepts its syntax and
-			// scope, while rule.ValidateDefinition would reject it if boot read the
+			// scope, while boot runtime validation would reject it if boot read the
 			// unselected file into the runtime configuration.
 			"rules/unselected.json": worldRuleJSON("unselected-runtime-invalid", "weather.condition.storm"),
 		},
@@ -42,31 +58,30 @@ func TestRuleProcessorConfig_ComposesOnlySelectedMechanicsAfterFixedEngineRules(
 	if err != nil {
 		t.Fatalf("ruleProcessorConfig: %v", err)
 	}
-	var got rule.Config
+	var got rulepack.ProcessorConfigDoc
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("decode composed rule config: %v", err)
 	}
-	if len(got.InlineRules) != len(baseline.InlineRules)+2 {
-		t.Fatalf("inline rules = %d, want %d engine + 2 selected", len(got.InlineRules), len(baseline.InlineRules))
+	baseDefs := decodeInlineRules(t, baseline.InlineRules)
+	gotDefs := decodeInlineRules(t, got.InlineRules)
+	if len(gotDefs) != len(baseDefs)+2 {
+		t.Fatalf("inline rules = %d, want %d engine + 2 selected", len(gotDefs), len(baseDefs))
 	}
-	if !reflect.DeepEqual(got.InlineRules[:len(baseline.InlineRules)], baseline.InlineRules) {
-		t.Fatal("composing world mechanics changed or reordered the fixed engine definitions")
+	for i, baseDef := range baseDefs {
+		if gotDefs[i].ID != baseDef.ID {
+			t.Fatalf("fixed rule[%d] ID = %q, want %q", i, gotDefs[i].ID, baseDef.ID)
+		}
+		wantPattern, err := narrowWorldPattern(engine.plan, baseDef.Entity.Pattern)
+		if err != nil {
+			t.Fatalf("narrowWorldPattern(%q): %v", baseDef.Entity.Pattern, err)
+		}
+		if gotDefs[i].Entity.Pattern != wantPattern {
+			t.Fatalf("fixed rule %q pattern = %q, want instance-bound %q", baseDef.ID, gotDefs[i].Entity.Pattern, wantPattern)
+		}
 	}
-	wantPatterns := append(
-		append([]string(nil), baseline.EntityWatchBuckets[rulepack.EntityStatesBucket]...),
-		"c360.local.mechanics.world.item.*",
-	)
-	if gotPatterns := got.EntityWatchBuckets[rulepack.EntityStatesBucket]; !reflect.DeepEqual(gotPatterns, wantPatterns) {
-		t.Fatalf("entity watch patterns = %v, want fixed patterns then selected world pattern %v",
-			gotPatterns, wantPatterns)
-	}
-	normalized := got
-	normalized.InlineRules = baseline.InlineRules
-	normalized.EntityWatchBuckets = baseline.EntityWatchBuckets
 	if !got.EnableGraphIntegration {
 		t.Fatal("selected mechanics projection did not enable graph integration")
 	}
-	normalized.EnableGraphIntegration = baseline.EnableGraphIntegration
 	if len(got.ProjectionContracts) != 1 {
 		t.Fatalf("projection contracts = %#v, want one selected-pack contract", got.ProjectionContracts)
 	}
@@ -79,30 +94,138 @@ func TestRuleProcessorConfig_ComposesOnlySelectedMechanicsAfterFixedEngineRules(
 		!reflect.DeepEqual(contract.Groups[0].Predicates, []string{"world.location.current"}) {
 		t.Fatalf("selected mechanics groups = %#v", contract.Groups)
 	}
-	normalized.ProjectionContracts = baseline.ProjectionContracts
-	if !reflect.DeepEqual(normalized, baseline) {
-		t.Fatal("world mechanics changed fixed processor settings outside inline rules, watch patterns, and the required graph lane")
-	}
 	if gotIDs := []string{
-		got.InlineRules[len(baseline.InlineRules)].ID,
-		got.InlineRules[len(baseline.InlineRules)+1].ID,
+		gotDefs[len(baseDefs)].ID,
+		gotDefs[len(baseDefs)+1].ID,
 	}; !reflect.DeepEqual(gotIDs, []string{"world-first", "world-second"}) {
 		t.Fatalf("selected world rule order = %v", gotIDs)
 	}
-	for _, definition := range got.InlineRules {
+	for _, definition := range gotDefs {
 		if definition.ID == "unselected-runtime-invalid" {
 			t.Fatal("an unselected mechanics file entered the runtime rule configuration")
 		}
 	}
-	for _, definition := range got.InlineRules[len(baseline.InlineRules):] {
+	for _, definition := range gotDefs[len(baseDefs):] {
 		if len(definition.OnEnter) != 1 {
 			t.Fatalf("selected rule %q on_enter = %#v", definition.ID, definition.OnEnter)
 		}
 		action := definition.OnEnter[0]
-		if action.Type != rule.ActionTypeReconcilePredicates || action.ProjectionContract != contract.Name ||
-			action.ProjectionGroup != contract.Groups[0].Name {
-			t.Fatalf("selected rule %q action was not bound to its typed projection: %#v", definition.ID, action)
+		var body struct {
+			Contract string `json:"projection_contract"`
+			Group    string `json:"projection_group"`
 		}
+		if err := json.Unmarshal(action.Body, &body); err != nil {
+			t.Fatalf("decode bound action body: %v", err)
+		}
+		if action.Type != rule.ActionTypeReconcilePredicates || body.Contract != contract.Name ||
+			body.Group != contract.Groups[0].Name {
+			t.Fatalf("selected rule %q action was not bound to its typed projection: %#v (%s)", definition.ID, action, action.Body)
+		}
+	}
+}
+
+// spec: runtime-composition / Runtime ports, readiness, and storage resolution are exact
+func TestRuleProcessorConfig_EffectiveSixPartTurnPatternLoadsAndExcludesForeignWorldsAndNonTurns(t *testing.T) {
+	registerRuleSelectionPredicates(t)
+	engine := ruleSelectionEngine(t, nil, nil)
+	raw, err := engine.ruleProcessorConfig()
+	if err != nil {
+		t.Fatalf("ruleProcessorConfig: %v", err)
+	}
+	var got rulepack.ProcessorConfigDoc
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("decode composed rule config: %v", err)
+	}
+	handlers, err := rule.NewHandlers(nil, rule.HandlerConfig{LifecycleActions: true})
+	if err != nil {
+		t.Fatalf("NewHandlers: %v", err)
+	}
+	defs := decodeInlineRules(t, got.InlineRules)
+	turnRule := defs[0]
+	if _, err := rule.Load(turnRule, "effective-turn", handlers); err != nil {
+		t.Fatalf("effective turn rule %q failed native rule.Load: %v", turnRule.ID, err)
+	}
+	wantPattern := "c360.local.mechanics.engine.turn.*"
+	if turnRule.Entity.Pattern != wantPattern {
+		t.Fatalf("effective turn rule pattern = %q, want %q", turnRule.Entity.Pattern, wantPattern)
+	}
+	match, err := entitytypes.MatchEntityIDPattern(turnRule.Entity.Pattern, "c360.local.mechanics.engine.turn.t1")
+	if err != nil || !match {
+		t.Fatalf("effective turn pattern did not match own turn: match=%v err=%v", match, err)
+	}
+	for _, excluded := range []string{
+		"c360.local.otherworld.engine.turn.t1",
+		"other.local.mechanics.engine.turn.t1",
+		"c360.local.mechanics.world.character.rook",
+		"c360.local.mechanics.mystery.case.c1",
+	} {
+		matched, matchErr := entitytypes.MatchEntityIDPattern(turnRule.Entity.Pattern, excluded)
+		if matchErr != nil || matched {
+			t.Fatalf("effective turn pattern %q matched excluded entity %q: matched=%v err=%v",
+				turnRule.Entity.Pattern, excluded, matched, matchErr)
+		}
+	}
+}
+
+// spec: world-loading / World rules may not author the turn loop, dispatch personas, or write engine state
+func TestRuleProcessorConfig_RemoveIgnoresObjectClearsGroupWhileUpdatePreservesObject(t *testing.T) {
+	registerRuleSelectionPredicates(t)
+	removeWithObject := `{"id":"remove-ignores-object","type":"expression","name":"remove","enabled":true,` +
+		`"entity":{"pattern":"*.*.*.world.item.*"},` +
+		`"conditions":[{"field":"item.attribute.quantity","operator":"lte","value":0}],` +
+		`"logic":"and","on_enter":[` +
+		`{"type":"remove_triple","predicate":"world.location.current","object":"other.semmachina.foreign.starter.character.rook","max_iterations":1}]}`
+	updateWithValue := `{"id":"update-keeps-value","type":"expression","name":"update","enabled":true,` +
+		`"entity":{"pattern":"*.*.*.world.character.*"},` +
+		`"conditions":[{"field":"character.status.current","operator":"eq","value":"wounded"}],` +
+		`"logic":"and","on_enter":[` +
+		`{"type":"update_triple","predicate":"character.status.current","object":"incapacitated","max_iterations":1}]}`
+
+	engine := ruleSelectionEngine(t,
+		[]string{"rules/10-remove.json", "rules/20-update.json"},
+		map[string]string{
+			"rules/10-remove.json": removeWithObject,
+			"rules/20-update.json": updateWithValue,
+		},
+	)
+	raw, err := engine.ruleProcessorConfig()
+	if err != nil {
+		t.Fatalf("ruleProcessorConfig: %v", err)
+	}
+	var doc rulepack.ProcessorConfigDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode composed rule config: %v", err)
+	}
+	defs := decodeInlineRules(t, doc.InlineRules)
+	byID := make(map[string]rule.Definition, len(defs))
+	for _, d := range defs {
+		byID[d.ID] = d
+	}
+
+	remAction := byID["remove-ignores-object"].OnEnter[0]
+	if remAction.Type != rule.ActionTypeReconcilePredicates {
+		t.Fatalf("remove action type = %q, want reconcile_predicates", remAction.Type)
+	}
+	var remFields map[string]any
+	if err := json.Unmarshal(remAction.Body, &remFields); err != nil {
+		t.Fatalf("decode remove body: %v", err)
+	}
+	if _, hasObj := remFields["object"]; hasObj {
+		t.Fatalf("bound remove_triple kept ignored object key (would write instead of clearing): %s", remAction.Body)
+	}
+
+	updAction := byID["update-keeps-value"].OnEnter[0]
+	if updAction.Type != rule.ActionTypeReconcilePredicates {
+		t.Fatalf("update action type = %q, want reconcile_predicates", updAction.Type)
+	}
+	var updBody struct {
+		Object string `json:"object"`
+	}
+	if err := json.Unmarshal(updAction.Body, &updBody); err != nil {
+		t.Fatalf("decode update body: %v", err)
+	}
+	if updBody.Object != "incapacitated" {
+		t.Fatalf("bound update_triple object = %q, want incapacitated", updBody.Object)
 	}
 }
 
@@ -149,47 +272,7 @@ func TestRuleProcessorConfig_RejectsASelectorOutsideTheSelectedPackProjection(t 
 	}
 }
 
-func TestRuleProcessorConfig_EnablesGraphIntegrationOnlyForGraphMutatingSelectedActions(t *testing.T) {
-	registerRuleSelectionPredicates(t)
-	for _, tc := range []struct {
-		name      string
-		action    string
-		wantGraph bool
-	}{
-		{
-			name:      "remove triple",
-			action:    `{"type":"remove_triple","predicate":"world.location.current","max_iterations":1}`,
-			wantGraph: true,
-		},
-		{
-			name:      "bounded deny",
-			action:    `{"type":"deny","reason":"gatehouse closed","max_iterations":1}`,
-			wantGraph: false,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			definition := fmt.Sprintf(`{"id":"selected-action","type":"expression","name":"selected action",`+
-				`"enabled":true,"entity":{"pattern":"*.*.*.world.item.*"},`+
-				`"conditions":[{"field":"item.attribute.quantity","operator":"lte","value":0}],`+
-				`"logic":"and","on_enter":[%s]}`, tc.action)
-			engine := ruleSelectionEngine(t, []string{"rules/selected.json"}, map[string]string{
-				"rules/selected.json": definition,
-			})
-			raw, err := engine.ruleProcessorConfig()
-			if err != nil {
-				t.Fatalf("ruleProcessorConfig: %v", err)
-			}
-			var config rule.Config
-			if err := json.Unmarshal(raw, &config); err != nil {
-				t.Fatalf("decode composed config: %v", err)
-			}
-			if config.EnableGraphIntegration != tc.wantGraph {
-				t.Fatalf("EnableGraphIntegration = %t, want %t", config.EnableGraphIntegration, tc.wantGraph)
-			}
-		})
-	}
-}
-
+// spec: world-loading / World rules may not author the turn loop, dispatch personas, or write engine state
 func TestDefinitionMutatesGraph_InspectsEveryExecutableActionList(t *testing.T) {
 	graphActions := []string{
 		rule.ActionTypeAddTriple,
@@ -207,6 +290,7 @@ func TestDefinitionMutatesGraph_InspectsEveryExecutableActionList(t *testing.T) 
 			{"on_exit", func(def *rule.Definition) { def.OnExit = []rule.Action{action} }},
 			{"while_true", func(def *rule.Definition) { def.WhileTrue = []rule.Action{action} }},
 			{"on_recovery", func(def *rule.Definition) { def.OnRecovery = []rule.Action{action} }},
+			{"on_deadline", func(def *rule.Definition) { def.OnDeadline = []rule.Action{action} }},
 			{"cron actions", func(def *rule.Definition) { def.Actions = []rule.Action{action} }},
 		} {
 			t.Run(actionType+"/"+tc.name, func(t *testing.T) {
@@ -226,6 +310,30 @@ func TestDefinitionMutatesGraph_InspectsEveryExecutableActionList(t *testing.T) 
 	}
 }
 
+// spec: world-loading / World rules may not author the turn loop, dispatch personas, or write engine state
+func TestBootRulesPreflight_RefusesCronAndOnDeadlineAndBindsOnDeadlineActions(t *testing.T) {
+	var action rule.Action
+	if err := json.Unmarshal([]byte(`{"type":"add_triple","predicate":"world.location.current","object":"x"}`), &action); err != nil {
+		t.Fatal(err)
+	}
+	def := rule.Definition{
+		ID:         "deadline-rule",
+		Type:       "expression",
+		Deadline:   "30s",
+		OnDeadline: []rule.Action{action},
+	}
+	if err := rejectReactiveWallClockTimers(def, "rules/deadline.json"); err == nil {
+		t.Fatal("rejectReactiveWallClockTimers accepted deadline/on_deadline")
+	}
+	if err := bindSelectedMechanicsActions(&def, "rules/deadline.json", "mechanics-selected"); err == nil {
+		t.Fatal("bindSelectedMechanicsActions missed add_triple inside on_deadline")
+	}
+	cronDef := rule.Definition{ID: "cron-rule", Type: "cron", Schedule: "@hourly"}
+	if err := rejectReactiveWallClockTimers(cronDef, "rules/cron.json"); err == nil {
+		t.Fatal("rejectReactiveWallClockTimers accepted cron rule")
+	}
+}
+
 func TestRuleProcessorConfig_UsesConstructionBoundMechanicsAfterFileMutation(t *testing.T) {
 	registerRuleSelectionPredicates(t)
 	engine := ruleSelectionEngine(t,
@@ -242,12 +350,12 @@ func TestRuleProcessorConfig_UsesConstructionBoundMechanicsAfterFileMutation(t *
 	if err != nil {
 		t.Fatalf("ruleProcessorConfig: %v", err)
 	}
-	var config rule.Config
+	var config rulepack.ProcessorConfigDoc
 	if err := json.Unmarshal(raw, &config); err != nil {
 		t.Fatalf("decode composed config: %v", err)
 	}
 	seen := make(map[string]bool)
-	for _, definition := range config.InlineRules {
+	for _, definition := range decodeInlineRules(t, config.InlineRules) {
 		seen[definition.ID] = true
 	}
 	if !seen["selected-safe"] || seen["selected-mutated"] {
@@ -267,7 +375,7 @@ func TestRuleProcessorConfig_RejectsRuntimeInvalidSelectedDefinitionWithFileCont
 	if err == nil {
 		t.Fatal("ruleProcessorConfig accepted a runtime-invalid selected definition")
 	}
-	for _, want := range []string{file, ruleID, "ValidateDefinition", "not declared"} {
+	for _, want := range []string{file, ruleID, "not declared"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("runtime validation refusal %q does not contain %q", err, want)
 		}
@@ -276,7 +384,7 @@ func TestRuleProcessorConfig_RejectsRuntimeInvalidSelectedDefinitionWithFileCont
 
 func TestRuleProcessorConfig_RefusesSelectedRuleIDCollisions(t *testing.T) {
 	registerRuleSelectionPredicates(t)
-	engineRuleID := fixedRuleConfig(t).InlineRules[0].ID
+	engineRuleID := decodeInlineRules(t, fixedRuleConfig(t).InlineRules)[0].ID
 	for name, tc := range map[string]struct {
 		selected []string
 		files    map[string]string
@@ -323,12 +431,14 @@ func TestRuleProcessorConfig_AcceptsEmptySelectedMechanicsPack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("empty selected mechanics pack: %v", err)
 	}
-	var got rule.Config
+	var got rulepack.ProcessorConfigDoc
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("decode composed rule config: %v", err)
 	}
-	if want := fixedRuleConfig(t); !reflect.DeepEqual(got, want) {
-		t.Fatal("empty mechanics pack changed the fixed engine rule configuration")
+	base := fixedRuleConfig(t)
+	if len(got.InlineRules) != len(base.InlineRules) || got.EnableGraphIntegration || len(got.ProjectionContracts) != 0 {
+		t.Fatalf("empty mechanics pack changed fixed settings: rules=%d/%d graph=%v contracts=%d",
+			len(got.InlineRules), len(base.InlineRules), got.EnableGraphIntegration, len(got.ProjectionContracts))
 	}
 }
 
@@ -340,36 +450,15 @@ func TestNarrowWorldDefinition_ProducesDisjointInstancePatterns(t *testing.T) {
 		Entity: rule.EntityConfig{
 			Pattern: "*.*.*.world.item.*",
 		},
-		RelatedPatterns: []string{
-			"*.*.*.world.location.*",
-			"c360.*.*.world.character.rook",
-		},
 	}
 
 	for _, tc := range []struct {
 		platform string
 		worldNS  string
 		primary  string
-		related  []string
 	}{
-		{
-			platform: "dep1",
-			worldNS:  "one",
-			primary:  "c360.dep1.one.world.item.*",
-			related: []string{
-				"c360.dep1.one.world.location.*",
-				"c360.dep1.one.world.character.rook",
-			},
-		},
-		{
-			platform: "staging",
-			worldNS:  "two",
-			primary:  "c360.staging.two.world.item.*",
-			related: []string{
-				"c360.staging.two.world.location.*",
-				"c360.staging.two.world.character.rook",
-			},
-		},
+		{platform: "dep1", worldNS: "one", primary: "c360.dep1.one.world.item.*"},
+		{platform: "staging", worldNS: "two", primary: "c360.staging.two.world.item.*"},
 	} {
 		t.Run(tc.worldNS, func(t *testing.T) {
 			plan := &world.Plan{Org: "c360", Platform: tc.platform, WorldNS: tc.worldNS, TemplateID: "starter"}
@@ -377,19 +466,15 @@ func TestNarrowWorldDefinition_ProducesDisjointInstancePatterns(t *testing.T) {
 			if err != nil {
 				t.Fatalf("narrowWorldDefinition: %v", err)
 			}
-			if got.Entity.Pattern != tc.primary || !reflect.DeepEqual(got.RelatedPatterns, tc.related) {
-				t.Fatalf("narrowed patterns = primary %q related %v, want %q and %v",
-					got.Entity.Pattern, got.RelatedPatterns, tc.primary, tc.related)
+			if got.Entity.Pattern != tc.primary {
+				t.Fatalf("narrowed pattern = %q, want %q", got.Entity.Pattern, tc.primary)
 			}
 		})
 	}
 }
 
-// Exercises a real package-authored starter rule against a configured
-// deployment platform other than "semmachina" (ADR-102).
 // spec: world-loading / Deterministic template-to-instance ID mapping
 // spec: experience-packs / Selected world reactions cannot own engine orchestration
-// spec: world-loading / Deterministic template-to-instance ID mapping
 func TestSelectedStarterRule_NarrowsAndMatchesNonSemmachinaPlatform(t *testing.T) {
 	starterFS, err := fixtures.StarterWorld()
 	if err != nil {
@@ -412,8 +497,8 @@ func TestSelectedStarterRule_NarrowsAndMatchesNonSemmachinaPlatform(t *testing.T
 	if err != nil {
 		t.Fatalf("read starter rule: %v", err)
 	}
-	var mercy rule.Definition
-	if err := json.Unmarshal(raw, &mercy); err != nil {
+	mercy, err := rule.DecodeDefinition(raw, "rules/10-wounded-earns-mercy.json")
+	if err != nil {
 		t.Fatalf("decode starter rule: %v", err)
 	}
 	narrowed, err := narrowWorldDefinition(plan, mercy)
@@ -435,36 +520,27 @@ func TestSelectedStarterRule_NarrowsAndMatchesNonSemmachinaPlatform(t *testing.T
 	}
 }
 
-func TestRuleProcessorConfig_WatchesOnlyNarrowedPrimaryWorldPatterns(t *testing.T) {
+// spec: runtime-composition / Activation barriers use registered upstream component managers
+func TestValidateOfflineComposition_AcceptsValidBootTopology(t *testing.T) {
 	registerRuleSelectionPredicates(t)
-	definition := strings.Replace(
-		worldRuleJSON("world-related", "item.attribute.quantity"),
-		`"conditions":`,
-		`"related_patterns":["*.*.*.world.location.*"],"conditions":`,
-		1,
-	)
-	engine := ruleSelectionEngine(t, []string{"rules/selected.json"}, map[string]string{
-		"rules/selected.json": definition,
-	})
-	raw, err := engine.ruleProcessorConfig()
+	engine := ruleSelectionEngine(t, nil, nil)
+	graphConfigs, err := graphComponentConfigs()
+	if err != nil {
+		t.Fatalf("graphComponentConfigs: %v", err)
+	}
+	agenticConfigs, err := engine.agenticComponentConfigs()
+	if err != nil {
+		t.Fatalf("agenticComponentConfigs: %v", err)
+	}
+	ruleRaw, err := engine.ruleProcessorConfig()
 	if err != nil {
 		t.Fatalf("ruleProcessorConfig: %v", err)
 	}
-	var config rule.Config
-	if err := json.Unmarshal(raw, &config); err != nil {
-		t.Fatalf("decode config: %v", err)
+	ruleConfigs := ssconfig.ComponentConfigs{
+		"rule-processor": componentConfig("rule-processor", setypes.ComponentTypeProcessor, ruleRaw),
 	}
-	worldDefinition := config.InlineRules[len(config.InlineRules)-1]
-	if got, want := worldDefinition.RelatedPatterns,
-		[]string{"c360.local.mechanics.world.location.*"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("narrowed related patterns = %v, want %v", got, want)
-	}
-	patterns := config.EntityWatchBuckets[rulepack.EntityStatesBucket]
-	if slices.Contains(patterns, "c360.local.mechanics.world.location.*") {
-		t.Fatalf("related pattern entered primary entity watchers: %v", patterns)
-	}
-	if !slices.Contains(patterns, "c360.local.mechanics.world.item.*") {
-		t.Fatalf("narrowed primary pattern missing from entity watchers: %v", patterns)
+	if err := engine.validateOfflineComposition(graphConfigs, agenticConfigs, ruleConfigs); err != nil {
+		t.Fatalf("validateOfflineComposition: %v", err)
 	}
 }
 
@@ -506,7 +582,7 @@ func TestValidateCachedPersonas_RejectsEveryRecordBeforePersistence(t *testing.T
 }
 
 func TestNarrowWorldDefinition_RefusesUnscopeableOrIncompatibleRules(t *testing.T) {
-	plan := &world.Plan{Org: "c360", WorldNS: "one", TemplateID: "starter"}
+	plan := &world.Plan{Org: "c360", Platform: "local", WorldNS: "one", TemplateID: "starter"}
 	for name, definition := range map[string]rule.Definition{
 		"incompatible primary literal": {
 			ID: "bad-primary", Type: "expression",
@@ -515,16 +591,6 @@ func TestNarrowWorldDefinition_RefusesUnscopeableOrIncompatibleRules(t *testing.
 		"invalid primary shape": {
 			ID: "invalid-primary", Type: "expression",
 			Entity: rule.EntityConfig{Pattern: "*.*.*.item.*"},
-		},
-		"incompatible related literal": {
-			ID: "bad-related", Type: "expression",
-			Entity:          rule.EntityConfig{Pattern: "*.*.*.*.item.*"},
-			RelatedPatterns: []string{"*.semmachina.other.*.location.*"},
-		},
-		"invalid related shape": {
-			ID: "invalid-related", Type: "expression",
-			Entity:          rule.EntityConfig{Pattern: "*.*.*.*.item.*"},
-			RelatedPatterns: []string{"*.*.*.location.*"},
 		},
 		"expression without entity pattern": {
 			ID: "global-expression", Type: "expression",
@@ -552,13 +618,13 @@ func registerRuleSelectionPredicates(t *testing.T) {
 	}
 }
 
-func fixedRuleConfig(t *testing.T) rule.Config {
+func fixedRuleConfig(t *testing.T) rulepack.ProcessorConfigDoc {
 	t.Helper()
 	raw, err := rulepack.ProcessorConfig()
 	if err != nil {
 		t.Fatalf("fixed rule config: %v", err)
 	}
-	var config rule.Config
+	var config rulepack.ProcessorConfigDoc
 	if err := json.Unmarshal(raw, &config); err != nil {
 		t.Fatalf("decode fixed rule config: %v", err)
 	}
@@ -634,9 +700,6 @@ func ruleSelectionCatalog(selected []string, files map[string]string) string {
 			unselected = append(unselected, name)
 		}
 	}
-	// Catalog loading sorts each file list, so intentionally leave the selected
-	// input in caller order: the resolved Plan, not map or authoring order, is the
-	// deterministic runtime contract under test.
 	var catalog strings.Builder
 	catalog.WriteString("version: 1\ndefaults:\n  persona_pack: selected\n  mechanics_pack: selected\n")
 	catalog.WriteString("persona_packs:\n  selected:\n    files:\n")

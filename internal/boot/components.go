@@ -5,23 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync/atomic"
 
-	secomponent "github.com/c360studio/semengine/component"
-	sestorage "github.com/c360studio/semengine/storage"
-	"github.com/c360studio/semstreams/component"
-	ssconfig "github.com/c360studio/semstreams/config"
-	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/pkg/lifecycle"
-	"github.com/c360studio/semstreams/pkg/projection"
-	graphindex "github.com/c360studio/semstreams/processor/graph-index"
-	graphingest "github.com/c360studio/semstreams/processor/graph-ingest"
-	"github.com/c360studio/semstreams/processor/rule"
-	"github.com/c360studio/semstreams/service"
-	legacystorage "github.com/c360studio/semstreams/storage"
-	"github.com/c360studio/semstreams/storage/objectstore"
-	"github.com/c360studio/semstreams/types"
+	"github.com/c360studio/semengine/component"
+	"github.com/c360studio/semengine/composition"
+	ssconfig "github.com/c360studio/semengine/config"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/pkg/lifecycle"
+	"github.com/c360studio/semengine/pkg/projection"
+	graphindex "github.com/c360studio/semengine/processor/graph-index"
+	graphingest "github.com/c360studio/semengine/processor/graph-ingest"
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/service"
+	"github.com/c360studio/semengine/storage/objectstore"
+	"github.com/c360studio/semengine/types"
+	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/c360studio/semmachina/internal/caseflow"
 	"github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -43,46 +45,63 @@ func marshalComponentConfig(value any) (json.RawMessage, error) {
 	return raw, nil
 }
 
-// prepareComponentBarriers admits every framework component before the first
-// activation. The Sequence owns ordering between these immutable managers;
-// ComponentManager owns lifecycle inside each barrier.
+// prepareComponentBarriers admits every SemEngine framework component before
+// the first activation. The Sequence owns ordering between these immutable
+// managers; ComponentManager owns lifecycle inside each barrier.
 func (e *Engine) prepareComponentBarriers(ctx context.Context) error {
 	e.lifecycle = lifecycle.NewManager(e.client, e.log())
+	if err := e.lifecycle.Register(caseflow.Workflow()); err != nil {
+		return fmt.Errorf("register case lifecycle: %w", err)
+	}
 
-	graphRegistry := component.NewRegistry(component.WithLogger(e.log()))
+	graphConfigs, err := graphComponentConfigs()
+	if err != nil {
+		return err
+	}
+	agenticConfigs, err := e.agenticComponentConfigs()
+	if err != nil {
+		return err
+	}
+	ruleRaw, err := e.ruleProcessorConfig()
+	if err != nil {
+		return fmt.Errorf("build the rule processor configuration: %w", err)
+	}
+	ruleConfigs := ssconfig.ComponentConfigs{
+		"rule-processor": componentConfig("rule-processor", types.ComponentTypeProcessor, ruleRaw),
+	}
+
+	// Validate the combined manifest offline once via SemEngine's
+	// composition.Validate before constructing or starting any barrier.
+	if err := e.validateOfflineComposition(graphConfigs, agenticConfigs, ruleConfigs); err != nil {
+		return err
+	}
+
+	graphRegistry := component.NewRegistry()
 	if err := graphingest.Register(graphRegistry); err != nil {
 		return fmt.Errorf("register graph-ingest: %w", err)
 	}
 	if err := graphindex.Register(graphRegistry); err != nil {
 		return fmt.Errorf("register graph-index: %w", err)
 	}
-	graphConfigs, err := graphComponentConfigs()
+	graphBarrier, err := e.newComponentManager(ctx, "graph", graphRegistry, graphConfigs)
 	if err != nil {
 		return err
 	}
-	graphManager, err := e.newComponentManager(ctx, "graph", graphRegistry, graphConfigs)
-	if err != nil {
-		return err
-	}
-	e.graphManager = graphManager
+	e.graphManager = graphBarrier.manager
 
 	e.verdictContract = persona.DefaultVerdictContract()
 	e.tools = persona.NewToolRegistry()
-	agenticRegistry := component.NewRegistry(component.WithLogger(e.log()))
+	agenticRegistry := component.NewRegistry()
 	if err := objectstore.Register(agenticRegistry); err != nil {
 		return fmt.Errorf("register objectstore: %w", err)
 	}
-	agenticConfigs, err := e.agenticComponentConfigs()
+	agenticBarrier, err := e.newComponentManager(ctx, "agentic", agenticRegistry, agenticConfigs)
 	if err != nil {
 		return err
 	}
-	agenticManager, err := e.newComponentManager(ctx, "agentic", agenticRegistry, agenticConfigs)
-	if err != nil {
-		return err
-	}
-	e.agenticManager = agenticManager
+	e.agenticManager = agenticBarrier.manager
 
-	managedBackend, err := content.NewManagedBackend(e.seClient, legacyManagedLookup{manager: agenticManager}, e.cfg.ContentBucket)
+	managedBackend, err := content.NewManagedBackend(e.client, storeProviderLookup{barrier: agenticBarrier}, e.cfg.ContentBucket)
 	if err != nil {
 		return err
 	}
@@ -95,34 +114,81 @@ func (e *Engine) prepareComponentBarriers(ctx context.Context) error {
 		return err
 	}
 
-	ruleRaw, err := e.ruleProcessorConfig()
-	if err != nil {
-		return fmt.Errorf("build the rule processor configuration: %w", err)
-	}
-	ruleRegistry := component.NewRegistry(component.WithLogger(e.log()))
-	if err := rule.Register(ruleRegistry); err != nil {
+	ruleRegistry := component.NewRegistry()
+	if err := rule.RegisterWith(ruleRegistry, rule.Extensions{LifecycleManager: e.lifecycle}); err != nil {
 		return fmt.Errorf("register rule-processor: %w", err)
 	}
-	ruleManager, err := e.newComponentManager(ctx, "rule", ruleRegistry, ssconfig.ComponentConfigs{
-		"rule-processor": componentConfig("rule-processor", types.ComponentTypeProcessor, ruleRaw),
-	})
+	ruleBarrier, err := e.newRuleBarrier(ruleRegistry, ruleConfigs[ruleProcessorComponent])
 	if err != nil {
 		return err
 	}
-	e.ruleManager = ruleManager
-	if err := bindRulePackProjection(e.client, ruleManager); err != nil {
+	e.ruleBarrier = ruleBarrier
+	if err := bindRulePackProjection(e.client, ruleBarrier.discoverable); err != nil {
 		return err
 	}
 
-	return validateUnionManifest(graphManager, agenticManager, ruleManager)
+	return validateUnionManifest(graphBarrier, agenticBarrier, ruleBarrier.asManifestBarrier())
 }
 
-// graphComponentConfigs serializes explicit defaults because ComponentConfig
-// crosses ConfigManager's JSON boundary. A nil RawMessage becomes JSON null;
-// graph-ingest decodes null as a zero Config and deliberately does not invent
-// missing port declarations, so generic best-effort admission would drop the
-// sole graph writer. Explicit defaults make the admitted topology visible and
-// stable at the composition root.
+func (e *Engine) validateOfflineComposition(
+	groups ...ssconfig.ComponentConfigs,
+) error {
+	catalog := component.NewRegistry()
+	if err := graphingest.Register(catalog); err != nil {
+		return fmt.Errorf("offline catalog graph-ingest: %w", err)
+	}
+	if err := graphindex.Register(catalog); err != nil {
+		return fmt.Errorf("offline catalog graph-index: %w", err)
+	}
+	if err := objectstore.Register(catalog); err != nil {
+		return fmt.Errorf("offline catalog objectstore: %w", err)
+	}
+	var ruleErr error
+	if e.lifecycle != nil {
+		ruleErr = rule.RegisterWith(catalog, rule.Extensions{LifecycleManager: e.lifecycle})
+	} else {
+		ruleErr = rule.Register(catalog)
+	}
+	if ruleErr != nil {
+		return fmt.Errorf("offline catalog rule-processor: %w", ruleErr)
+	}
+
+	combined := make(ssconfig.ComponentConfigs)
+	for _, group := range groups {
+		for name, entry := range group {
+			if _, exists := combined[name]; exists {
+				return fmt.Errorf("offline composition: duplicate component instance %q", name)
+			}
+			combined[name] = entry
+		}
+	}
+	streams := streamDeclarations(e.cfg.Org)
+	cfg := &ssconfig.Config{
+		Version: componentConfigVersion,
+		Platform: ssconfig.PlatformConfig{
+			Org: e.cfg.Org, ID: "semmachina-" + e.cfg.WorldNS, Type: "application", Environment: "runtime",
+		},
+		Streams:         streams.Streams,
+		ArchivalStreams: streams.ArchivalStreams,
+		Components:      combined,
+	}
+	result, err := composition.Validate(catalog, cfg)
+	if err != nil {
+		return fmt.Errorf("offline composition validate: %w", err)
+	}
+	if len(result.Errors) > 0 {
+		msgs := make([]string, 0, len(result.Errors))
+		for _, finding := range result.Errors {
+			msgs = append(msgs, fmt.Sprintf("%s (%s): %s", finding.Component, finding.Type, finding.Message))
+		}
+		return fmt.Errorf("offline composition validation failed: %s", strings.Join(msgs, "; "))
+	}
+	return nil
+}
+
+// graphComponentConfigs serializes explicit SemEngine defaults (which omit
+// ports.outputs because graph-ingest and graph-index declare owned buckets via
+// DeclarePorts).
 func graphComponentConfigs() (ssconfig.ComponentConfigs, error) {
 	ingestRaw, err := marshalComponentConfig(graphingest.DefaultConfig())
 	if err != nil {
@@ -138,18 +204,94 @@ func graphComponentConfigs() (ssconfig.ComponentConfigs, error) {
 	}, nil
 }
 
-func bindRulePackProjection(client *natsclient.Client, manager *service.ComponentManager) error {
-	if client == nil || manager == nil {
-		return errors.New("bind rule-pack projection: NATS client and component manager are required")
+type componentBarrier struct {
+	manager  *service.ComponentManager
+	services *service.Manager
+	// Standalone component fallback for the rule barrier, which cannot share a
+	// single ComponentManager with graph-ingest without losing boot step ordering
+	// between StepGraph, StepWorld, and StepRules (SemEngine's ComponentManager
+	// validates graph_mutations providers within its own component set).
+	standaloneName string
+	standalone     component.Discoverable
+}
+
+type ruleComponentBarrier struct {
+	discoverable component.Discoverable
+	lifecycle    component.LifecycleComponent
+	started      atomic.Bool
+}
+
+func (b *ruleComponentBarrier) Start(ctx context.Context) error {
+	if err := b.lifecycle.Start(ctx); err != nil {
+		return err
 	}
-	managed := manager.GetManagedComponents()[ruleProcessorComponent]
-	if managed == nil {
-		return fmt.Errorf("bind rule-pack projection: component %q is not admitted", ruleProcessorComponent)
+	b.started.Store(true)
+	return nil
+}
+
+func (b *ruleComponentBarrier) Stop(ctx context.Context) error {
+	b.started.Store(false)
+	return b.lifecycle.Stop(ctx)
+}
+
+func (b *ruleComponentBarrier) isStarted() bool {
+	return b != nil && b.started.Load()
+}
+
+func (b *ruleComponentBarrier) asManifestBarrier() componentBarrier {
+	return componentBarrier{standaloneName: ruleProcessorComponent, standalone: b.discoverable}
+}
+
+func (e *Engine) newRuleBarrier(
+	registry *component.Registry,
+	cfg types.ComponentConfig,
+) (*ruleComponentBarrier, error) {
+	created, err := registry.CreateComponent(ruleProcessorComponent, cfg, component.Dependencies{
+		NATSClient:      e.client,
+		Logger:          e.log(),
+		Platform:        types.PlatformMeta{Org: e.cfg.Org, Platform: DefaultPlatform},
+		PayloadRegistry: e.cfg.Registry,
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build rule component: %w", err)
 	}
-	binder, ok := managed.Component.(service.ProjectionBinder)
+	lc, ok := created.(component.LifecycleComponent)
+	if !ok {
+		return nil, fmt.Errorf("build rule component: %q is a %T, not a LifecycleComponent", ruleProcessorComponent, created)
+	}
+	if err := lc.Initialize(); err != nil {
+		return nil, fmt.Errorf("initialize rule component: %w", err)
+	}
+	return &ruleComponentBarrier{discoverable: created, lifecycle: lc}, nil
+}
+
+type storeProviderLookup struct {
+	barrier componentBarrier
+}
+
+func (l storeProviderLookup) Component(name string) component.Discoverable {
+	if l.barrier.manager == nil || l.barrier.services == nil {
+		return nil
+	}
+	if _, ok := l.barrier.manager.GetComponentStatus()[name]; !ok {
+		return nil
+	}
+	providers := service.ComponentsImplementing[component.StoreProvider](l.barrier.services)
+	if len(providers) != 1 {
+		return nil
+	}
+	discoverable, _ := providers[0].(component.Discoverable)
+	return discoverable
+}
+
+func bindRulePackProjection(client *natsclient.Client, discoverable component.Discoverable) error {
+	if client == nil || discoverable == nil {
+		return errors.New("bind rule-pack projection: NATS client and rule processor are required")
+	}
+	binder, ok := discoverable.(service.ProjectionBinder)
 	if !ok {
 		return fmt.Errorf("bind rule-pack projection: component %q is a %T, not a projection binder",
-			ruleProcessorComponent, managed.Component)
+			ruleProcessorComponent, discoverable)
 	}
 	if err := binder.PreflightProjectionMutations(); err != nil {
 		return fmt.Errorf("preflight selected mechanics projection: %w", err)
@@ -164,54 +306,181 @@ func bindRulePackProjection(client *natsclient.Client, manager *service.Componen
 	if err != nil {
 		return fmt.Errorf("build predicate reconciler for rule pack %q: %w", packID, err)
 	}
-	if err := binder.SetPredicateReconciler(reconciler); err != nil {
+	wrapped := &crossSourceRuleReconciler{client: reconciler, contracts: indexContractPredicates(contracts)}
+	if err := binder.SetPredicateReconciler(wrapped); err != nil {
 		return fmt.Errorf("inject predicate reconciler for rule pack %q: %w", packID, err)
 	}
 	return nil
 }
 
+// crossSourceRuleReconciler adapts SemEngine's source-scoped ReconcilePredicates
+// for world-mechanics rules whose actions clear or overwrite predicates
+// originally seeded by world-import or updated by effect-applier.
+type crossSourceRuleReconciler struct {
+	client    *projection.MutationClient
+	contracts map[string]map[string]map[string]struct{}
+}
+
+func indexContractPredicates(contracts []projection.Contract) map[string]map[string]map[string]struct{} {
+	out := make(map[string]map[string]map[string]struct{}, len(contracts))
+	for _, contract := range contracts {
+		groups := make(map[string]map[string]struct{}, len(contract.Groups))
+		for _, group := range contract.Groups {
+			preds := make(map[string]struct{}, len(group.Predicates))
+			for _, p := range group.Predicates {
+				preds[p] = struct{}{}
+			}
+			groups[group.Name] = preds
+		}
+		out[contract.Name] = groups
+	}
+	return out
+}
+
+func (r *crossSourceRuleReconciler) Reconcile(ctx context.Context, req projection.ReconcileMutation) (projection.MutationReceipt, error) {
+	preds := r.contracts[req.Contract][req.Group]
+	if len(preds) == 0 {
+		return r.client.Reconcile(ctx, req)
+	}
+	exact, err := r.client.ReadAuthoritative(ctx, req.EntityID)
+	if err != nil {
+		return r.client.Reconcile(ctx, req)
+	}
+	seen := make(map[string]struct{})
+	for _, triple := range exact.Entity.Triples {
+		if _, ok := preds[triple.Predicate]; ok && triple.Source != "" && triple.Source != req.Metadata.Source {
+			seen[triple.Source] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return r.client.Reconcile(ctx, req)
+	}
+	foreign := make([]string, 0, len(seen))
+	for src := range seen {
+		foreign = append(foreign, src)
+	}
+	slices.Sort(foreign)
+
+	rev := req.ExpectedRevision
+	if rev == 0 {
+		rev = exact.KVRevision
+	}
+	var receipt projection.MutationReceipt
+	if len(req.Desired) > 0 {
+		writeReq := req
+		writeReq.ExpectedRevision = rev
+		receipt, err = r.client.Reconcile(ctx, writeReq)
+		if err != nil {
+			return projection.MutationReceipt{}, err
+		}
+		rev = receipt.KVRevision
+	}
+	for _, src := range foreign {
+		clearReq := req
+		clearReq.ExpectedRevision = rev
+		clearReq.Desired = nil
+		clearReq.Metadata.Source = src
+		receipt, err = r.client.Reconcile(ctx, clearReq)
+		if err != nil {
+			return projection.MutationReceipt{}, err
+		}
+		rev = receipt.KVRevision
+	}
+	return receipt, nil
+}
+
+func ensureOperatorPlatformIdentity(ctx context.Context, client *natsclient.Client, org, platformID string) error {
+	bucketName, err := ssconfig.BucketName(org, platformID)
+	if err != nil {
+		return fmt.Errorf("name config bucket: %w", err)
+	}
+	kv, err := client.CreateKeyValueBucket(ctx, jetstream.KeyValueConfig{
+		Bucket:      bucketName,
+		Description: "SemMachina platform configuration and authority identity",
+		History:     10,
+	})
+	if err != nil {
+		return fmt.Errorf("open config bucket %s: %w", bucketName, err)
+	}
+	raw, err := json.Marshal(struct {
+		Org  string `json:"org"`
+		Stem string `json:"stem"`
+		ID   string `json:"id"`
+	}{Org: org, Stem: platformID, ID: platformID})
+	if err != nil {
+		return err
+	}
+	if _, err := kv.Create(ctx, "platform_identity", raw); err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
+		return fmt.Errorf("seed platform_identity in %s: %w", bucketName, err)
+	}
+	return nil
+}
+
 func (e *Engine) newComponentManager(
-	_ context.Context,
+	ctx context.Context,
 	barrier string,
 	registry *component.Registry,
 	components ssconfig.ComponentConfigs,
-) (*service.ComponentManager, error) {
+) (componentBarrier, error) {
+	streams := streamDeclarations(e.cfg.Org)
+	platformID := "semmachina-" + e.cfg.WorldNS + "-" + barrier
+	if barrier == "graph" {
+		// Pin the graph barrier's authority identity to DefaultPlatform ("local")
+		// via SemEngine's documented operator platform-identity record so
+		// graph-ingest accepts this deployment's c360.local.<world_ns>.* entities
+		// without minting a random suffix.
+		platformID = DefaultPlatform
+		if err := ensureOperatorPlatformIdentity(ctx, e.client, e.cfg.Org, platformID); err != nil {
+			return componentBarrier{}, fmt.Errorf("pin %s platform identity: %w", barrier, err)
+		}
+	}
 	cfg := &ssconfig.Config{
 		Version: componentConfigVersion,
 		Platform: ssconfig.PlatformConfig{
-			Org: e.cfg.Org, ID: "semmachina-" + e.cfg.WorldNS, Type: "application", Environment: "runtime",
+			Org: e.cfg.Org, ID: platformID, Type: "application", Environment: "runtime",
 		},
-		Components: components,
+		Streams:         streams.Streams,
+		ArchivalStreams: streams.ArchivalStreams,
+		Components:      components,
 	}
 	managerConfig, err := ssconfig.NewConfigManager(cfg, e.client, e.log())
 	if err != nil {
-		return nil, fmt.Errorf("build %s component config manager: %w", barrier, err)
+		return componentBarrier{}, fmt.Errorf("build %s component config manager: %w", barrier, err)
 	}
-	constructed, err := service.NewComponentManager(json.RawMessage(`{"watch_config":false}`), &service.Dependencies{
+	if err := managerConfig.Start(ctx); err != nil {
+		return componentBarrier{}, fmt.Errorf("start %s component config manager: %w", barrier, err)
+	}
+	e.configManagers = append(e.configManagers, managerConfig)
+	platformCfg := managerConfig.GetConfig().Get().Platform
+	constructed, err := service.NewComponentManager(nil, &service.Dependencies{
 		NATSClient: e.client, Logger: e.log(),
-		Platform: types.PlatformMeta{Org: e.cfg.Org, Platform: "semmachina-" + e.cfg.WorldNS},
+		Platform: types.PlatformMeta{Org: platformCfg.Org, Platform: platformCfg.ID},
 		Manager:  managerConfig, ComponentRegistry: registry,
-		PayloadRegistry: e.legacyPayloads, LifecycleManager: e.lifecycle,
+		PayloadRegistry: e.cfg.Registry,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("build %s component manager: %w", barrier, err)
+		return componentBarrier{}, fmt.Errorf("build %s component manager: %w", barrier, err)
 	}
 	manager, ok := constructed.(*service.ComponentManager)
 	if !ok {
-		return nil, fmt.Errorf("build %s component manager: constructor returned %T", barrier, constructed)
+		return componentBarrier{}, fmt.Errorf("build %s component manager: constructor returned %T", barrier, constructed)
 	}
-	managed := manager.GetManagedComponents()
-	if len(managed) != len(components) {
-		return nil, fmt.Errorf("build %s component manager: admitted %d of %d configured components",
-			barrier, len(managed), len(components))
+	statuses := manager.GetComponentStatus()
+	if len(statuses) != len(components) {
+		return componentBarrier{}, fmt.Errorf("build %s component manager: admitted %d of %d configured components",
+			barrier, len(statuses), len(components))
 	}
 	for name := range components {
-		entry := managed[name]
-		if entry == nil || entry.State != component.StateInitialized {
-			return nil, fmt.Errorf("build %s component manager: component %q was not initialized", barrier, name)
+		entry, exists := statuses[name]
+		if !exists || entry.State != component.StateInitialized {
+			return componentBarrier{}, fmt.Errorf("build %s component manager: component %q was not initialized", barrier, name)
 		}
 	}
-	return manager, nil
+	services := service.NewServiceManager(service.NewServiceRegistry())
+	if err := services.RegisterInstance("component-manager", manager); err != nil {
+		return componentBarrier{}, fmt.Errorf("register %s component manager on service manager: %w", barrier, err)
+	}
+	return componentBarrier{manager: manager, services: services}, nil
 }
 
 func (e *Engine) startManager(ctx context.Context, name string, manager *service.ComponentManager) error {
@@ -219,9 +488,9 @@ func (e *Engine) startManager(ctx context.Context, name string, manager *service
 		return fmt.Errorf("%s component manager was not prepared", name)
 	}
 	return e.activateManager(ctx, name, manager, func() error {
-		for componentName, managed := range manager.GetManagedComponents() {
-			if managed.State != component.StateStarted {
-				return fmt.Errorf("component %q is %s", componentName, managed.State)
+		for componentName, status := range manager.GetComponentStatus() {
+			if status.State != component.StateStarted {
+				return fmt.Errorf("component %q is %s", componentName, status.State)
 			}
 		}
 		return nil
@@ -237,9 +506,6 @@ func (e *Engine) activateManager(
 	if manager == nil {
 		return fmt.Errorf("%s component manager was not prepared", name)
 	}
-	// ComponentManager can return from Start after activating an earlier member
-	// of its barrier. Transfer cleanup ownership before the attempt so Engine's
-	// reverse-order unwind also stops a partially started barrier.
 	e.managers = append(e.managers, namedManager{name: name, manager: manager})
 	if err := manager.Start(ctx); err != nil {
 		return fmt.Errorf("start %s component manager: %w", name, err)
@@ -253,10 +519,11 @@ func (e *Engine) activateManager(
 }
 
 func (e *Engine) agenticComponentConfigs() (ssconfig.ComponentConfigs, error) {
-	storageConfig := objectstore.DefaultConfig()
-	storageConfig.BucketName = e.cfg.ContentBucket
-	storageConfig.DataCache.Enabled = false
-	storageRaw, err := marshalComponentConfig(storageConfig)
+	storageRaw, err := marshalComponentConfig(struct {
+		BucketName string `json:"bucket_name"`
+	}{
+		BucketName: e.cfg.ContentBucket,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("encode content objectstore configuration: %w", err)
 	}
@@ -299,60 +566,82 @@ func (e *Engine) registerAgenticTools() error {
 }
 
 // validateUnionManifest validates cross-barrier invariants before the first
-// manager starts. ComponentManager's public flow graph is manager-local, so the
-// composition root folds only declaration facts; it does not reproduce any
-// lifecycle machinery.
-func validateUnionManifest(managers ...*service.ComponentManager) error {
-	groups := make([]map[string]component.Discoverable, len(managers))
-	for index, manager := range managers {
-		if manager == nil {
+// manager starts, retaining exact provider checks that composition.Validate
+// does not establish across separate barrier managers.
+func validateUnionManifest(barriers ...componentBarrier) error {
+	seenNames := make(map[string]string)
+	var all []component.Discoverable
+	for index, barrier := range barriers {
+		if barrier.standalone != nil {
+			if previous, duplicate := seenNames[barrier.standaloneName]; duplicate {
+				return fmt.Errorf("component %q appears in both %s and manager-%d", barrier.standaloneName, previous, index)
+			}
+			seenNames[barrier.standaloneName] = fmt.Sprintf("manager-%d", index)
+			all = append(all, barrier.standalone)
+			continue
+		}
+		if barrier.manager == nil || barrier.services == nil {
 			return fmt.Errorf("component manifest manager %d is nil", index)
 		}
-		groups[index] = manager.ListComponents()
+		for name := range barrier.manager.GetComponentStatus() {
+			if previous, duplicate := seenNames[name]; duplicate {
+				return fmt.Errorf("component %q appears in both %s and manager-%d", name, previous, index)
+			}
+			seenNames[name] = fmt.Sprintf("manager-%d", index)
+		}
+		all = append(all, service.ComponentsImplementing[component.Discoverable](barrier.services)...)
 	}
-	return validateUnionComponents(groups...)
+	return validateUnionDiscoverables(all)
 }
 
 func validateUnionComponents(groups ...map[string]component.Discoverable) error {
-	const (
-		mutationSubject = "graph.mutation.>"
-		mutationType    = "semstreams.graph.mutation"
-		mutationVersion = "v1"
-	)
-	providers := 0
-	storageProviders := 0
 	seenNames := make(map[string]string)
+	var all []component.Discoverable
 	for index, group := range groups {
 		for name, discoverable := range group {
 			if previous, duplicate := seenNames[name]; duplicate {
 				return fmt.Errorf("component %q appears in both %s and manager-%d", name, previous, index)
 			}
 			seenNames[name] = fmt.Sprintf("manager-%d", index)
-			if _, ok := discoverable.(component.StoreProvider); ok {
-				storageProviders++
+			all = append(all, discoverable)
+		}
+	}
+	return validateUnionDiscoverables(all)
+}
+
+func validateUnionDiscoverables(discoverables []component.Discoverable) error {
+	const (
+		mutationSubject = "graph.mutation.>"
+		mutationType    = "semengine.graph.mutation"
+		mutationVersion = "v1"
+	)
+	providers := 0
+	storageProviders := 0
+	for index, discoverable := range discoverables {
+		if _, ok := discoverable.(component.StoreProvider); ok {
+			storageProviders++
+		}
+		for _, port := range append(append([]component.Port(nil), discoverable.InputPorts()...), discoverable.OutputPorts()...) {
+			facts, err := port.Facts()
+			if err != nil {
+				return fmt.Errorf("component %d port %s: %w", index, port.Name, err)
 			}
-			for _, port := range append(append([]component.Port(nil), discoverable.InputPorts()...), discoverable.OutputPorts()...) {
-				facts, err := port.Facts()
-				if err != nil {
-					return fmt.Errorf("component %s port %s: %w", name, port.Name, err)
-				}
-				contract, hasContract := facts.Interface()
-				connections := facts.ConnectionIDs()
-				isMutation := hasContract && contract.Type == mutationType
-				for _, connection := range connections {
-					isMutation = isMutation || strings.HasPrefix(connection, "graph.mutation.")
-				}
-				if !isMutation {
-					continue
-				}
-				if facts.Kind() != component.PortKindNATSRequest || len(connections) != 1 ||
-					connections[0] != mutationSubject || !hasContract || contract.Type != mutationType ||
-					contract.Version != mutationVersion || !port.Required {
-					return fmt.Errorf("component %s port %s is not the canonical required graph mutation port", name, port.Name)
-				}
-				if port.Direction == component.DirectionInput {
-					providers++
-				}
+			contract, hasContract := facts.Interface()
+			connections := facts.ConnectionIDs()
+			isMutation := hasContract && contract.Type == mutationType
+			for _, connection := range connections {
+				isMutation = isMutation || strings.HasPrefix(connection, "graph.mutation.")
+			}
+			if !isMutation {
+				continue
+			}
+			if facts.Kind() != component.PortKindNATSRequest || len(connections) != 1 ||
+				connections[0] != mutationSubject || !hasContract || contract.Type != mutationType ||
+				contract.Version != mutationVersion || !port.Required {
+				return fmt.Errorf("component %d port %s is not the canonical required graph mutation port", index, port.Name)
+			}
+			if port.Direction == component.DirectionInput {
+				providers++
 			}
 		}
 	}
@@ -363,59 +652,4 @@ func validateUnionComponents(groups ...map[string]component.Discoverable) error 
 		return fmt.Errorf("component manifest requires exactly one storage provider, found %d", storageProviders)
 	}
 	return nil
-}
-
-// legacyManagedLookup adapts the live semstreams ComponentManager to SemEngine's
-// content.ComponentLookup until issue #7 migrates objectstore/service to SemEngine.
-// shortcut: remove in #7 when agenticManager/objectstore migrates to semengine/service
-type legacyManagedLookup struct {
-	manager *service.ComponentManager
-}
-
-func (l legacyManagedLookup) Component(name string) secomponent.Discoverable {
-	if l.manager == nil {
-		return nil
-	}
-	d := l.manager.Component(name)
-	if d == nil {
-		return nil
-	}
-	sp, ok := d.(component.StoreProvider)
-	if !ok {
-		return legacyDiscoverable{}
-	}
-	return legacyStoreProvider{provider: sp}
-}
-
-type legacyDiscoverable struct{}
-
-func (legacyDiscoverable) InputPorts() []secomponent.Port    { return nil }
-func (legacyDiscoverable) OutputPorts() []secomponent.Port   { return nil }
-func (legacyDiscoverable) Health() secomponent.HealthStatus  { return secomponent.HealthStatus{} }
-func (legacyDiscoverable) DataFlow() secomponent.FlowMetrics { return secomponent.FlowMetrics{} }
-
-type legacyStoreProvider struct {
-	legacyDiscoverable
-	provider component.StoreProvider
-}
-
-func (p legacyStoreProvider) ProvidedStores() map[string]sestorage.StreamableStore {
-	src := p.provider.ProvidedStores()
-	out := make(map[string]sestorage.StreamableStore, len(src))
-	for k, v := range src {
-		out[k] = legacyStreamableStore{StreamableStore: v}
-	}
-	return out
-}
-
-type legacyStreamableStore struct {
-	legacystorage.StreamableStore
-}
-
-func (s legacyStreamableStore) Get(ctx context.Context, key string) ([]byte, error) {
-	data, err := s.StreamableStore.Get(ctx, key)
-	if errors.Is(err, legacystorage.ErrObjectNotFound) {
-		return nil, fmt.Errorf("%w: %w", sestorage.ErrObjectNotFound, err)
-	}
-	return data, err
 }

@@ -1,13 +1,13 @@
 package vocabulary_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/processor/rule/expression"
 	ssvocab "github.com/c360studio/semengine/vocabulary"
-	// shortcut: semstreams/processor/rule stays live until #7; remove when rule validation migrates to semengine
-	"github.com/c360studio/semstreams/processor/rule"
-	"github.com/c360studio/semstreams/processor/rule/expression"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -148,48 +148,63 @@ func TestRegisterPredicates_OverridesAPriorContradictoryDeclaration(t *testing.T
 // rather than through IsRuleOpaque: this is the gate the rule pack actually
 // faces at load.
 
+// spec: world-loading / Protected truth cannot be authored by package rules
 func TestRuleValidation_RefusesAConditionOnAFictionBearingPredicate(t *testing.T) {
 	defer ssvocab.SnapshotRegistry()()
 	ssvocab.ClearRegistry()
 	if err := vocabulary.RegisterPredicates(); err != nil {
 		t.Fatalf("RegisterPredicates: %v", err)
 	}
+	handlers, err := rule.NewHandlers(nil, rule.HandlerConfig{})
+	if err != nil {
+		t.Fatalf("NewHandlers: %v", err)
+	}
 
 	for _, opaque := range vocabulary.RuleOpaquePredicates() {
-		err := rule.ValidateDefinition(definitionMatching(opaque, "anything"))
+		_, err := rule.Load(definitionMatching(opaque, "anything"), "test", handlers)
 		if err == nil {
 			t.Errorf("a rule branching on %s loaded; M1 is not enforced by the substrate", opaque)
 			continue
 		}
-		if !strings.Contains(err.Error(), "rule-opaque") {
+		if !strings.Contains(err.Error(), "rule-opaque") && !strings.Contains(err.Error(), "opaque") {
 			t.Errorf("%s was refused for the wrong reason: %v", opaque, err)
 		}
 	}
 }
 
+// spec: turn-sequencing / Rule-chain sequencing with conditional roll
 func TestRuleValidation_AcceptsAConditionOnANarrationReference(t *testing.T) {
 	defer ssvocab.SnapshotRegistry()()
 	ssvocab.ClearRegistry()
 	if err := vocabulary.RegisterPredicates(); err != nil {
 		t.Fatalf("RegisterPredicates: %v", err)
 	}
+	handlers, err := rule.NewHandlers(nil, rule.HandlerConfig{})
+	if err != nil {
+		t.Fatalf("NewHandlers: %v", err)
+	}
 
 	definition := definitionMatching(vocabulary.TurnNarrationRef, "")
 	definition.Conditions[0].Operator = "ne"
-	if err := rule.ValidateDefinition(definition); err != nil {
+	if _, err := rule.Load(definition, "test", handlers); err != nil {
 		t.Fatalf("a rule matching %s did not load: %v", vocabulary.TurnNarrationRef, err)
 	}
 }
 
+// spec: world-loading / Protected truth cannot be authored by package rules
 func TestRuleValidation_RefusesAConditionOnAnUnregisteredPredicate(t *testing.T) {
 	defer ssvocab.SnapshotRegistry()()
 	ssvocab.ClearRegistry()
 	if err := vocabulary.RegisterPredicates(); err != nil {
 		t.Fatalf("RegisterPredicates: %v", err)
 	}
+	handlers, err := rule.NewHandlers(nil, rule.HandlerConfig{})
+	if err != nil {
+		t.Fatalf("NewHandlers: %v", err)
+	}
 
 	// Canonical three-segment lower-kebab, and nobody declared it.
-	err := rule.ValidateDefinition(definitionMatching("turn.phase.previous", "accepted"))
+	_, err = rule.Load(definitionMatching("turn.phase.previous", "accepted"), "test", handlers)
 	if err == nil {
 		t.Fatal("a rule branching on an undeclared predicate loaded; registration would then be optional")
 	}
@@ -201,20 +216,25 @@ func TestRuleValidation_RefusesAConditionOnAnUnregisteredPredicate(t *testing.T)
 // A rule ACTION that writes an undeclared predicate is refused on the same
 // gate, which is why the registration pass covers every predicate the engine
 // writes rather than only the ones it matches on.
+// spec: world-loading / Protected truth cannot be authored by package rules
 func TestRuleValidation_RefusesAnActionWritingAnUndeclaredPredicate(t *testing.T) {
 	defer ssvocab.SnapshotRegistry()()
 	ssvocab.ClearRegistry()
 	if err := vocabulary.RegisterPredicates(); err != nil {
 		t.Fatalf("RegisterPredicates: %v", err)
 	}
+	handlers, err := rule.NewHandlers(nil, rule.HandlerConfig{TripleWrites: true})
+	if err != nil {
+		t.Fatalf("NewHandlers: %v", err)
+	}
 
 	definition := definitionMatching(vocabulary.TurnPhaseCurrent, "accepted")
-	definition.OnEnter = []rule.Action{{
-		Type:      rule.ActionTypeAddTriple,
-		Predicate: "turn.phase.previous",
-		Object:    "accepted",
-	}}
-	err := rule.ValidateDefinition(definition)
+	var action rule.Action
+	if err := json.Unmarshal([]byte(`{"type":"add_triple","predicate":"turn.phase.previous","object":"accepted"}`), &action); err != nil {
+		t.Fatalf("decode action: %v", err)
+	}
+	definition.OnEnter = []rule.Action{action}
+	_, err = rule.Load(definition, "test", handlers)
 	if err == nil {
 		t.Fatal("a rule writing an undeclared predicate loaded")
 	}
@@ -229,6 +249,7 @@ func definitionMatching(field vocabulary.Predicate, value string) rule.Definitio
 		Type:    "expression",
 		Enabled: true,
 		Logic:   "and",
+		Entity:  rule.EntityConfig{Pattern: "*.*.*.engine.turn.*"},
 		Conditions: []expression.ConditionExpression{{
 			Field:    field.String(),
 			Operator: "eq",

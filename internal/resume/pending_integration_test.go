@@ -71,7 +71,7 @@ func startPendingWorld(t *testing.T) *pendingWorld {
 		}
 	}
 	return &pendingWorld{
-		client:    harness.SEClient,
+		client:    harness.Client,
 		durable:   harness.Durable,
 		stream:    stream,
 		agent:     agent,

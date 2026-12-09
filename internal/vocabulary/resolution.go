@@ -53,6 +53,13 @@ func (s MechanicSpec) MaxDiceTotal() int { return s.Dice * s.Faces }
 // ValidDie reports whether v is a face this mechanic's dice can show.
 func (s MechanicSpec) ValidDie(v int) bool { return v >= 1 && v <= s.Faces }
 
+// RollBands returns the closed set of outcome bands this mechanic's dice can
+// select (excluding `auto`). Rule packs cross-validate `turn.roll.band` `in`
+// conditions against this set so routing cannot drift from resolution.
+func (s MechanicSpec) RollBands() []OutcomeBand {
+	return RollBands()
+}
+
 // mechanicSpecs is the registry. A mechanic constant with no entry here is
 // caught by TestMechanicSpecs_CoverExactlyTheClosedMechanicSet — an
 // unregistered mechanic is one whose recorded rolls nothing can band.

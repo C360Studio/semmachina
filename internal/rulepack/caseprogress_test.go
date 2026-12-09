@@ -4,20 +4,21 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/processor/rule"
+	"github.com/c360studio/semengine/component"
+	"github.com/c360studio/semengine/processor/rule"
 
 	"github.com/c360studio/semmachina/internal/rulepack"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
+// spec: turn-sequencing / Rule-chain sequencing with conditional roll
 func TestCaseProgressUniversalBarrierIsRoutedAfterDecisionAndKnowledge(t *testing.T) {
 	declare(t)
 	raw, err := rulepack.ProcessorConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg rule.Config
+	var cfg rulepack.ProcessorConfigDoc
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +28,11 @@ func TestCaseProgressUniversalBarrierIsRoutedAfterDecisionAndKnowledge(t *testin
 		portFound = portFound || ok && stream.StreamName == rulepack.StageStream &&
 			len(stream.Subjects) == 1 && stream.Subjects[0] == rulepack.SubjectCaseProgress
 	}
-	for _, definition := range cfg.InlineRules {
+	for _, rawRule := range cfg.InlineRules {
+		definition, err := rule.DecodeDefinition(rawRule, "inline")
+		if err != nil {
+			t.Fatal(err)
+		}
 		switch definition.ID {
 		case "turn-knowledge-committed-records-case-progress":
 			triggerFound = true

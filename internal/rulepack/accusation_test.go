@@ -4,23 +4,24 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/message"
-	"github.com/c360studio/semstreams/processor/rule"
-	"github.com/c360studio/semstreams/processor/rule/expression"
+	"github.com/c360studio/semengine/component"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/processor/rule/expression"
 
 	"github.com/c360studio/semmachina/internal/rulepack"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
+// spec: turn-sequencing / Rule-chain sequencing with conditional roll
 func TestAccusationUniversalBarrierIsRoutedAndRequiredBeforeNarration(t *testing.T) {
 	declare(t)
 	raw, err := rulepack.ProcessorConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg rule.Config
+	var cfg rulepack.ProcessorConfigDoc
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +33,11 @@ func TestAccusationUniversalBarrierIsRoutedAndRequiredBeforeNarration(t *testing
 			portFound = true
 		}
 	}
-	for _, definition := range cfg.InlineRules {
+	for _, rawRule := range cfg.InlineRules {
+		definition, err := rule.DecodeDefinition(rawRule, "inline")
+		if err != nil {
+			t.Fatal(err)
+		}
 		switch definition.ID {
 		case "turn-interpretation-enters-adjudication":
 			interpretationFound = true
@@ -42,7 +47,11 @@ func TestAccusationUniversalBarrierIsRoutedAndRequiredBeforeNarration(t *testing
 			for _, actions := range [][]rule.Action{definition.OnEnter, definition.OnRecovery} {
 				found := false
 				for _, action := range actions {
-					found = found || action.Subject == rulepack.SubjectAccusation
+					subj, err := rulepack.PublishSubject(action)
+					if err != nil {
+						t.Fatal(err)
+					}
+					found = found || subj == rulepack.SubjectAccusation
 				}
 				if !found {
 					t.Fatalf("every committed interpretation does not publish accusation: %#v", actions)

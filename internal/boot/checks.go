@@ -8,11 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/graph/readiness"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/payloadregistry"
-	"github.com/c360studio/semstreams/component"
-	"github.com/c360studio/semstreams/graph"
-	"github.com/c360studio/semstreams/graph/readiness"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/payload"
@@ -113,12 +112,8 @@ func checkStreamCaptures(ctx context.Context, streams streamReader, name string,
 // states all fail closed. The readiness key is never deleted: it is framework
 // operational state with heartbeat-based freshness semantics.
 func (e *Engine) checkRuleProcessorStarted(ctx context.Context) error {
-	if e.ruleManager == nil || !e.ruleManager.IsStarted() {
-		return errors.New("rule processor component manager has not started")
-	}
-	managed := e.ruleManager.GetManagedComponents()[ruleProcessorComponent]
-	if managed == nil || managed.State != component.StateStarted {
-		return fmt.Errorf("rule component manager reports %q is not started", ruleProcessorComponent)
+	if !e.ruleBarrier.isStarted() {
+		return errors.New("rule processor has not started")
 	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, ruleStatusWait)
@@ -136,33 +131,35 @@ type ruleReadinessGeneration struct {
 
 func (e *Engine) captureRuleStatusBaseline(ctx context.Context) error {
 	e.ruleStatusBaseline = 0
-	bucket, err := e.client.GetKeyValueBucket(ctx, readiness.BucketGraphStatus)
+	ruleKey := readiness.RuleKey(rulepack.PackID)
+	bucket, err := e.client.GetKeyValueBucket(ctx, graph.BucketGraphStatus)
 	if errors.Is(err, jetstream.ErrBucketNotFound) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("capture %s/%s generation: %w", readiness.BucketGraphStatus, readiness.KeyRule, err)
+		return fmt.Errorf("capture %s/%s generation: %w", graph.BucketGraphStatus, ruleKey, err)
 	}
-	entry, err := bucket.Get(ctx, readiness.KeyRule)
+	entry, err := bucket.Get(ctx, ruleKey)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("capture %s/%s generation: %w", readiness.BucketGraphStatus, readiness.KeyRule, err)
+		return fmt.Errorf("capture %s/%s generation: %w", graph.BucketGraphStatus, ruleKey, err)
 	}
 	e.ruleStatusBaseline = entry.Revision()
 	return nil
 }
 
 func (e *Engine) readRuleReadinessGeneration(ctx context.Context) ruleReadinessGeneration {
-	bucket, err := e.client.GetKeyValueBucket(ctx, readiness.BucketGraphStatus)
+	ruleKey := readiness.RuleKey(rulepack.PackID)
+	bucket, err := e.client.GetKeyValueBucket(ctx, graph.BucketGraphStatus)
 	if errors.Is(err, jetstream.ErrBucketNotFound) {
 		return ruleReadinessGeneration{}
 	}
 	if err != nil {
 		return ruleReadinessGeneration{reading: readiness.Reading{Err: err}}
 	}
-	entry, err := bucket.Get(ctx, readiness.KeyRule)
+	entry, err := bucket.Get(ctx, ruleKey)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return ruleReadinessGeneration{}
 	}
@@ -172,12 +169,12 @@ func (e *Engine) readRuleReadinessGeneration(ctx context.Context) ruleReadinessG
 	var status graph.IndexStatusResponse
 	if err := json.Unmarshal(entry.Value(), &status); err != nil {
 		return ruleReadinessGeneration{revision: entry.Revision(), reading: readiness.Reading{
-			Known: true, Err: fmt.Errorf("decode %s/%s: %w", readiness.BucketGraphStatus, readiness.KeyRule, err),
+			Known: true, Err: fmt.Errorf("decode %s/%s: %w", graph.BucketGraphStatus, ruleKey, err),
 		}}
 	}
 	age := time.Since(entry.Created())
 	return ruleReadinessGeneration{revision: entry.Revision(), reading: readiness.Reading{
-		Known: true, Fresh: age <= readiness.FreshnessWindow(readiness.DefaultHeartbeat), Age: age, Status: status,
+		Known: true, Fresh: age <= 3*readiness.DefaultHeartbeat, Age: age, Status: status,
 	}}
 }
 
@@ -302,7 +299,7 @@ var (
 // checkAgenticBridges proves the owned persona runner's durable task consumer
 // is bound on AGENT and every persona's terminal tool is registered.
 func (e *Engine) checkAgenticBridges(ctx context.Context) error {
-	stream, err := e.seClient.GetStream(ctx, persona.TaskStream)
+	stream, err := e.client.GetStream(ctx, persona.TaskStream)
 	if err != nil {
 		return fmt.Errorf("read the %s stream: %w", persona.TaskStream, err)
 	}

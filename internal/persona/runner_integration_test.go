@@ -34,7 +34,7 @@ import (
 // spec: runtime-composition / World-scoped persona fragment store
 func TestPersonaStore_IsolatesWorldsAndOrdersFragmentsDeterministically(t *testing.T) {
 	ctx := t.Context()
-	seClient := testinfra.Require(t).SEClient
+	seClient := testinfra.Require(t).Client
 
 	storeA, err := persona.NewStore(seClient, "world-alpha")
 	if err != nil {
@@ -82,7 +82,7 @@ func TestPersonaStore_IsolatesWorldsAndOrdersFragmentsDeterministically(t *testi
 // spec: runtime-composition / Owned bounded persona runner
 func TestRunner_SelfCorrectionSpendAttributionAndCapExhaustion(t *testing.T) {
 	ctx := t.Context()
-	seClient := testinfra.Require(t).SEClient
+	seClient := testinfra.Require(t).Client
 
 	if _, err := seClient.EnsureStream(ctx, jetstream.StreamConfig{
 		Name:      persona.TaskStream,
@@ -415,7 +415,7 @@ func (r *recordingToolExecutor) Execute(_ context.Context, call persona.ToolCall
 // spec: runtime-composition / World-scoped persona fragment store
 func TestPersonaStore_RejectsMalformedKVRecordsOnRead(t *testing.T) {
 	ctx := t.Context()
-	seClient := testinfra.Require(t).SEClient
+	seClient := testinfra.Require(t).Client
 
 	t.Run("unknown field in KV record is rejected", func(t *testing.T) {
 		store, err := persona.NewStore(seClient, "bad-unknown-world")
@@ -1706,7 +1706,7 @@ func (f chatClientFunc) ChatCompletion(ctx context.Context, req modelwire.ChatCo
 func setupRunnerInfra(t *testing.T, worldNS string) (*natsclient.Client, *message.Decoder, *persona.Store) {
 	t.Helper()
 	ctx := t.Context()
-	seClient := testinfra.Require(t).SEClient
+	seClient := testinfra.Require(t).Client
 	if _, err := seClient.EnsureStream(ctx, jetstream.StreamConfig{
 		Name:      persona.TaskStream,
 		Subjects:  persona.AgentStreamSubjects(),

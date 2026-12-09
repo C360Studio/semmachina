@@ -60,11 +60,11 @@ func startLive(t *testing.T) *live {
 	harness := testinfra.Require(t)
 	namespace := fmt.Sprintf("w%d", namespaceCounter.Add(1))
 
-	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	backend, err := content.NewObjectStore(t.Context(), harness.SEClient,
+	backend, err := content.NewObjectStore(t.Context(), harness.Client,
 		content.WithBucket("PERSONA_"+namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
@@ -312,7 +312,7 @@ func TestIntegration_NarrationLandsOnePointerAndTheProseSurvives(t *testing.T) {
 
 	// A genuinely fresh handle with a cold cache: a cached read would prove only
 	// that this process remembers what it just wrote.
-	reader := freshContentStore(t, world.harness.SEClient, ref.Instance)
+	reader := freshContentStore(t, world.harness.Client, ref.Instance)
 	stored, err := reader.GetNarration(t.Context(), ref)
 	if err != nil {
 		t.Fatalf("the prose is not readable through the reference the turn carries: %v", err)

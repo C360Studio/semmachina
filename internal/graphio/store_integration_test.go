@@ -32,24 +32,6 @@ import (
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
-type campaignEnvelopeStub struct{}
-
-func (*campaignEnvelopeStub) Schema() message.Type {
-	return message.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion}
-}
-func (*campaignEnvelopeStub) Validate() error              { return nil }
-func (*campaignEnvelopeStub) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
-func (*campaignEnvelopeStub) UnmarshalJSON([]byte) error   { return nil }
-
-type turnStateEnvelopeStub struct{}
-
-func (*turnStateEnvelopeStub) Schema() message.Type {
-	return message.Type{Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion}
-}
-func (*turnStateEnvelopeStub) Validate() error              { return nil }
-func (*turnStateEnvelopeStub) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
-func (*turnStateEnvelopeStub) UnmarshalJSON([]byte) error   { return nil }
-
 func startRealSemEngineIngest(t *testing.T) (*graphio.Store, *natsclient.Client) {
 	t.Helper()
 	if os.Getenv(testinfra.SkipEnv) != "" {
@@ -109,22 +91,6 @@ func startRealSemEngineIngest(t *testing.T) (*graphio.Store, *natsclient.Client)
 	reg := payloadregistry.New()
 	if err := payload.RegisterAllPayloads(reg); err != nil {
 		t.Fatalf("RegisterAllPayloads: %v", err)
-	}
-	// SemEngine graph-ingest requires every atomic-create MessageType to be
-	// registered in PayloadRegistry (recorded for #7 boot cutover).
-	if err := reg.Register(&payloadregistry.Registration{
-		Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion,
-		Description: "Campaign entity provenance envelope for atomic create",
-		Factory:     func() any { return &campaignEnvelopeStub{} },
-	}); err != nil {
-		t.Fatalf("register campaign_entity: %v", err)
-	}
-	if err := reg.Register(&payloadregistry.Registration{
-		Domain: payload.Domain, Category: payload.CategoryTurnState, Version: payload.SchemaVersion,
-		Description: "Turn entity provenance envelope for atomic create",
-		Factory:     func() any { return &turnStateEnvelopeStub{} },
-	}); err != nil {
-		t.Fatalf("register turn_state: %v", err)
 	}
 
 	cfg := graphingest.DefaultConfig()

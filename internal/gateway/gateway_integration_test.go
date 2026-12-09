@@ -86,7 +86,7 @@ func startGateway(t *testing.T) *liveGateway {
 	harness := testinfra.Require(t)
 
 	namespace := fmt.Sprintf("gww%d", integrationCounter.Add(1))
-	store, err := graphio.NewStore(harness.SEClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(harness.Client)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -171,7 +171,7 @@ func (l *liveGateway) bornPlayer(t *testing.T) {
 func (l *liveGateway) startIntake(t *testing.T) {
 	t.Helper()
 
-	backend, err := content.NewObjectStore(t.Context(), l.harness.SEClient,
+	backend, err := content.NewObjectStore(t.Context(), l.harness.Client,
 		content.WithBucket("GW_CONTENT_"+l.namespace))
 	if err != nil {
 		t.Fatalf("NewObjectStore: %v", err)
@@ -190,7 +190,7 @@ func (l *liveGateway) startIntake(t *testing.T) {
 	l.recorder = recorder
 
 	intake, err := turn.NewIntake(
-		l.harness.Durable, recorder, message.NewDecoder(l.harness.SERegistry),
+		l.harness.Durable, recorder, message.NewDecoder(l.harness.Registry),
 		turn.WithStream(l.stream, l.subject),
 		turn.WithConsumerName(l.consumer))
 	if err != nil {
@@ -199,7 +199,7 @@ func (l *liveGateway) startIntake(t *testing.T) {
 	if err := intake.Start(t.Context()); err != nil {
 		t.Fatalf("Start intake: %v", err)
 	}
-	t.Cleanup(func() { l.harness.Client.StopConsumer(l.stream, l.consumer) })
+	t.Cleanup(func() { l.harness.Durable.StopConsumer(l.stream, l.consumer) })
 }
 
 func (l *liveGateway) authenticate(t *testing.T, connID string) *gateway.Session {
@@ -376,7 +376,7 @@ func TestIntegration_ASecondTurnLeavesThePlayerHoldingOnePointer(t *testing.T) {
 		triples[index].Context = appendRequestID
 	}
 	appendClient, err := projection.NewMutationClient(projection.MutationClientConfig{
-		NATS: live.harness.SEClient,
+		NATS: live.harness.Client,
 		Contracts: []projection.Contract{{
 			Name:          "test-player-current-turn-append",
 			MessageType:   types.Type{Domain: payload.Domain, Category: payload.CategoryWorldEntity, Version: payload.SchemaVersion},

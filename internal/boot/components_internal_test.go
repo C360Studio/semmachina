@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c360studio/semstreams/component"
-	graphindex "github.com/c360studio/semstreams/processor/graph-index"
-	graphingest "github.com/c360studio/semstreams/processor/graph-ingest"
-	"github.com/c360studio/semstreams/storage"
+	"github.com/c360studio/semengine/component"
+	graphindex "github.com/c360studio/semengine/processor/graph-index"
+	graphingest "github.com/c360studio/semengine/processor/graph-ingest"
+	"github.com/c360studio/semengine/storage"
 )
 
 func TestGraphComponentConfigsCarryValidCanonicalDefaultsAcrossJSON(t *testing.T) {
@@ -35,8 +35,8 @@ func TestGraphComponentConfigsCarryValidCanonicalDefaultsAcrossJSON(t *testing.T
 	if err := ingest.Validate(); err != nil {
 		t.Fatalf("graph-ingest defaults are not admissible: %v", err)
 	}
-	if ingest.Ports == nil || len(ingest.Ports.Inputs) != 2 || len(ingest.Ports.Outputs) != 1 {
-		t.Fatalf("graph-ingest ports = %#v, want entity stream + canonical mutation input and entity-state output",
+	if ingest.Ports == nil || len(ingest.Ports.Inputs) != 2 || len(ingest.Ports.Outputs) != 0 {
+		t.Fatalf("graph-ingest ports = %#v, want entity stream + canonical mutation input and no ports.outputs (owned buckets via DeclarePorts)",
 			ingest.Ports)
 	}
 
@@ -51,8 +51,8 @@ func TestGraphComponentConfigsCarryValidCanonicalDefaultsAcrossJSON(t *testing.T
 	if err := index.Validate(); err != nil {
 		t.Fatalf("graph-index defaults are not admissible: %v", err)
 	}
-	if index.Ports == nil || len(index.Ports.Inputs) != 1 || len(index.Ports.Outputs) != 4 {
-		t.Fatalf("graph-index ports = %#v, want entity-state input and four canonical index outputs", index.Ports)
+	if index.Ports == nil || len(index.Ports.Inputs) != 1 || len(index.Ports.Outputs) != 0 {
+		t.Fatalf("graph-index ports = %#v, want entity-state input and no ports.outputs (owned buckets via DeclarePorts)", index.Ports)
 	}
 }
 
@@ -61,12 +61,10 @@ type manifestComponent struct {
 	outputs []component.Port
 }
 
-func (*manifestComponent) Meta() component.Metadata             { return component.Metadata{} }
-func (c *manifestComponent) InputPorts() []component.Port       { return c.inputs }
-func (c *manifestComponent) OutputPorts() []component.Port      { return c.outputs }
-func (*manifestComponent) ConfigSchema() component.ConfigSchema { return component.ConfigSchema{} }
-func (*manifestComponent) Health() component.HealthStatus       { return component.HealthStatus{} }
-func (*manifestComponent) DataFlow() component.FlowMetrics      { return component.FlowMetrics{} }
+func (c *manifestComponent) InputPorts() []component.Port  { return c.inputs }
+func (c *manifestComponent) OutputPorts() []component.Port { return c.outputs }
+func (*manifestComponent) Health() component.HealthStatus  { return component.HealthStatus{} }
+func (*manifestComponent) DataFlow() component.FlowMetrics { return component.FlowMetrics{} }
 
 type manifestStorage struct{ manifestComponent }
 
@@ -97,7 +95,7 @@ func (m *journalManager) Start(context.Context) error {
 	return m.startErr
 }
 
-func (m *journalManager) Stop(time.Duration) error {
+func (m *journalManager) Stop(context.Context) error {
 	*m.journal = append(*m.journal, "stop:"+m.name)
 	return m.stopErr
 }
@@ -107,7 +105,7 @@ func manifestMutationPort(t *testing.T, direction component.Direction, required 
 	port, err := (component.PortDefinition{
 		Name: "graph_mutations", Required: required,
 		Config: component.NATSRequestPort{Subject: "graph.mutation.>", Interface: &component.InterfaceContract{
-			Type: "semstreams.graph.mutation", Version: "v1",
+			Type: "semengine.graph.mutation", Version: "v1",
 		}},
 	}).Resolve(direction)
 	if err != nil {

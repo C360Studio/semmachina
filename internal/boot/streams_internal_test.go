@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	ssconfig "github.com/c360studio/semstreams/config"
+	ssconfig "github.com/c360studio/semengine/config"
 
 	"github.com/c360studio/semmachina/internal/ledger"
 	"github.com/c360studio/semmachina/internal/persona"

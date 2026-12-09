@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/c360studio/semengine/processor/rule"
 	ssvocab "github.com/c360studio/semengine/vocabulary"
-	"github.com/c360studio/semstreams/processor/rule"
 
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/vocabulary"
@@ -249,8 +249,9 @@ func DecodeRuleDefinitions(data []byte) ([]rule.Definition, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, definition := range definitions {
-		for index, condition := range definition.Conditions {
+	for index := range definitions {
+		definition := &definitions[index]
+		for condIndex, condition := range definition.Conditions {
 			if condition.Field == "" || strings.HasPrefix(condition.Field, "$") {
 				continue
 			}
@@ -258,7 +259,7 @@ func DecodeRuleDefinitions(data []byte) ([]rule.Definition, error) {
 				return nil, fmt.Errorf(
 					"rule %q condition[%d] field %q is not a canonical three-segment lower-kebab "+
 						"predicate (entity ids may carry underscores and uppercase, predicates may not): %w",
-					definition.ID, index, condition.Field, err)
+					definition.ID, condIndex, condition.Field, err)
 			}
 		}
 		// Alphabet first, then scope: a misspelled predicate is a typo the
@@ -272,20 +273,24 @@ func DecodeRuleDefinitions(data []byte) ([]rule.Definition, error) {
 	return definitions, nil
 }
 
-// decodeRuleDefinitionsJSON decodes a rule file into the production Definition type,
-// accepting an array or a single object exactly as the rule loader does
-// (processor/rule/rule_loader.go loadRuleDefinitionsFromFiles). Decoding into
-// the real type rather than a local mirror is what keeps the field names from
-// drifting; a gate that read a `conditions` array the loader does not would
-// check nothing.
+// decodeRuleDefinitionsJSON decodes a rule file into the production Definition type
+// via SemEngine's strict rule.DecodeDefinition, accepting an array or a single object.
 func decodeRuleDefinitionsJSON(data []byte) ([]rule.Definition, error) {
-	var definitions []rule.Definition
-	if err := json.Unmarshal(data, &definitions); err == nil {
+	var rawArray []json.RawMessage
+	if err := json.Unmarshal(data, &rawArray); err == nil {
+		definitions := make([]rule.Definition, 0, len(rawArray))
+		for index, raw := range rawArray {
+			def, decErr := rule.DecodeDefinition(raw, fmt.Sprintf("rules[%d]", index))
+			if decErr != nil {
+				return nil, fmt.Errorf("rule[%d]: %w", index, decErr)
+			}
+			definitions = append(definitions, def)
+		}
 		return definitions, nil
 	}
 
-	var single rule.Definition
-	if err := json.Unmarshal(data, &single); err != nil {
+	single, err := rule.DecodeDefinition(data, "rule")
+	if err != nil {
 		return nil, fmt.Errorf("is neither a rule nor an array of rules: %w", err)
 	}
 	return []rule.Definition{single}, nil

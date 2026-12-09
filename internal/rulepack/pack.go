@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/c360studio/semstreams/processor/rule"
-	"github.com/c360studio/semstreams/processor/rule/expression"
+	"github.com/c360studio/semengine/processor/rule"
+	"github.com/c360studio/semengine/processor/rule/expression"
 
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -60,9 +60,17 @@ func JSON() []byte { return slices.Clone(packJSON) }
 // (vocabulary.RegisterPredicates), and no condition may name a rule-opaque
 // predicate. Callers must have registered the engine's predicates first.
 func Definitions() ([]rule.Definition, error) {
-	var definitions []rule.Definition
-	if err := json.Unmarshal(packJSON, &definitions); err != nil {
+	var rawDefs []json.RawMessage
+	if err := json.Unmarshal(packJSON, &rawDefs); err != nil {
 		return nil, fmt.Errorf("decode the turn-sequencing rule pack: %w", err)
+	}
+	definitions := make([]rule.Definition, 0, len(rawDefs))
+	for index, raw := range rawDefs {
+		def, err := rule.DecodeDefinition(raw, fmt.Sprintf("turn-sequencing[%d]", index))
+		if err != nil {
+			return nil, fmt.Errorf("decode turn-sequencing rule %d: %w", index, err)
+		}
+		definitions = append(definitions, def)
 	}
 	if err := Check(definitions); err != nil {
 		return nil, err
@@ -99,13 +107,20 @@ func Check(definitions []rule.Definition) error {
 // checkDefinition holds one rule to everything the engine can decide about it
 // without a running broker.
 func checkDefinition(definition rule.Definition) error {
-	if err := rule.ValidateDefinition(definition); err != nil {
+	handlers, err := rule.NewHandlers(nil, rule.HandlerConfig{})
+	if err != nil {
+		return fmt.Errorf("build rule handlers: %w", err)
+	}
+	if _, err := rule.Load(definition, "turn-sequencing", handlers); err != nil {
 		return err
 	}
 	if !definition.Enabled {
 		return fmt.Errorf(
 			"is disabled; a disabled rule in the engine's own sequencing pack is a hop of the turn loop that " +
 				"silently never fires")
+	}
+	if definition.Deadline != "" {
+		return fmt.Errorf("declares wall-clock deadline %q; turn sequencing uses no wall-clock deadlines", definition.Deadline)
 	}
 	if definition.Entity.Pattern != EntityPattern {
 		return fmt.Errorf("watches %q, not the turn pattern %q", definition.Entity.Pattern, EntityPattern)
@@ -316,7 +331,11 @@ func checkPhaseEdges(definition rule.Definition) error {
 	for _, gate := range phaseGates(definition) {
 		for _, edge := range edges {
 			for index, action := range edge.actions {
-				target, isStage := PhaseForSubject(action.Subject)
+				subject, _, err := publishActionFields(action)
+				if err != nil {
+					return fmt.Errorf("%s[%d]: %w", edge.label, index, err)
+				}
+				target, isStage := PhaseForSubject(subject)
 				if !isStage {
 					// SubjectResolved announces a turn that has already ended; it
 					// drives no stage, so it expresses no edge.
@@ -409,9 +428,13 @@ func checkCondition(condition expression.ConditionExpression) error {
 		if condition.Field != vocabulary.TurnRollBand.String() {
 			return fmt.Errorf("uses `in` on a predicate this pack has no closed set for")
 		}
-		if !sameSet(got, bandNames(vocabulary.RollBands())) {
+		spec, err := vocabulary.MechanicSpecFor(vocabulary.Mechanic2d6PbtaV1)
+		if err != nil {
+			return err
+		}
+		if !sameSet(got, bandNames(spec.RollBands())) {
 			return fmt.Errorf(
-				"matches bands %v, but the dice can only select %v", got, bandNames(vocabulary.RollBands()))
+				"matches bands %v, but mechanic %s can only select %v", got, spec.Mechanic, bandNames(spec.RollBands()))
 		}
 
 	case "eq", "ne":
@@ -474,6 +497,7 @@ func checkActions(definition rule.Definition) error {
 		"on_recovery": definition.OnRecovery,
 		"on_exit":     definition.OnExit,
 		"while_true":  definition.WhileTrue,
+		"on_deadline": definition.OnDeadline,
 		"actions":     definition.Actions,
 	}
 	for label, actions := range lists {
@@ -514,10 +538,14 @@ func checkAction(action rule.Action) error {
 				"turn recorder, and a rule writing it would be a second owner of a single-valued fact",
 			action.Type)
 	}
-	if !knownSubject(action.Subject) {
-		return fmt.Errorf("publishes to %q, which no declared durable path consumes", action.Subject)
+	subject, properties, err := publishActionFields(action)
+	if err != nil {
+		return err
 	}
-	if len(action.Properties) > 0 {
+	if !knownSubject(subject) {
+		return fmt.Errorf("publishes to %q, which no declared durable path consumes", subject)
+	}
+	if len(properties) > 0 {
 		return fmt.Errorf(
 			"carries properties; a rule payload carries references only, and the published message already " +
 				"names the turn entity")
@@ -533,11 +561,28 @@ func checkAction(action rule.Action) error {
 				"spawn a persona is the unbounded-cognition failure this engine refuses by construction",
 			*action.MaxIterations)
 	}
-	if phase, ok := PhaseForSubject(action.Subject); ok && phase == vocabulary.PhaseCompanion && *action.MaxIterations != 1 {
+	if phase, ok := PhaseForSubject(subject); ok && phase == vocabulary.PhaseCompanion && *action.MaxIterations != 1 {
 		return fmt.Errorf("declares max_iterations=%d for the automatic companion path; it must be exactly 1",
 			*action.MaxIterations)
 	}
 	return nil
+}
+
+// PublishSubject returns the subject declared by a publish action's JSON body.
+func PublishSubject(action rule.Action) (string, error) {
+	subject, _, err := publishActionFields(action)
+	return subject, err
+}
+
+func publishActionFields(action rule.Action) (string, map[string]any, error) {
+	var body struct {
+		Subject    string         `json:"subject"`
+		Properties map[string]any `json:"properties"`
+	}
+	if err := json.Unmarshal(action.Body, &body); err != nil {
+		return "", nil, fmt.Errorf("decode publish action body: %w", err)
+	}
+	return body.Subject, body.Properties, nil
 }
 
 // knownSubject reports whether a subject drives a stage or announces a resolved
@@ -554,7 +599,8 @@ func knownSubject(subject string) bool {
 func subjectsOf(actions []rule.Action) []string {
 	out := make([]string, 0, len(actions))
 	for _, action := range actions {
-		out = append(out, action.Subject)
+		subject, _, _ := publishActionFields(action)
+		out = append(out, subject)
 	}
 	return out
 }

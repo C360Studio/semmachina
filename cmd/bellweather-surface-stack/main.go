@@ -25,7 +25,6 @@ import (
 	ssconfig "github.com/c360studio/semstreams/config"
 	graphgateway "github.com/c360studio/semstreams/gateway/graph-gateway"
 	"github.com/c360studio/semstreams/natsclient"
-	"github.com/c360studio/semstreams/payloadregistry"
 	graphquery "github.com/c360studio/semstreams/processor/graph-query"
 	"github.com/c360studio/semstreams/service"
 	"github.com/c360studio/semstreams/types"
@@ -134,11 +133,7 @@ func run(ctx context.Context, opts options) (runErr error) {
 	}
 	defer closeClient(queryClient)
 
-	legacyPayloads := payloadregistry.New()
-	if err := payload.RegisterLegacyPayloads(legacyPayloads); err != nil {
-		return fmt.Errorf("register legacy surface payloads: %w", err)
-	}
-	readSurface, err := startReadSurface(runtimeCtx, queryClient, legacyPayloads, cfg.Org, cfg.WorldNS,
+	readSurface, err := startReadSurface(runtimeCtx, queryClient, cfg.Org, cfg.WorldNS,
 		opts.graphAddr, engineLogger)
 	if err != nil {
 		return err
@@ -266,7 +261,7 @@ func loadConfig(configPath, worldPath string, logger *slog.Logger) (boot.Config,
 	return cfg, packageRoot, nil
 }
 
-func startReadSurface(ctx context.Context, client *natsclient.Client, payloads *payloadregistry.Registry,
+func startReadSurface(ctx context.Context, client *natsclient.Client,
 	org, worldNS, graphAddr string, logger *slog.Logger) (*service.ComponentManager, error) {
 	queryCfg := graphquery.DefaultConfig()
 	queryRaw, err := json.Marshal(queryCfg)
@@ -302,7 +297,7 @@ func startReadSurface(ctx context.Context, client *natsclient.Client, payloads *
 	constructed, err := service.NewComponentManager(json.RawMessage(`{"watch_config":false}`), &service.Dependencies{
 		NATSClient: client, Logger: logger,
 		Platform: types.PlatformMeta{Org: org, Platform: "semmachina-surface-" + worldNS},
-		Manager:  configManager, ComponentRegistry: componentRegistry, PayloadRegistry: payloads,
+		Manager:  configManager, ComponentRegistry: componentRegistry,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build read-surface component manager: %w", err)

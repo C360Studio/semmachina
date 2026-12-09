@@ -7,16 +7,22 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/c360studio/semstreams/pkg/projection"
-	"github.com/c360studio/semstreams/processor/rule"
+	"github.com/c360studio/semengine/pkg/projection"
+	"github.com/c360studio/semengine/processor/rule"
+	ssvocab "github.com/c360studio/semengine/vocabulary"
 
 	"github.com/c360studio/semmachina/internal/rulepack"
 	"github.com/c360studio/semmachina/internal/world"
 )
 
 // ruleProcessorConfig composes the selected world mechanics after the fixed
-// engine rules in one existing processor configuration. The resolved Plan is
-// the sole inventory: Package.RuleFiles is intentionally never consulted.
+// engine rules in one SemEngine rule-processor configuration. The resolved Plan
+// is the sole inventory: Package.RuleFiles is intentionally never consulted.
+//
+// Because SemEngine's rule processor follows ENTITY_STATES through one
+// unfiltered kv-watch input, every effective six-position entity.pattern (fixed
+// engine/case rules and selected world mechanics alike) binds its first three
+// positions to the selected instance while retaining its narrowed suffix.
 func (e *Engine) ruleProcessorConfig() (json.RawMessage, error) {
 	if e.plan == nil {
 		return nil, errors.New("compose rule configuration: the world has no resolved plan")
@@ -25,25 +31,35 @@ func (e *Engine) ruleProcessorConfig() (json.RawMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build the fixed turn-sequencing rule configuration: %w", err)
 	}
-	var config rule.Config
-	if err := json.Unmarshal(raw, &config); err != nil {
+	var doc rulepack.ProcessorConfigDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("decode the fixed turn-sequencing rule configuration: %w", err)
 	}
 
-	seenIDs := make(map[string]string, len(config.InlineRules))
-	for index, definition := range config.InlineRules {
+	seenIDs := make(map[string]string, len(doc.InlineRules)+len(e.mechanics))
+	narrowedInline := make([]json.RawMessage, 0, len(doc.InlineRules)+len(e.mechanics))
+	for index, rawRule := range doc.InlineRules {
+		definition, decErr := rule.DecodeDefinition(rawRule, fmt.Sprintf("fixed[%d]", index))
+		if decErr != nil {
+			return nil, fmt.Errorf("decode fixed engine rule %d: %w", index, decErr)
+		}
 		if previous, duplicate := seenIDs[definition.ID]; duplicate {
 			return nil, fmt.Errorf("fixed engine rule %q duplicates %s", definition.ID, previous)
 		}
 		seenIDs[definition.ID] = fmt.Sprintf("fixed engine rule at inline index %d", index)
-	}
-	watchPatterns := config.EntityWatchBuckets[rulepack.EntityStatesBucket]
-	seenPatterns := make(map[string]bool, len(watchPatterns))
-	for _, pattern := range watchPatterns {
-		seenPatterns[pattern] = true
-	}
-	selectedDefinitions := make([]rule.Definition, 0, len(e.mechanics))
 
+		narrowed, narrowErr := narrowWorldDefinition(e.plan, definition)
+		if narrowErr != nil {
+			return nil, fmt.Errorf("narrow fixed engine rule %q: %w", definition.ID, narrowErr)
+		}
+		encoded, encErr := json.Marshal(narrowed)
+		if encErr != nil {
+			return nil, fmt.Errorf("encode narrowed fixed engine rule %q: %w", definition.ID, encErr)
+		}
+		narrowedInline = append(narrowedInline, encoded)
+	}
+
+	selectedDefinitions := make([]rule.Definition, 0, len(e.mechanics))
 	for _, selected := range e.mechanics {
 		definition := selected.definition
 		if previous, duplicate := seenIDs[definition.ID]; duplicate {
@@ -52,6 +68,12 @@ func (e *Engine) ruleProcessorConfig() (json.RawMessage, error) {
 				definition.ID, selected.file, previous)
 		}
 		seenIDs[definition.ID] = fmt.Sprintf("selected mechanics file %s", selected.file)
+		if err := rejectReactiveWallClockTimers(definition, selected.file); err != nil {
+			return nil, err
+		}
+		if err := validateSelectedMechanicsPredicates(definition, selected.file); err != nil {
+			return nil, err
+		}
 		if err := bindSelectedMechanicsActions(
 			&definition,
 			selected.file,
@@ -59,42 +81,112 @@ func (e *Engine) ruleProcessorConfig() (json.RawMessage, error) {
 		); err != nil {
 			return nil, err
 		}
-		if err := rule.ValidateDefinition(definition); err != nil {
+		encoded, encErr := json.Marshal(definition)
+		if encErr != nil {
+			return nil, fmt.Errorf("encode selected mechanics rule %q: %w", definition.ID, encErr)
+		}
+		redecoded, decErr := rule.DecodeDefinition(encoded, selected.file)
+		if decErr != nil {
 			return nil, fmt.Errorf(
-				"selected mechanics file %s rule %q failed runtime validation: %w",
-				selected.file, definition.ID, err)
+				"selected mechanics file %s rule %q failed strict decode after projection binding: %w",
+				selected.file, definition.ID, decErr)
 		}
-		if definitionMutatesGraph(definition) {
-			// The fixed turn pack only publishes stage triggers, so its base
-			// configuration deliberately leaves graph integration off. Selected
-			// mechanics can additionally author structural graph reactions. Their
-			// typed reconciler is bound separately before activation; graph
-			// integration also keeps the processor's graph-event lane enabled.
-			config.EnableGraphIntegration = true
+		if definitionMutatesGraph(redecoded) {
+			doc.EnableGraphIntegration = true
 		}
-		config.InlineRules = append(config.InlineRules, definition)
-		selectedDefinitions = append(selectedDefinitions, definition)
-		if !seenPatterns[definition.Entity.Pattern] {
-			watchPatterns = append(watchPatterns, definition.Entity.Pattern)
-			seenPatterns[definition.Entity.Pattern] = true
-		}
+		narrowedInline = append(narrowedInline, encoded)
+		selectedDefinitions = append(selectedDefinitions, redecoded)
 	}
-	config.EntityWatchBuckets[rulepack.EntityStatesBucket] = watchPatterns
+
+	doc.InlineRules = narrowedInline
 	contract, err := selectedMechanicsProjection(e.plan, selectedDefinitions)
 	if err != nil {
 		return nil, err
 	}
 	if contract != nil {
-		config.ProjectionContracts = []projection.Contract{*contract}
+		doc.ProjectionContracts = []projection.Contract{*contract}
 	}
-	if err := config.Validate(); err != nil {
-		return nil, fmt.Errorf("composed engine and selected world rule configuration: %w", err)
-	}
-	raw, err = json.Marshal(config)
+	raw, err = json.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("encode the composed rule configuration: %w", err)
 	}
+	if _, err := rule.DeclarePorts(raw, doc.PackID); err != nil {
+		return nil, fmt.Errorf("composed engine and selected world rule configuration: %w", err)
+	}
 	return raw, nil
+}
+
+func rejectReactiveWallClockTimers(definition rule.Definition, file string) error {
+	if definition.Type == "cron" || definition.Schedule != "" {
+		return fmt.Errorf(
+			"selected mechanics file %s rule %q uses wall-clock cron scheduling, which is refused under reactive pacing",
+			file, definition.ID)
+	}
+	if definition.Deadline != "" || len(definition.OnDeadline) > 0 {
+		return fmt.Errorf(
+			"selected mechanics file %s rule %q declares wall-clock deadline/on_deadline, which is refused under reactive pacing",
+			file, definition.ID)
+	}
+	return nil
+}
+
+func validateSelectedMechanicsPredicates(definition rule.Definition, file string) error {
+	for index, condition := range definition.Conditions {
+		if condition.Field == "" || strings.HasPrefix(condition.Field, "$") {
+			continue
+		}
+		if err := ssvocab.RequireDeclaredPredicate(condition.Field); err != nil {
+			return fmt.Errorf(
+				"selected mechanics file %s rule %q failed runtime validation: condition[%d]: %w",
+				file, definition.ID, index, err)
+		}
+		if ssvocab.IsRuleOpaque(condition.Field) {
+			return fmt.Errorf(
+				"selected mechanics file %s rule %q failed runtime validation: condition[%d]: predicate %q is rule-opaque",
+				file, definition.ID, index, condition.Field)
+		}
+	}
+	for _, list := range []struct {
+		name    string
+		actions []rule.Action
+	}{
+		{"on_enter", definition.OnEnter},
+		{"on_exit", definition.OnExit},
+		{"while_true", definition.WhileTrue},
+		{"on_recovery", definition.OnRecovery},
+		{"on_deadline", definition.OnDeadline},
+		{"actions", definition.Actions},
+	} {
+		for index, action := range list.actions {
+			for guardIdx, guard := range action.When {
+				if guard.Field == "" || strings.HasPrefix(guard.Field, "$") {
+					continue
+				}
+				if err := ssvocab.RequireDeclaredPredicate(guard.Field); err != nil {
+					return fmt.Errorf(
+						"selected mechanics file %s rule %q failed runtime validation: %s[%d].when[%d]: %w",
+						file, definition.ID, list.name, index, guardIdx, err)
+				}
+			}
+			switch action.Type {
+			case rule.ActionTypeAddTriple, rule.ActionTypeRemoveTriple,
+				rule.ActionTypeUpdateTriple, rule.ActionTypeReconcilePredicates:
+				var meta struct {
+					Predicate string `json:"predicate"`
+				}
+				if err := json.Unmarshal(action.Body, &meta); err != nil {
+					return fmt.Errorf("selected mechanics file %s rule %q %s[%d]: %w",
+						file, definition.ID, list.name, index, err)
+				}
+				if err := ssvocab.RequireDeclaredPredicate(meta.Predicate); err != nil {
+					return fmt.Errorf(
+						"selected mechanics file %s rule %q failed runtime validation: %s[%d]: %w",
+						file, definition.ID, list.name, index, err)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func selectedMechanicsContractName(pack string) string {
@@ -121,6 +213,7 @@ func bindSelectedMechanicsActions(
 		{"on_exit", &definition.OnExit},
 		{"while_true", &definition.WhileTrue},
 		{"on_recovery", &definition.OnRecovery},
+		{"on_deadline", &definition.OnDeadline},
 		{"actions", &definition.Actions},
 	}
 	for _, list := range lists {
@@ -129,33 +222,75 @@ func bindSelectedMechanicsActions(
 			switch action.Type {
 			case rule.ActionTypeAddTriple:
 				return fmt.Errorf(
-					"selected mechanics file %s rule %q %s[%d] uses add_triple; append semantics do not declare a complete desired group and cannot be migrated implicitly to beta.160 reconcile_predicates",
+					"selected mechanics file %s rule %q %s[%d] uses add_triple; append semantics do not declare a complete desired group and cannot be migrated implicitly to reconcile_predicates",
 					file, definition.ID, list.name, index,
 				)
-			case rule.ActionTypeRemoveTriple, rule.ActionTypeUpdateTriple:
-				action.Type = rule.ActionTypeReconcilePredicates
-			case rule.ActionTypeReconcilePredicates:
+			case rule.ActionTypeRemoveTriple, rule.ActionTypeUpdateTriple, rule.ActionTypeReconcilePredicates:
 			default:
 				continue
 			}
 
-			group := selectedMechanicsGroupName(action.Predicate)
-			if (action.ProjectionContract == "") != (action.ProjectionGroup == "") {
+			if action.Type == rule.ActionTypeRemoveTriple {
+				if err := world.DiscardRemoveTripleObject(action); err != nil {
+					return fmt.Errorf("selected mechanics file %s rule %q %s[%d]: %w",
+						file, definition.ID, list.name, index, err)
+				}
+			}
+
+			var rawFields map[string]json.RawMessage
+			if err := json.Unmarshal(action.Body, &rawFields); err != nil {
+				return fmt.Errorf("selected mechanics file %s rule %q %s[%d] decode action body: %w",
+					file, definition.ID, list.name, index, err)
+			}
+			var meta struct {
+				Predicate          string `json:"predicate"`
+				ProjectionContract string `json:"projection_contract"`
+				ProjectionGroup    string `json:"projection_group"`
+			}
+			if err := json.Unmarshal(action.Body, &meta); err != nil {
+				return fmt.Errorf("selected mechanics file %s rule %q %s[%d] decode action fields: %w",
+					file, definition.ID, list.name, index, err)
+			}
+
+			group := selectedMechanicsGroupName(meta.Predicate)
+			if (meta.ProjectionContract == "") != (meta.ProjectionGroup == "") {
 				return fmt.Errorf(
 					"selected mechanics file %s rule %q %s[%d] must omit both projection selectors for derivation or declare both",
 					file, definition.ID, list.name, index,
 				)
 			}
-			if action.ProjectionContract != "" &&
-				(action.ProjectionContract != contract || action.ProjectionGroup != group) {
+			if meta.ProjectionContract != "" &&
+				(meta.ProjectionContract != contract || meta.ProjectionGroup != group) {
 				return fmt.Errorf(
 					"selected mechanics file %s rule %q %s[%d] declares projection %q/%q; selected pack requires %q/%q",
 					file, definition.ID, list.name, index,
-					action.ProjectionContract, action.ProjectionGroup, contract, group,
+					meta.ProjectionContract, meta.ProjectionGroup, contract, group,
 				)
 			}
-			action.ProjectionContract = contract
-			action.ProjectionGroup = group
+
+			// Bind remove_triple as reconcile_predicates with an empty desired set
+			// (no "object" key); preserve update_triple's desired "object" value.
+			if action.Type == rule.ActionTypeRemoveTriple {
+				delete(rawFields, "object")
+			}
+			typeRaw, _ := json.Marshal(rule.ActionTypeReconcilePredicates)
+			contractRaw, _ := json.Marshal(contract)
+			groupRaw, _ := json.Marshal(group)
+			rawFields["type"] = typeRaw
+			rawFields["projection_contract"] = contractRaw
+			rawFields["projection_group"] = groupRaw
+
+			updatedBody, err := json.Marshal(rawFields)
+			if err != nil {
+				return fmt.Errorf("selected mechanics file %s rule %q %s[%d] encode action body: %w",
+					file, definition.ID, list.name, index, err)
+			}
+			var bound rule.Action
+			if err := json.Unmarshal(updatedBody, &bound); err != nil {
+				return fmt.Errorf("selected mechanics file %s rule %q %s[%d] re-decode action: %w",
+					file, definition.ID, list.name, index, err)
+			}
+			*action = bound
 		}
 	}
 	return nil
@@ -168,13 +303,21 @@ func selectedMechanicsProjection(plan *world.Plan, definitions []rule.Definition
 	predicates := make(map[string]string)
 	for _, definition := range definitions {
 		for _, actions := range [][]rule.Action{
-			definition.OnEnter, definition.OnExit, definition.WhileTrue, definition.OnRecovery, definition.Actions,
+			definition.OnEnter, definition.OnExit, definition.WhileTrue, definition.OnRecovery,
+			definition.OnDeadline, definition.Actions,
 		} {
 			for _, action := range actions {
 				if action.Type != rule.ActionTypeReconcilePredicates {
 					continue
 				}
-				predicates[action.Predicate] = action.ProjectionGroup
+				var meta struct {
+					Predicate       string `json:"predicate"`
+					ProjectionGroup string `json:"projection_group"`
+				}
+				if err := json.Unmarshal(action.Body, &meta); err != nil {
+					return nil, fmt.Errorf("decode reconcile action body for rule %q: %w", definition.ID, err)
+				}
+				predicates[meta.Predicate] = meta.ProjectionGroup
 			}
 		}
 	}
@@ -211,6 +354,7 @@ func definitionMutatesGraph(definition rule.Definition) bool {
 		definition.OnExit,
 		definition.WhileTrue,
 		definition.OnRecovery,
+		definition.OnDeadline,
 		definition.Actions,
 	} {
 		for _, action := range actions {

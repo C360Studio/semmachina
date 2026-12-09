@@ -170,9 +170,8 @@ func TestRegisterPayloads_ComposesWithTheFrameworkBuiltins(t *testing.T) {
 func TestEntityOnlyCategories_AreDeliberatelyUnregistered(t *testing.T) {
 	reg := testRegistry(t)
 
-	// Every category here names entity state that reaches the graph through the
-	// mutation lane, never through the fact lane. None is a wire type, and a
-	// registered factory would advertise a message shape nothing sends.
+	// Every category here names non-birth entity-update state that is never
+	// published on wire streams and is not an entity.create MessageType.
 	for _, category := range []string{
 		payload.CategoryCampaignEntity,
 		payload.CategoryTurnState,

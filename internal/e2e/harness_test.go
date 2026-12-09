@@ -24,9 +24,8 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/model"
-	senats "github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/payloadregistry"
-	"github.com/c360studio/semstreams/natsclient"
 	"github.com/gorilla/websocket"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/testcontainers/testcontainers-go"
@@ -72,9 +71,27 @@ const (
 // on a slow machine.
 const turnBudget = 90 * time.Second
 
+type testBroker struct {
+	URL    string
+	Client *natsclient.Client
+	stop   func()
+}
+
+func (b *testBroker) Terminate() error {
+	if b.Client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = b.Client.Close(ctx)
+		cancel()
+	}
+	if b.stop != nil {
+		b.stop()
+	}
+	return nil
+}
+
 var broker struct {
 	mu     sync.Mutex
-	client *natsclient.TestClient
+	client *testBroker
 	err    error
 }
 
@@ -103,7 +120,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func startBroker() (*natsclient.TestClient, error) {
+func startBroker() (*testBroker, error) {
 	if testinfra.Skipped() {
 		return nil, fmt.Errorf("%s is set", testinfra.SkipEnv)
 	}
@@ -117,13 +134,23 @@ func startBroker() (*natsclient.TestClient, error) {
 	}
 	// A bare broker. Every stream, bucket and consumer a turn needs is one the
 	// engine creates, which is part of what these tests are checking.
-	return natsclient.NewSharedTestClient(
-		natsclient.WithJetStream(),
-		natsclient.WithNATSVersion("2.14.4"),
-	)
+	natsURL, stopContainer, err := testinfra.StartNATSContainer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	client, err := natsclient.NewClient(natsURL)
+	if err != nil {
+		stopContainer()
+		return nil, err
+	}
+	if err := client.Connect(ctx); err != nil {
+		stopContainer()
+		return nil, err
+	}
+	return &testBroker{URL: natsURL, Client: client, stop: stopContainer}, nil
 }
 
-func requireBroker(t *testing.T) *natsclient.TestClient {
+func requireBroker(t *testing.T) *testBroker {
 	t.Helper()
 	broker.mu.Lock()
 	client, err := broker.client, broker.err
@@ -744,19 +771,7 @@ func (c *client) noFrameWithin(t *testing.T, window time.Duration) {
 
 func graphStore(t *testing.T) *graphio.Store {
 	t.Helper()
-	seClient, err := senats.NewClient(requireBroker(t).URL)
-	if err != nil {
-		t.Fatalf("senats.NewClient: %v", err)
-	}
-	if err := seClient.Connect(t.Context()); err != nil {
-		t.Fatalf("senats.Connect: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = seClient.Close(ctx)
-	})
-	store, err := graphio.NewStore(seClient, graphio.WithLegacyIngestCompatibility())
+	store, err := graphio.NewStore(requireBroker(t).Client)
 	if err != nil {
 		t.Fatalf("graphio.NewStore: %v", err)
 	}
