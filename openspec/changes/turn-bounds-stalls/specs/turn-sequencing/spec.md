@@ -32,12 +32,14 @@ terminal.
 - **THEN** the stall consumer spends no further attempt and spawns no extra task, while a later due
   revisit can still make progress
 
-#### Scenario: Phase advance before abandonment and stale or failed-read checks are safe
-- **WHEN** a turn advances out of the stalled phase before the terminal abandonment write commits,
-  a stale phase notification arrives (including after completion), or reading live queues fails
-- **THEN** the revision-fenced abandonment write is refused so the advancing turn continues
-  unharmed, stale notifications acknowledge harmlessly, and failed queue reads retry without
-  treating work as absent
+#### Scenario: Both stage-vs-abandonment commit orders and resolved-pointer repair are safe
+- **WHEN** a stage transition and stranded abandonment race in either commit order, a stranded
+  abandonment commits its terminal phase before failing to write the player's resolved-turn
+  pointer, a stale phase notification arrives, or reading live queues fails
+- **THEN** `Recorder`'s shared revision-fenced transition preserves the winning terminal facts in
+  both commit orders, redelivery after a stranded failure runs the guarded resolved-pointer repair
+  before acknowledging (retrying if repair fails), stale notifications acknowledge harmlessly, and
+  failed queue reads retry without treating work as absent
 
 ### Requirement: Turn timing, failing persona loop, and cap facts are graph predicates
 The turn entity SHALL project `turn.time.started` (RFC3339Nano) at birth and `turn.time.ended` on
