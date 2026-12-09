@@ -605,6 +605,61 @@ describe('projectClockFact', () => {
 		}
 	);
 
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each(['rule', 'operator', 'component', 'framework'] as const)(
+		'accepts registered case.transition.source %s alongside a valid suspects clock',
+		(source) => {
+			const caseId = `${scope.basePrefix}.mystery.case.main`;
+			const suspectsClock: ClockConfig = {
+				state: 'configured',
+				entityId: caseId,
+				predicate: 'case.requirement.suspects',
+				label: 'Suspects',
+				unit: 'suspect',
+				valueType: 'number'
+			};
+			expect(
+				projectClockFact(suspectsClock, scope, {
+					id: caseId,
+					triples: [
+						{ subject: caseId, predicate: 'case.requirement.suspects', object: 3 },
+						{ subject: caseId, predicate: 'case.transition.source', object: source }
+					]
+				})
+			).toEqual({
+				ok: true,
+				value: {
+					state: 'configured',
+					label: 'Suspects',
+					value: 3,
+					unit: 'suspect'
+				}
+			});
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it('classifies unregistered case.transition.source alongside a valid suspects clock as clock_malformed', () => {
+		const caseId = `${scope.basePrefix}.mystery.case.main`;
+		const suspectsClock: ClockConfig = {
+			state: 'configured',
+			entityId: caseId,
+			predicate: 'case.requirement.suspects',
+			label: 'Suspects',
+			unit: 'suspect',
+			valueType: 'number'
+		};
+		expect(
+			projectClockFact(suspectsClock, scope, {
+				id: caseId,
+				triples: [
+					{ subject: caseId, predicate: 'case.requirement.suspects', object: 3 },
+					{ subject: caseId, predicate: 'case.transition.source', object: 'unregistered' }
+				]
+			})
+		).toEqual(failure('clock_malformed'));
+	});
+
 	it('does not depend on wall time or mutate its inputs', () => {
 		vi.useFakeTimers();
 		try {

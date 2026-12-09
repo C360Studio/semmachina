@@ -33,5 +33,8 @@
 - [x] 8.1 Enforce registered closed-string vocabulary membership for every closed string predicate across `internal/vocabulary/*.go` and `internal/payload/casedecision.go` in `validateDeclaredTripleObject` (`web/src/lib/server/world-projection.ts`), with registered vs unregistered sibling tests across both `projectClockFact` (`clock-projection.test.ts`) and `createWorldProjectionAdapter(...).projectWorld` (`world-projection.test.ts`).
 - [x] 8.2 Enforce strict own-key allowlists on GraphQL envelopes in `extractGraphQLField` (`web/src/lib/server/world-projection.ts`: root `data`/`errors`/`extensions`, `data` single requested field, `extensions` only `damagedEntities`), with extra-key refusal tests at each level on page and exact-entity reads plus valid `errors: []` / `damagedEntities: 0` controls.
 
-## 9. Archive OpenSpec Change
-- [ ] 9.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.
+## 9. Round-5 Review Fix (`#23#issuecomment-7553766401` / `#23#issuecomment-7553837946`)
+- [x] 9.1 Move `case.transition.source` (`internal/caseflow/caseflow.go:58`, `SemEngine v0.1.0-alpha.15` `pkg/lifecycle/transition_records.go:207`) into `KNOWN_CLOSED_STRING_PREDICATES` (`rule`, `operator`, `component`, `framework`) in `web/src/lib/server/world-projection.ts`, audit all remaining free-string predicates against `internal/**` and `SemEngine v0.1.0-alpha.15`, and add registered vs unregistered source tests on both `projectClockFact` (`clock-projection.test.ts`) and `createWorldProjectionAdapter(...).projectWorld` (`world-projection.test.ts`).
+
+## 10. Archive OpenSpec Change
+- [ ] 10.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.

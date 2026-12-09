@@ -1481,6 +1481,77 @@ describe('fixed SemEngine GraphQL adapter', () => {
 	});
 
 	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each(['rule', 'operator', 'component', 'framework'] as const)(
+		'accepts registered case.transition.source %s on exact-clock adapter reads',
+		async (source) => {
+			const caseId = 'c360.semmachina.bellweather.mystery.case.main';
+			const config = loadDeploymentConfig({
+				...environment,
+				SEMMACHINA_CLOCK_ENTITY_ID: caseId,
+				SEMMACHINA_CLOCK_PREDICATE: 'case.requirement.suspects',
+				SEMMACHINA_CLOCK_LABEL: 'Suspects',
+				SEMMACHINA_CLOCK_UNIT: 'suspect',
+				SEMMACHINA_CLOCK_VALUE_TYPE: 'number'
+			});
+			const result = await createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([]) } }),
+					jsonResponse({
+						data: {
+							entity: exactEntity({
+								id: caseId,
+								triples: [
+									{ subject: caseId, predicate: 'case.requirement.suspects', object: 3 },
+									{ subject: caseId, predicate: 'case.transition.source', object: source }
+								]
+							})
+						}
+					})
+				])
+			).projectWorld(issueProjectionPrincipal(config));
+			expect(result.clock).toEqual({
+				state: 'configured',
+				label: 'Suspects',
+				value: 3,
+				unit: 'suspect'
+			});
+		}
+	);
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('rejects unregistered case.transition.source on exact-clock adapter reads', async () => {
+		const caseId = 'c360.semmachina.bellweather.mystery.case.main';
+		const config = loadDeploymentConfig({
+			...environment,
+			SEMMACHINA_CLOCK_ENTITY_ID: caseId,
+			SEMMACHINA_CLOCK_PREDICATE: 'case.requirement.suspects',
+			SEMMACHINA_CLOCK_LABEL: 'Suspects',
+			SEMMACHINA_CLOCK_UNIT: 'suspect',
+			SEMMACHINA_CLOCK_VALUE_TYPE: 'number'
+		});
+		await expect(
+			createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([]) } }),
+					jsonResponse({
+						data: {
+							entity: exactEntity({
+								id: caseId,
+								triples: [
+									{ subject: caseId, predicate: 'case.requirement.suspects', object: 3 },
+									{ subject: caseId, predicate: 'case.transition.source', object: 'unregistered' }
+								]
+							})
+						}
+					})
+				])
+			).projectWorld(issueProjectionPrincipal(config))
+		).rejects.toMatchObject({ code: 'invalid_clock' });
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		['boolean world.entity.name', 'world.entity.name', true],
 		['numeric world.entity.description', 'world.entity.description', 42],

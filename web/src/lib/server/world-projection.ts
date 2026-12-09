@@ -184,7 +184,6 @@ export const KNOWN_STRING_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
 	'turn.narration.ref',
 	'turn.failure.ref',
 	'case.lifecycle.event-id',
-	'case.transition.source',
 	'case.transition.at',
 	'revelation.turn.id',
 	'revelation.testimony.ref'
@@ -229,6 +228,13 @@ const CASE_LIFECYCLE_EVENT_KIND_VALUES: ReadonlySet<string> = new Set([
 	'investigation-started',
 	'accusation-submitted',
 	'accusation-correct'
+]);
+
+const CASE_TRANSITION_SOURCE_VALUES: ReadonlySet<string> = new Set([
+	'rule',
+	'operator',
+	'component',
+	'framework'
 ]);
 
 const EVIDENCE_TRUTH_STATUS_VALUES: ReadonlySet<string> = new Set(['clue', 'red-herring']);
@@ -326,6 +332,7 @@ export const KNOWN_CLOSED_STRING_PREDICATES: ReadonlyMap<string, ReadonlySet<str
 	['case.lifecycle.phase', CASE_PHASE_VALUES],
 	['case.lifecycle.from-phase', CASE_PHASE_VALUES],
 	['case.lifecycle.to-phase', CASE_PHASE_VALUES],
+	['case.transition.source', CASE_TRANSITION_SOURCE_VALUES],
 	['case.transition.from', CASE_PHASE_VALUES],
 	['case.lifecycle.event-kind', CASE_LIFECYCLE_EVENT_KIND_VALUES],
 	['turn.phase.current', TURN_PHASE_VALUES],
