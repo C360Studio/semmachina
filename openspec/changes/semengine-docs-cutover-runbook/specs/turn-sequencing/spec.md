@@ -34,8 +34,8 @@ already-advanced phase is a no-op.
   delivers one task, and the redelivery does not buy a second model call. This is a bounded
   local crash-window guarantee, not universal at-most-once billing: `MaxBytes` plus
   `DiscardOld` followed by a NATS restart, or an operator purge, can remove both the old
-  task and the server's recoverable duplicate evidence; durable TaskID claims/fencing remain
-  tracked for `SemEngine` persona-layer durable dispatch fencing (formerly SemStreams `#807`)
+  task and the server's recoverable duplicate evidence. Durable persona-dispatch fencing
+  remains tracked by `mystery-companion-hardening` (historical SemStreams `#807`)
 
 #### Scenario: Recovery replaces acknowledged persona work that produced no artifact
 - **WHEN** a persona task was acknowledged without producing its stage artifact and the boot
