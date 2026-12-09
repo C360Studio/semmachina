@@ -11,6 +11,7 @@ import (
 // It uses slices and structs only, so encoding/json's output is deterministic.
 type planSealWire struct {
 	Org             string
+	Platform        string
 	WorldNS         string
 	TemplateID      string
 	TemplateVersion string
@@ -21,6 +22,7 @@ type planSealWire struct {
 func (p *Plan) sealBytes() ([32]byte, error) {
 	wire, err := json.Marshal(planSealWire{
 		Org:             p.Org,
+		Platform:        p.Platform,
 		WorldNS:         p.WorldNS,
 		TemplateID:      p.TemplateID,
 		TemplateVersion: p.TemplateVersion,

@@ -713,10 +713,11 @@ func TestWorkQueues_DoNotCountAFinishedPersonaTask(t *testing.T) {
 
 // NO consumer on agent.task.* must REFUSE, not read as an empty queue.
 //
-// Nothing bound to that subject means no persona can ever run — upstream's task
-// consumers deliver only NEW messages, so a task published while none exists is
-// never delivered at all. Answering "nothing queued" would be the silent inverse
-// of the fact, and would re-trigger every turn whose persona is mid-flight.
+// Without a durable consumer on that subject, the pass has no AckFloor to
+// distinguish already-completed retained tasks from pending ones (persona.Runner
+// binds with DeliverAll). Answering "nothing queued" would be the silent inverse
+// of the fact, and would risk re-triggering turns whose persona tasks are still
+// pending into a second billed spawn.
 //
 // This is also the failure mode a reconstructed CONSUMER NAME would produce on
 // every drift: ErrConsumerNotFound is indistinguishable from "no agentic loop

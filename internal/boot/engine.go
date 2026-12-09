@@ -680,49 +680,17 @@ func (e *Engine) ensureActionStream(ctx context.Context) error {
 	return turn.EnsureActionStream(ctx, e.client)
 }
 
-// startAgenticLoop registers both terminal tools and starts the three components
-// that make a persona run at all.
+// startAgenticLoop starts the agentic component manager (objectstore backing
+// narration prose) and then builds and starts SemMachina's bounded persona
+// runner.
 //
-// # There are THREE components here, and two of them are easy to miss
-//
-// The agentic loop neither calls a model nor executes a tool. It is an
-// orchestrator that publishes and waits, and each of the two things it waits for
-// has its own component on the other end of a subject:
-//
-//   - deps.ModelRegistry is how the loop RESOLVES which endpoint a capability
-//     means; when it needs a completion it publishes an AgentRequest onto
-//     `agent.request.*` and waits on `agent.response.>`. The component in between
-//     is agentic-model, which owns the HTTP client and the retry curve.
-//   - deps.ToolRegistry is how the loop ADVERTISES tools to the model; when the
-//     model calls one, the loop publishes the call onto `tool.execute.<name>` and
-//     waits for `tool.result.*`. The component in between is agentic-tools, handed
-//     the same registry.
-//
-// Leave out either one and the deployment boots clean, resolves its endpoints,
-// advertises its tools, and then parks every turn: the persona waits for an answer
-// that cannot arrive and the loop ends on its own timeout. The turn fails as a cap
-// exhaustion — a code that describes the symptom and hides the cause — and the
-// AGENT stream looks perfectly healthy, because both subjects are captured by
-// `agent.>` whether or not anything is consuming them.
-//
-// Both bridges start BEFORE the loop, so their consumers are bound before
-// anything can publish for them.
-//
-// # The tools are registered before either, and both or neither
-//
-// A deployment that registered the narrator's exit and not the adjudicator's
-// would boot healthy, accept a turn, and wedge on the first adjudication with a
-// tool-not-found the model cannot act on. persona.RegisterTools is all-or-nothing
-// for that reason.
-//
-// # Governance stays disabled, and that is a decision rather than a default
-//
-// Upstream's approval re-dispatch rebuilds a bare tool call and propagates only a
-// closed framework metadata list, so a persona tool routed through it loses the
-// engine-injected identity — and identity is exactly what this engine refuses to
-// ask the model for. Every exit would fail as an internal error. Governance is
-// off by default and nothing here turns it on; the mode is stated explicitly so
-// enabling it is an edit somebody makes on purpose, next to the reason not to.
+// Starting e.agenticManager first ensures the prose artifact store is active
+// before the runner binds its durable `agent.task.*` consumer on AGENT.
+// Terminal tools were already registered into e.tools during component
+// construction (e.registerAgenticTools), and boot propagates any registration
+// error before starting the runner; persona.Runner resolves model endpoints
+// from e.cfg.Models and dispatches terminal tools directly against e.tools
+// with engine-injected turn identity.
 func (e *Engine) startAgenticLoop(ctx context.Context) error {
 	if err := e.startManager(ctx, "agentic", e.agenticManager); err != nil {
 		return err

@@ -148,7 +148,6 @@ func BindHeartbeatConsumer(
 // DurableConsumer adapts *natsclient.Client to the ConsumeDurable contract used
 // by SemMachina's durable stream consumers, backed by SemEngine's
 // ConsumeInternalStreamWithConfig and ConsumeDeliveryWithHeartbeat.
-// shortcut: remove in #7 when turn/ledger/egress/caseflow/stage consume directly via ConsumeStreamWithConfig
 type DurableConsumer struct {
 	client       *natsclient.Client
 	bindLane     func(context.Context, natsclient.StreamConsumerConfig, natsclient.HeartbeatDeliveryPolicy) (durableStopper, error)
