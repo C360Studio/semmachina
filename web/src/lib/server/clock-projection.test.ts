@@ -424,7 +424,8 @@ describe('projectClockFact', () => {
 					{ subject: entityId, predicate, object: 317 },
 					{ subject: entityId, predicate: 'case.requirement.suspects', object: 2 },
 					{ subject: entityId, predicate: 'case.requirement.evidence', object: 1 },
-					{ subject: entityId, predicate: 'case.timeline.order', object: 3 }
+					{ subject: entityId, predicate: 'case.timeline.order', object: 3 },
+					{ subject: entityId, predicate: 'turn.resume.attempts', object: 1 }
 				]
 			})
 		).toEqual({
@@ -437,6 +438,106 @@ describe('projectClockFact', () => {
 			}
 		});
 	});
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([-1, 0] as const)(
+		'classifies turn.resume.attempts=%d as clock_malformed both as clock and sibling',
+		(attempts) => {
+			const attemptsClock: ClockConfig = {
+				...configured,
+				predicate: 'turn.resume.attempts'
+			};
+			expect(
+				projectClockFact(attemptsClock, scope, {
+					id: entityId,
+					triples: [{ subject: entityId, predicate: 'turn.resume.attempts', object: attempts }]
+				})
+			).toEqual(failure('clock_malformed'));
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: 'turn.resume.attempts', object: attempts }
+					]
+				})
+			).toEqual(failure('clock_malformed'));
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it('accepts turn.resume.attempts=1 as configured clock fact', () => {
+		const attemptsClock: ClockConfig = {
+			...configured,
+			predicate: 'turn.resume.attempts'
+		};
+		expect(
+			projectClockFact(attemptsClock, scope, {
+				id: entityId,
+				triples: [{ subject: entityId, predicate: 'turn.resume.attempts', object: 1 }]
+			})
+		).toEqual({
+			ok: true,
+			value: {
+				state: 'configured',
+				label: 'Village time',
+				value: 1,
+				unit: 'minute'
+			}
+		});
+	});
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([
+		['empty world.entity.name', 'world.entity.name', ''],
+		['513-byte ASCII world.entity.name', 'world.entity.name', 'a'.repeat(513)],
+		['513-byte multibyte world.entity.name', 'world.entity.name', '€'.repeat(171)],
+		['empty world.entity.description', 'world.entity.description', ''],
+		['513-byte ASCII world.entity.description', 'world.entity.description', 'a'.repeat(513)],
+		['513-byte multibyte world.entity.description', 'world.entity.description', '€'.repeat(171)]
+	] as const)(
+		'classifies %s alongside a valid clock as clock_malformed',
+		(_label, textPredicate, textValue) => {
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: textPredicate, object: textValue }
+					]
+				})
+			).toEqual(failure('clock_malformed'));
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([
+		['512-byte ASCII', 'a'.repeat(512)],
+		['510-byte multibyte UTF-8', '€'.repeat(170)],
+		['6-part-ID-shaped display text', `${scope.basePrefix}.world.location.square`]
+	] as const)(
+		'accepts %s for world.entity.name and world.entity.description alongside a valid clock',
+		(_label, textValue) => {
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: 'world.entity.name', object: textValue },
+						{ subject: entityId, predicate: 'world.entity.description', object: textValue }
+					]
+				})
+			).toEqual({
+				ok: true,
+				value: {
+					state: 'configured',
+					label: 'Village time',
+					value: 317,
+					unit: 'minute'
+				}
+			});
+		}
+	);
 
 	it('does not depend on wall time or mutate its inputs', () => {
 		vi.useFakeTimers();

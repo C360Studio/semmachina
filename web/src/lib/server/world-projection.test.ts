@@ -1150,6 +1150,31 @@ describe('fixed SemEngine GraphQL adapter', () => {
 			'trailing-hyphen predicate on unrelated edge',
 			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":0},{"id":"${LOCATION_B}","depth":1}],"paths":[[],[{"from":"${LOCATION_A}","to":"${LOCATION_B}","predicate":"world.relation.knows-"}]],"truncated":false}}}`,
 			'invalid_upstream'
+		],
+		[
+			'null start depth',
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":null}],"paths":[[]],"truncated":false}}}`,
+			'invalid_upstream'
+		],
+		[
+			'null truncated',
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":0}],"paths":[[]],"truncated":null}}}`,
+			'invalid_upstream'
+		],
+		[
+			'null errors',
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":0}],"paths":[[]],"truncated":false}},"errors":null}`,
+			'invalid_upstream'
+		],
+		[
+			'null extensions',
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":0}],"paths":[[]],"truncated":false}},"extensions":null}`,
+			'invalid_upstream'
+		],
+		[
+			'null damagedEntities',
+			`{"data":{"pathSearch":{"entities":[{"id":"${LOCATION_A}","depth":0}],"paths":[[]],"truncated":false}},"extensions":{"damagedEntities":null}}`,
+			'invalid_upstream'
 		]
 	] as const)('rejects %s in pathSearch responses', async (_name, body, expectedCode) => {
 		const config = loadDeploymentConfig(environment);
@@ -1167,6 +1192,90 @@ describe('fixed SemEngine GraphQL adapter', () => {
 			).projectWorld(issueProjectionPrincipal(config))
 		).rejects.toMatchObject({ code: expectedCode });
 	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('accepts empty errors array and zero damagedEntities on pathSearch responses', async () => {
+		const config = loadDeploymentConfig(environment);
+		const place = entity(LOCATION_A, 'Market Square');
+		const result = await createWorldProjectionAdapter(
+			config,
+			queuedFetch([
+				jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } }),
+				jsonResponse({
+					data: { pathSearch: pathSearchResult(LOCATION_A, []) },
+					errors: [],
+					extensions: { damagedEntities: 0 }
+				})
+			])
+		).projectWorld(issueProjectionPrincipal(config));
+		expect(result.places).toHaveLength(1);
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		['negative turn.resume.attempts', 'turn.resume.attempts', -1],
+		['zero turn.resume.attempts', 'turn.resume.attempts', 0],
+		['empty world.entity.description', 'world.entity.description', ''],
+		['513-byte ASCII world.entity.description', 'world.entity.description', 'a'.repeat(513)],
+		['513-byte multibyte world.entity.description', 'world.entity.description', '€'.repeat(171)]
+	] as const)('rejects %s on map location reads', async (_label, siblingPredicate, value) => {
+		const config = loadDeploymentConfig(environment);
+		const place = entity(LOCATION_A, 'Market Square');
+		place.triples.push({ subject: LOCATION_A, predicate: siblingPredicate, object: value });
+		await expect(
+			createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } }),
+					jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A, []) } })
+				])
+			).projectWorld(issueProjectionPrincipal(config))
+		).rejects.toMatchObject({ code: 'invalid_upstream' });
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		['513-byte ASCII world.entity.name', 'a'.repeat(513)],
+		['513-byte multibyte world.entity.name', '€'.repeat(171)]
+	] as const)('rejects %s on map location reads', async (_label, badName) => {
+		const config = loadDeploymentConfig(environment);
+		const place = entity(LOCATION_A, badName);
+		await expect(
+			createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } }),
+					jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A, []) } })
+				])
+			).projectWorld(issueProjectionPrincipal(config))
+		).rejects.toMatchObject({ code: 'invalid_upstream' });
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		['512-byte ASCII', 'a'.repeat(512)],
+		['510-byte multibyte UTF-8', '€'.repeat(170)],
+		['6-part-ID-shaped display text', LOCATION_B]
+	] as const)(
+		'accepts %s for world.entity.name, world.entity.description, and turn.resume.attempts=1 on map reads',
+		async (_label, textValue) => {
+			const config = loadDeploymentConfig(environment);
+			const place = entity(LOCATION_A, textValue);
+			place.triples.push(
+				{ subject: LOCATION_A, predicate: 'world.entity.description', object: textValue },
+				{ subject: LOCATION_A, predicate: 'turn.resume.attempts', object: 1 }
+			);
+			const result = await createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } }),
+					jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A, []) } })
+				])
+			).projectWorld(issueProjectionPrincipal(config));
+			expect(result.places).toHaveLength(1);
+			expect(result.places[0].label).toBe(textValue);
+		}
+	);
 
 	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([

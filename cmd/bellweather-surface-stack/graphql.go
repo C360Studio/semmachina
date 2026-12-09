@@ -49,6 +49,46 @@ func awaitGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 	}
 }
 
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func decodeRequiredString(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", errors.New("JSON string is absent or null")
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", errors.New("value is not a JSON string")
+	}
+	return value, nil
+}
+
+func decodeRequiredInt(raw json.RawMessage) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, errors.New("JSON integer is absent or null")
+	}
+	var value int
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return 0, errors.New("value is not a JSON integer")
+	}
+	return value, nil
+}
+
+func decodeRequiredBool(raw json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, errors.New("JSON boolean is absent or null")
+	}
+	var value bool
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return false, errors.New("value is not a JSON boolean")
+	}
+	return value, nil
+}
+
 func decodeExactObject(raw json.RawMessage, allowed ...string) (map[string]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -64,7 +104,7 @@ func decodeExactObject(raw json.RawMessage, allowed ...string) (map[string]json.
 	}
 	for key := range obj {
 		if !allowedSet[key] {
-			return nil, fmt.Errorf("unexpected JSON key %q", key)
+			return nil, errors.New("JSON object contains unexpected key")
 		}
 	}
 	return obj, nil
@@ -73,22 +113,22 @@ func decodeExactObject(raw json.RawMessage, allowed ...string) (map[string]json.
 func extractGraphQLField(raw json.RawMessage, field string) (json.RawMessage, error) {
 	root, err := decodeExactObject(raw, "data", "errors", "extensions")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s root malformed: %w", field, err)
 	}
-	if rawErrors, ok := root["errors"]; ok && !bytes.Equal(bytes.TrimSpace(rawErrors), []byte("null")) {
-		var list []json.RawMessage
-		if err := json.Unmarshal(rawErrors, &list); err != nil || len(list) > 0 {
+	if rawErrors, ok := root["errors"]; ok {
+		list, err := decodeNonNullArray(rawErrors)
+		if err != nil || len(list) > 0 {
 			return nil, fmt.Errorf("%s returned a GraphQL error", field)
 		}
 	}
-	if rawExt, ok := root["extensions"]; ok && !bytes.Equal(bytes.TrimSpace(rawExt), []byte("null")) {
+	if rawExt, ok := root["extensions"]; ok {
 		ext, err := decodeExactObject(rawExt, "damagedEntities")
 		if err != nil {
 			return nil, fmt.Errorf("%s extensions malformed: %w", field, err)
 		}
 		if rawDamaged, ok := ext["damagedEntities"]; ok {
-			var damaged int
-			if err := json.Unmarshal(rawDamaged, &damaged); err != nil || damaged != 0 {
+			damaged, err := decodeRequiredInt(rawDamaged)
+			if err != nil || damaged != 0 {
 				return nil, fmt.Errorf("%s reported damaged entities", field)
 			}
 		}
@@ -128,11 +168,11 @@ func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 			return fmt.Errorf("entitiesByPrefix page malformed: %w", err)
 		}
 		rawEntities, ok := pageObj["entities"]
-		if !ok || bytes.Equal(bytes.TrimSpace(rawEntities), []byte("null")) {
+		if !ok {
 			return errors.New("entitiesByPrefix entities is absent")
 		}
-		var entities []json.RawMessage
-		if err := json.Unmarshal(rawEntities, &entities); err != nil {
+		entities, err := decodeNonNullArray(rawEntities)
+		if err != nil {
 			return errors.New("entitiesByPrefix entities is not an array")
 		}
 		for _, rawEntity := range entities {
@@ -140,8 +180,12 @@ func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 			if err != nil {
 				return fmt.Errorf("entitiesByPrefix entity malformed: %w", err)
 			}
-			var id string
-			if rawID, ok := entObj["id"]; !ok || json.Unmarshal(rawID, &id) != nil {
+			rawID, ok := entObj["id"]
+			if !ok {
+				return errors.New("entitiesByPrefix entity id is missing")
+			}
+			id, err := decodeRequiredString(rawID)
+			if err != nil {
 				return errors.New("entitiesByPrefix entity id is missing")
 			}
 			if id == locationID {
@@ -150,10 +194,12 @@ func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 			}
 		}
 		nextCursor := ""
-		if rawCursor, ok := pageObj["next_cursor"]; ok && !bytes.Equal(bytes.TrimSpace(rawCursor), []byte("null")) {
-			if err := json.Unmarshal(rawCursor, &nextCursor); err != nil {
+		if rawCursor, ok := pageObj["next_cursor"]; ok && !isJSONNull(rawCursor) {
+			parsedCursor, err := decodeRequiredString(rawCursor)
+			if err != nil {
 				return errors.New("entitiesByPrefix next_cursor is malformed")
 			}
+			nextCursor = parsedCursor
 		}
 		if found || nextCursor == "" {
 			break
@@ -219,12 +265,12 @@ func decodeExactPathNode(raw json.RawMessage) (string, int, error) {
 	if !okID || !okDepth {
 		return "", 0, errors.New("pathSearch node missing id or depth")
 	}
-	var id string
-	var depth int
-	if err := json.Unmarshal(rawID, &id); err != nil {
+	id, err := decodeRequiredString(rawID)
+	if err != nil {
 		return "", 0, errors.New("pathSearch node id is not a string")
 	}
-	if err := json.Unmarshal(rawDepth, &depth); err != nil {
+	depth, err := decodeRequiredInt(rawDepth)
+	if err != nil {
 		return "", 0, errors.New("pathSearch node depth is not an int")
 	}
 	return id, depth, nil
@@ -254,8 +300,8 @@ func validatePathSearchProbe(raw json.RawMessage, worldPrefix, locationID string
 	if !okTrunc {
 		return errors.New("pathSearch truncated field is absent")
 	}
-	var truncated bool
-	if err := json.Unmarshal(rawTruncated, &truncated); err != nil {
+	truncated, err := decodeRequiredBool(rawTruncated)
+	if err != nil {
 		return errors.New("pathSearch truncated field is not a boolean")
 	}
 	if truncated {
@@ -346,9 +392,14 @@ func readRelationshipRepresentation(candidate map[string]json.RawMessage, keys [
 	values := [3]string{}
 	for index, key := range keys {
 		raw, ok := candidate[key]
-		if !ok || json.Unmarshal(raw, &values[index]) != nil || strings.TrimSpace(values[index]) == "" {
+		if !ok {
 			return normalizedRelationship{}, true, errors.New("pathSearch edge contains an incomplete member")
 		}
+		value, err := decodeRequiredString(raw)
+		if err != nil || strings.TrimSpace(value) == "" {
+			return normalizedRelationship{}, true, errors.New("pathSearch edge contains an incomplete member")
+		}
+		values[index] = value
 	}
 	return normalizedRelationship{From: values[0], To: values[1], Predicate: values[2]}, true, nil
 }

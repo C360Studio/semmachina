@@ -18,9 +18,18 @@ export const DEFAULT_PROJECTION_DEADLINE_MS = 5000;
 const MAX_TRIPLES_PER_ENTITY = 2048;
 const LOCATION_KIND = 'world.entity.kind';
 const LOCATION_NAME = 'world.entity.name';
+const ENTITY_DESCRIPTION = 'world.entity.description';
+const MAX_FACT_TEXT_BYTES = 512;
 const LATITUDE = 'geo.location.latitude';
 const LONGITUDE = 'geo.location.longitude';
 const CONNECTS_TO = 'location.relation.connects-to';
+const utf8Encoder = new TextEncoder();
+
+function isValidFactText(value: unknown): value is string {
+	if (typeof value !== 'string') return false;
+	const bytes = utf8Encoder.encode(value).byteLength;
+	return bytes >= 1 && bytes <= MAX_FACT_TEXT_BYTES;
+}
 
 // Authoritative entity-valued predicate sets matching internal/vocabulary/world.go
 // (referenceObjectKinds / IsEntityReference) and runtime pointers in predicates.go.
@@ -214,7 +223,8 @@ export const KNOWN_HINT_LEVEL_VALUES: ReadonlySet<string> = new Set([
 export const KNOWN_ORDINAL_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
 	'case.requirement.suspects',
 	'case.requirement.evidence',
-	'case.timeline.order'
+	'case.timeline.order',
+	'turn.resume.attempts'
 ]);
 
 export const KNOWN_INTEGER_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
@@ -223,8 +233,7 @@ export const KNOWN_INTEGER_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
 	'character.attribute.resolve',
 	'item.attribute.quantity',
 	'scene.attribute.tension',
-	'turn.roll.total',
-	'turn.resume.attempts'
+	'turn.roll.total'
 ]);
 
 export const KNOWN_BOOLEAN_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
@@ -257,10 +266,8 @@ export function validateDeclaredTripleObject(
 			? 'ok'
 			: 'malformed';
 	}
-	if (predicate === LOCATION_NAME) {
-		return typeof object === 'string' && object.length > 0 && object.length <= 512
-			? 'ok'
-			: 'malformed';
+	if (predicate === LOCATION_NAME || predicate === ENTITY_DESCRIPTION) {
+		return isValidFactText(object) ? 'ok' : 'malformed';
 	}
 	if (predicate === LOCATION_KIND) {
 		return typeof object === 'string' && object.length > 0 ? 'ok' : 'malformed';
@@ -358,7 +365,7 @@ function parseLocation(value: unknown, scope: DeploymentScope): ParsedLocation {
 	if (kind.object !== 'location') {
 		throw new ProjectionError('invalid_upstream');
 	}
-	if (typeof name.object !== 'string' || name.object.length === 0 || name.object.length > 512) {
+	if (!isValidFactText(name.object)) {
 		throw new ProjectionError('invalid_upstream');
 	}
 

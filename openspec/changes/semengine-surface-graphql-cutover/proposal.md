@@ -1,7 +1,6 @@
 # Migrate Bellweather Surface Stack, Graph-Query, and Strict GraphQL Gateway to SemEngine
 
 Approved-by:
-Judged-by: codex (gpt-6.2-astra, medium) sha256:e2358eac4cd2
 
 ## Decisions you are making by approving
 
@@ -14,13 +13,13 @@ Approving accepts the recommended option of each decision unless you name anothe
 
 ## Why
 
-`cmd/bellweather-surface-stack/main.go` and `web/src/lib/server/` still target `semstreams v1.0.0-beta.160`'s unvalidated GraphQL gateway (`relationships`, `Triple.datatype`, `StandaloneServer`) and NATS `2.14.4`, keeping `github.com/c360studio/semstreams` and two temporary `replace` pins in `go.mod`. Issue #8 completes the SemEngine cutover by migrating the read surface, strict GraphQL clients, and surface test fixtures to `SemEngine v0.1.0-alpha.14` and removing `github.com/c360studio/semstreams` from `go.mod` and `go.sum`.
+`cmd/bellweather-surface-stack/main.go` and `web/src/lib/server/` still target `semstreams v1.0.0-beta.160`'s unvalidated GraphQL gateway (`relationships`, `Triple.datatype`, `StandaloneServer`) and NATS `2.14.4`, keeping `github.com/c360studio/semstreams` and two temporary `replace` pins in `go.mod`. Issue #8 completes the SemEngine cutover by migrating the read surface, strict GraphQL clients, and surface test fixtures to `SemEngine v0.1.0-alpha.15` (`#8#issuecomment-7552067674`) and removing `github.com/c360studio/semstreams` from `go.mod` and `go.sum`.
 
 ## What Changes
 
 - Migrate `cmd/bellweather-surface-stack` (`main.go`, `graphql.go`, `main_test.go`) to `SemEngine` `graph-query`, `graph-gateway`, `service.ComponentManager` + `service.Manager` (`RegisterHTTPHandlers` discovery), `natsclient`, and `nats:2.15.3-alpine`, mounting the single gateway handler on explicit loopback `/graphql` and probing `entitiesByPrefix` + unfiltered `pathSearch`.
 - Migrate `web/src/lib/server/world-projection.ts`, `clock-projection.ts`, and surface test fixtures (`world-projection.test.ts`, `clock-projection.test.ts`, `web/tests/player-upstream.mjs`, `web/tests/deployment-isolation/{runtime,listener-proof}.mjs`) to `SemEngine`'s strict `schema.graphql` (unfiltered `pathSearch` replacing `relationships`, no `Triple.datatype`, `EntityPage { entities next_cursor }`, predicate-aware validation, fail-closed on `truncated: true` and `extensions.damagedEntities > 0`).
-- Remove `github.com/c360studio/semstreams` and its two temporary `replace` directives from `go.mod`, drop the two dead `semstreams` strings from `internal/ledger/purity_test.go`, and run `go mod tidy` while keeping `semengine v0.1.0-alpha.14` pinned.
+- Remove `github.com/c360studio/semstreams` and its two temporary `replace` directives from `go.mod`, drop the two dead `semstreams` strings from `internal/ledger/purity_test.go`, and run `go mod tidy` while pinning `semengine` to `v0.1.0-alpha.15` (`#8#issuecomment-7552067674`) and updating `world.EngineVersion`.
 
 ## Track
 
@@ -28,7 +27,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 
 ## Non-goals
 
-- Game-repo scope only; no `SemEngine` upstream ask is required (`v0.1.0-alpha.14` verified in `GOMODCACHE`).
-- Bumping `semengine` past the owner-ruled `v0.1.0-alpha.14` pin (`#7#issuecomment-7532281648`).
+- Game-repo scope only; no `SemEngine` upstream ask is required (`v0.1.0-alpha.15` verified in `GOMODCACHE`).
+- Bumping `semengine` past the owner-ruled `v0.1.0-alpha.15` pin (`#8#issuecomment-7552067674`).
 - Migrating `internal/playersocket` to `SemEngine`'s `output/websocket` (`playersocket` already has zero `semstreams` imports).
 - Expanding GraphQL schema operations or relaxing loopback/isolation deployment gates.

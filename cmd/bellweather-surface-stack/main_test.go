@@ -95,6 +95,10 @@ func TestProbeGraphQLRequiresKnownLocationAndPathSearchShape(t *testing.T) {
 			name:     "spaced empty start path",
 			pathBody: `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[ ]],"truncated":false}}}`,
 		},
+		{
+			name:     "empty errors and zero damagedEntities",
+			pathBody: `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":false}},"errors":[],"extensions":{"damagedEntities":0}}`,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			withGraphQLTransport(t, func(r *http.Request) string {
@@ -132,6 +136,10 @@ func TestProbeGraphQLRefusesAbsentNullTruncatedDamagedAndErrors(t *testing.T) {
 		{"graphql error", `{"errors":[{"message":"broken"}],"data":{"pathSearch":` + validPath + `}}`},
 		{"truncated", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":true}}}`},
 		{"missing truncated", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]]}}}`},
+		{"null truncated", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":null}}}`},
+		{"null errors", `{"data":{"pathSearch":` + validPath + `},"errors":null}`},
+		{"null extensions", `{"data":{"pathSearch":` + validPath + `},"extensions":null}`},
+		{"null damaged entities", `{"data":{"pathSearch":` + validPath + `},"extensions":{"damagedEntities":null}}`},
 		{"damaged entities", `{"data":{"pathSearch":` + validPath + `},"extensions":{"damagedEntities":1}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -176,8 +184,10 @@ func TestProbeGraphQLRefusesMalformedPathSearchMembers(t *testing.T) {
 		{"empty entities", `{"data":{"pathSearch":{"entities":[],"paths":[],"truncated":false}}}`},
 		{"wrong start entity", `{"data":{"pathSearch":{"entities":[{"id":"` + neighborID + `","depth":0}],"paths":[[]],"truncated":false}}}`},
 		{"omitted start depth", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `"}],"paths":[[]],"truncated":false}}}`},
+		{"null start depth", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":null}],"paths":[[]],"truncated":false}}}`},
 		{"null start path", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[null],"truncated":false}}}`},
 		{"omitted neighbor depth", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `"}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"location.relation.connects-to"}]],"truncated":false}}}`},
+		{"null neighbor depth", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":null}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"location.relation.connects-to"}]],"truncated":false}}}`},
 		{"empty edge object", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{}]],"truncated":false}}}`},
 		{"missing predicate", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `"}]],"truncated":false}}}`},
 		{"non-canonical predicate", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"not_canonical"}]],"truncated":false}}}`},
@@ -206,6 +216,58 @@ func TestProbeGraphQLRefusesMalformedPathSearchMembers(t *testing.T) {
 			})
 			if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", worldPrefix, locationPrefix, locationID); err == nil {
 				t.Fatalf("probeGraphQL() accepted %s", test.name)
+			}
+		})
+	}
+}
+
+// spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
+func TestProbeGraphQLOmitsUnexpectedUpstreamKeyFromError(t *testing.T) {
+	worldPrefix := "c360.local.run"
+	locationPrefix := worldPrefix + ".world.location"
+	locationID := locationPrefix + ".fete-green-place"
+	neighborID := locationPrefix + ".maze-entry"
+	const canary = "review-canary"
+
+	for _, test := range []struct {
+		name, pageBody, pathBody string
+	}{
+		{
+			name:     "root key",
+			pageBody: `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}},"` + canary + `":1}`,
+		},
+		{
+			name:     "page key",
+			pageBody: `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null,"` + canary + `":1}}}`,
+		},
+		{
+			name:     "node key",
+			pageBody: `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`,
+			pathBody: `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0,"` + canary + `":1}],"paths":[[]],"truncated":false}}}`,
+		},
+		{
+			name:     "edge key",
+			pageBody: `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`,
+			pathBody: `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"location.relation.connects-to","` + canary + `":1}]],"truncated":false}}}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withGraphQLTransport(t, func(r *http.Request) string {
+				var request struct {
+					Query string `json:"query"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&request)
+				if strings.Contains(request.Query, "entitiesByPrefix") {
+					return test.pageBody
+				}
+				return test.pathBody
+			})
+			err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", worldPrefix, locationPrefix, locationID)
+			if err == nil {
+				t.Fatalf("probeGraphQL() accepted unexpected key in %s", test.name)
+			}
+			if strings.Contains(err.Error(), canary) {
+				t.Fatalf("probeGraphQL() leaked unexpected key canary in error: %v", err)
 			}
 		})
 	}
