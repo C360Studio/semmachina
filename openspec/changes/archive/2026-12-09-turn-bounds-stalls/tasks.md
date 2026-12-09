@@ -23,7 +23,7 @@
 ## 6. Verify & Close
 
 - [x] 6.1 Run `task verify`, `task mutate:check` on new guards, and `task default` (including Docker real-infrastructure lanes) with zero skips.
-- [ ] 6.2 Archive `openspec/changes/turn-bounds-stalls` to `openspec/changes/archive/<date>-turn-bounds-stalls/` in one docs-only commit after approving review record and before arming auto-merge.
+- [x] 6.2 Archive `openspec/changes/turn-bounds-stalls` to `openspec/changes/archive/<date>-turn-bounds-stalls/` in one docs-only commit after approving review record and before arming auto-merge.
 
 ## 7. Round-1 Review Fixes
 
