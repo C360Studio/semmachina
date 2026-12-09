@@ -1,6 +1,7 @@
 # Update Docs, Guides, OpenSpec Specs, and Cutover Runbook to SemEngine
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:8b36e954c50c
 
 ## Decisions you are making by approving
 

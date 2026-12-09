@@ -2,7 +2,6 @@
 
 ## 1. Proposal Approval
 - [ ] 1.1 Approve proposal, design, and spec deltas.
-  - Hold: OPEN-Q proposal awaits owner approval
 
 ## 2. Update Active Docs, Guides, and Runbooks
 - [ ] 2.1 Update `README.md` (`README.md:4,6,14,20-23,34,40`) to `SemEngine v0.1.0-alpha.15`, world-scoped `PERSONAS_<world_ns>`, and link `docs/runbooks/semengine-cutover.md` in place of the historical `beta.160` runbook. Acceptance: zero active `SemStreams` or `beta.160` runtime references remain in `README.md`.
