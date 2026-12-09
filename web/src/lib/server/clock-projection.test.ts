@@ -539,6 +539,72 @@ describe('projectClockFact', () => {
 		}
 	);
 
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([
+		['world.entity.kind', 'character', 'not-a-kind'],
+		['character.status.current', 'healthy', 'not-a-status'],
+		['evidence.truth.status', 'clue', 'not-a-truth-status'],
+		['evidence.reveal.phase', 'investigation', 'not-a-phase'],
+		['evidence.reveal.kind', 'observe', 'not-a-reveal-kind'],
+		['belief.stance.current', 'affirms', 'not-a-stance'],
+		['companion.candidate.policy', 'reactive', 'not-a-policy'],
+		['companion.bond.policy', 'bounded-initiative', 'not-a-policy'],
+		['companion.bond.hint-level', 'nudge', 'not-a-hint-level'],
+		['case.lifecycle.phase', 'cold_open', 'not-a-phase'],
+		['case.lifecycle.from-phase', 'discovery', 'not-a-phase'],
+		['case.lifecycle.to-phase', 'accusation', 'not-a-phase'],
+		['case.transition.from', 'denouement', 'not-a-phase'],
+		['case.lifecycle.event-kind', 'body-observed', 'not-an-event-kind'],
+		['turn.phase.current', 'accepted', 'not-a-turn-phase'],
+		['turn.case-decision.kind', 'question', 'not-a-decision-kind'],
+		['turn.companion.trigger-kind', 'player-hint', 'not-a-trigger-kind'],
+		['turn.companion.trigger-source', 'case-decision', 'not-a-trigger-source'],
+		['turn.verdict.plausibility', 'plausible', 'not-a-plausibility'],
+		['turn.verdict.risk', 'moderate', 'not-a-risk'],
+		['turn.verdict.consequence', 'complication', 'not-a-consequence'],
+		['turn.roll.band', 'partial', 'not-a-band'],
+		['turn.failure.reason', 'effect-invalid', 'not-a-failure-reason']
+	] as const)(
+		'accepts registered and rejects unregistered closed-vocabulary %s alongside a valid health clock',
+		(closedPredicate, validValue, invalidValue) => {
+			const characterId = `${scope.basePrefix}.world.character.ada`;
+			const healthClock: ClockConfig = {
+				state: 'configured',
+				entityId: characterId,
+				predicate: 'character.attribute.health',
+				label: 'Health',
+				unit: 'hp',
+				valueType: 'number'
+			};
+			expect(
+				projectClockFact(healthClock, scope, {
+					id: characterId,
+					triples: [
+						{ subject: characterId, predicate: 'character.attribute.health', object: 3 },
+						{ subject: characterId, predicate: closedPredicate, object: validValue }
+					]
+				})
+			).toEqual({
+				ok: true,
+				value: {
+					state: 'configured',
+					label: 'Health',
+					value: 3,
+					unit: 'hp'
+				}
+			});
+			expect(
+				projectClockFact(healthClock, scope, {
+					id: characterId,
+					triples: [
+						{ subject: characterId, predicate: 'character.attribute.health', object: 3 },
+						{ subject: characterId, predicate: closedPredicate, object: invalidValue }
+					]
+				})
+			).toEqual(failure('clock_malformed'));
+		}
+	);
+
 	it('does not depend on wall time or mutate its inputs', () => {
 		vi.useFakeTimers();
 		try {

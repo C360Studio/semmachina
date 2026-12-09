@@ -165,59 +165,178 @@ function record(value: unknown): JsonRecord | undefined {
 export type TripleObjectValidationResult = 'ok' | 'malformed' | 'out_of_scope';
 
 export const KNOWN_STRING_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
-	'world.entity.kind',
-	'world.entity.name',
-	'world.entity.description',
-	'character.status.current',
 	'campaign.seed.value',
 	'campaign.template.id',
 	'campaign.experience.persona-pack',
 	'campaign.experience.mechanics-pack',
 	'campaign.import.completed',
-	'turn.phase.current',
 	'turn.action.ref',
 	'turn.case-decision.ref',
-	'turn.case-decision.kind',
 	'turn.companion-decision.ref',
 	'turn.companion-stage.ref',
-	'turn.companion.trigger-kind',
-	'turn.companion.trigger-source',
 	'turn.knowledge.ref',
 	'turn.accusation.ref',
 	'turn.case-progress.ref',
-	'turn.verdict.plausibility',
-	'turn.verdict.risk',
-	'turn.verdict.consequence',
 	'turn.verdict.ref',
-	'turn.roll.band',
 	'turn.roll.ref',
 	'turn.effects.batch',
 	'turn.effects.ref',
 	'turn.narration.ref',
-	'turn.failure.reason',
 	'turn.failure.ref',
-	'case.lifecycle.phase',
 	'case.lifecycle.event-id',
-	'case.lifecycle.event-kind',
-	'case.lifecycle.from-phase',
-	'case.lifecycle.to-phase',
 	'case.transition.source',
 	'case.transition.at',
-	'case.transition.from',
-	'evidence.truth.status',
-	'evidence.reveal.phase',
-	'evidence.reveal.kind',
-	'belief.stance.current',
 	'revelation.turn.id',
-	'revelation.testimony.ref',
-	'companion.candidate.policy',
-	'companion.bond.policy'
+	'revelation.testimony.ref'
 ]);
+
+const ENTITY_KIND_VALUES: ReadonlySet<string> = new Set([
+	'character',
+	'item',
+	'scene',
+	'location',
+	'player',
+	'case',
+	'evidence',
+	'event',
+	'belief',
+	'knowledge',
+	'revelation',
+	'companion-bond'
+]);
+
+const CHARACTER_STATUS_VALUES: ReadonlySet<string> = new Set([
+	'healthy',
+	'wounded',
+	'exhausted',
+	'frightened',
+	'hidden',
+	'restrained',
+	'unconscious',
+	'dead'
+]);
+
+const CASE_PHASE_VALUES: ReadonlySet<string> = new Set([
+	'cold_open',
+	'discovery',
+	'investigation',
+	'accusation',
+	'denouement'
+]);
+
+const CASE_LIFECYCLE_EVENT_KIND_VALUES: ReadonlySet<string> = new Set([
+	'body-observed',
+	'investigation-started',
+	'accusation-submitted',
+	'accusation-correct'
+]);
+
+const EVIDENCE_TRUTH_STATUS_VALUES: ReadonlySet<string> = new Set(['clue', 'red-herring']);
+
+const EVIDENCE_REVEAL_KIND_VALUES: ReadonlySet<string> = new Set(['observe', 'investigate']);
+
+const BELIEF_STANCE_VALUES: ReadonlySet<string> = new Set(['affirms', 'denies', 'uncertain']);
+
+const COMPANION_POLICY_VALUES: ReadonlySet<string> = new Set(['reactive', 'bounded-initiative']);
 
 export const KNOWN_HINT_LEVEL_VALUES: ReadonlySet<string> = new Set([
 	'nudge',
 	'connect',
 	'next-step'
+]);
+
+const TURN_PHASE_VALUES: ReadonlySet<string> = new Set([
+	'accepted',
+	'interpreting',
+	'adjudicating',
+	'resolving',
+	'applying',
+	'companion',
+	'narrating',
+	'complete',
+	'failed'
+]);
+
+const CASE_DECISION_KIND_VALUES: ReadonlySet<string> = new Set([
+	'observe',
+	'investigate',
+	'question',
+	'share',
+	'request_hint',
+	'accuse',
+	'other'
+]);
+
+const COMPANION_TRIGGER_KIND_VALUES: ReadonlySet<string> = new Set([
+	'none',
+	'player-hint',
+	'warning'
+]);
+
+const COMPANION_TRIGGER_SOURCE_VALUES: ReadonlySet<string> = new Set([
+	'none',
+	'case-decision',
+	'resolved-risk'
+]);
+
+const PLAUSIBILITY_VALUES: ReadonlySet<string> = new Set([
+	'impossible',
+	'unlikely',
+	'plausible',
+	'certain'
+]);
+
+const RISK_VALUES: ReadonlySet<string> = new Set(['none', 'low', 'moderate', 'high']);
+
+const CONSEQUENCE_VALUES: ReadonlySet<string> = new Set([
+	'none',
+	'setback',
+	'harm',
+	'cost',
+	'complication',
+	'escalation'
+]);
+
+const OUTCOME_BAND_VALUES: ReadonlySet<string> = new Set(['auto', 'miss', 'partial', 'full']);
+
+const FAILURE_REASON_VALUES: ReadonlySet<string> = new Set([
+	'effect-invalid',
+	'effect-entity-missing',
+	'effect-entity-kind',
+	'effect-commit-incomplete',
+	'persona-cap-exhausted',
+	'persona-loop-failed',
+	'turn-stranded',
+	'knowledge-unauthorized',
+	'accusation-invalid',
+	'case-progress-invalid'
+]);
+
+// Closed string vocabularies mirroring internal/vocabulary/*.go and internal/payload/casedecision.go.
+export const KNOWN_CLOSED_STRING_PREDICATES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	[LOCATION_KIND, ENTITY_KIND_VALUES],
+	['character.status.current', CHARACTER_STATUS_VALUES],
+	['evidence.truth.status', EVIDENCE_TRUTH_STATUS_VALUES],
+	['evidence.reveal.phase', CASE_PHASE_VALUES],
+	['evidence.reveal.kind', EVIDENCE_REVEAL_KIND_VALUES],
+	['belief.stance.current', BELIEF_STANCE_VALUES],
+	['companion.candidate.policy', COMPANION_POLICY_VALUES],
+	['companion.bond.policy', COMPANION_POLICY_VALUES],
+	['companion.bond.hint-level', KNOWN_HINT_LEVEL_VALUES],
+	['case.lifecycle.phase', CASE_PHASE_VALUES],
+	['case.lifecycle.from-phase', CASE_PHASE_VALUES],
+	['case.lifecycle.to-phase', CASE_PHASE_VALUES],
+	['case.transition.from', CASE_PHASE_VALUES],
+	['case.lifecycle.event-kind', CASE_LIFECYCLE_EVENT_KIND_VALUES],
+	['turn.phase.current', TURN_PHASE_VALUES],
+	['turn.case-decision.kind', CASE_DECISION_KIND_VALUES],
+	['turn.companion.trigger-kind', COMPANION_TRIGGER_KIND_VALUES],
+	['turn.companion.trigger-source', COMPANION_TRIGGER_SOURCE_VALUES],
+	['turn.verdict.plausibility', PLAUSIBILITY_VALUES],
+	['turn.verdict.risk', RISK_VALUES],
+	['turn.verdict.consequence', CONSEQUENCE_VALUES],
+	['turn.roll.band', OUTCOME_BAND_VALUES],
+	['turn.failure.reason', FAILURE_REASON_VALUES]
 ]);
 
 export const KNOWN_ORDINAL_LITERAL_PREDICATES: ReadonlySet<string> = new Set([
@@ -253,8 +372,9 @@ export function validateDeclaredTripleObject(
 		if (typeof object !== 'string' || !isCanonicalEntityId(object)) return 'malformed';
 		return isScopedEntityId(object, scope.basePrefix) ? 'ok' : 'out_of_scope';
 	}
-	if (predicate === 'companion.bond.hint-level') {
-		return typeof object === 'string' && KNOWN_HINT_LEVEL_VALUES.has(object) ? 'ok' : 'malformed';
+	const closedStrings = KNOWN_CLOSED_STRING_PREDICATES.get(predicate);
+	if (closedStrings !== undefined) {
+		return typeof object === 'string' && closedStrings.has(object) ? 'ok' : 'malformed';
 	}
 	if (predicate === LATITUDE) {
 		return typeof object === 'number' && Number.isFinite(object) && object >= -90 && object <= 90
@@ -268,9 +388,6 @@ export function validateDeclaredTripleObject(
 	}
 	if (predicate === LOCATION_NAME || predicate === ENTITY_DESCRIPTION) {
 		return isValidFactText(object) ? 'ok' : 'malformed';
-	}
-	if (predicate === LOCATION_KIND) {
-		return typeof object === 'string' && object.length > 0 ? 'ok' : 'malformed';
 	}
 	if (KNOWN_STRING_LITERAL_PREDICATES.has(predicate)) {
 		return typeof object === 'string' ? 'ok' : 'malformed';
@@ -490,9 +607,14 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
 	}
 }
 
+const ALLOWED_ENVELOPE_ROOT_KEYS: ReadonlySet<string> = new Set(['data', 'errors', 'extensions']);
+
 function extractGraphQLField(document: unknown, field: string): unknown {
 	const root = record(document);
 	if (root === undefined) throw new ProjectionError('invalid_upstream');
+	if (!Object.keys(root).every((key) => ALLOWED_ENVELOPE_ROOT_KEYS.has(key))) {
+		throw new ProjectionError('invalid_upstream');
+	}
 	if ('errors' in root && (!Array.isArray(root.errors) || root.errors.length > 0)) {
 		if (
 			Array.isArray(root.errors) &&
@@ -509,6 +631,9 @@ function extractGraphQLField(document: unknown, field: string): unknown {
 	if ('extensions' in root && root.extensions !== undefined) {
 		const extensions = record(root.extensions);
 		if (extensions === undefined) throw new ProjectionError('invalid_upstream');
+		if (!Object.keys(extensions).every((key) => key === 'damagedEntities')) {
+			throw new ProjectionError('invalid_upstream');
+		}
 		if (
 			'damagedEntities' in extensions &&
 			(typeof extensions.damagedEntities !== 'number' ||
@@ -519,7 +644,9 @@ function extractGraphQLField(document: unknown, field: string): unknown {
 		}
 	}
 	const data = record(root.data);
-	if (data === undefined || !(field in data)) throw new ProjectionError('invalid_upstream');
+	if (data === undefined || Object.keys(data).length !== 1 || !Object.hasOwn(data, field)) {
+		throw new ProjectionError('invalid_upstream');
+	}
 	return data[field];
 }
 

@@ -1279,6 +1279,209 @@ describe('fixed SemEngine GraphQL adapter', () => {
 
 	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
+		['world.entity.kind', 'character', 'not-a-kind'],
+		['character.status.current', 'healthy', 'not-a-status'],
+		['evidence.truth.status', 'clue', 'not-a-truth-status'],
+		['evidence.reveal.phase', 'investigation', 'not-a-phase'],
+		['evidence.reveal.kind', 'observe', 'not-a-reveal-kind'],
+		['belief.stance.current', 'affirms', 'not-a-stance'],
+		['companion.candidate.policy', 'reactive', 'not-a-policy'],
+		['companion.bond.policy', 'bounded-initiative', 'not-a-policy'],
+		['companion.bond.hint-level', 'nudge', 'not-a-hint-level'],
+		['case.lifecycle.phase', 'cold_open', 'not-a-phase'],
+		['case.lifecycle.from-phase', 'discovery', 'not-a-phase'],
+		['case.lifecycle.to-phase', 'accusation', 'not-a-phase'],
+		['case.transition.from', 'denouement', 'not-a-phase'],
+		['case.lifecycle.event-kind', 'body-observed', 'not-an-event-kind'],
+		['turn.phase.current', 'accepted', 'not-a-turn-phase'],
+		['turn.case-decision.kind', 'question', 'not-a-decision-kind'],
+		['turn.companion.trigger-kind', 'player-hint', 'not-a-trigger-kind'],
+		['turn.companion.trigger-source', 'case-decision', 'not-a-trigger-source'],
+		['turn.verdict.plausibility', 'plausible', 'not-a-plausibility'],
+		['turn.verdict.risk', 'moderate', 'not-a-risk'],
+		['turn.verdict.consequence', 'complication', 'not-a-consequence'],
+		['turn.roll.band', 'partial', 'not-a-band'],
+		['turn.failure.reason', 'effect-invalid', 'not-a-failure-reason']
+	] as const)(
+		'enforces closed-vocabulary %s membership on exact-clock adapter reads',
+		async (closedPredicate, validValue, invalidValue) => {
+			const characterId = 'c360.semmachina.bellweather.world.character.ada';
+			const config = loadDeploymentConfig({
+				...environment,
+				SEMMACHINA_CLOCK_ENTITY_ID: characterId,
+				SEMMACHINA_CLOCK_PREDICATE: 'character.attribute.health',
+				SEMMACHINA_CLOCK_LABEL: 'Health',
+				SEMMACHINA_CLOCK_UNIT: 'hp',
+				SEMMACHINA_CLOCK_VALUE_TYPE: 'number'
+			});
+
+			const validResult = await createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([]) } }),
+					jsonResponse({
+						data: {
+							entity: exactEntity({
+								id: characterId,
+								triples: [
+									{ subject: characterId, predicate: 'character.attribute.health', object: 3 },
+									{ subject: characterId, predicate: closedPredicate, object: validValue }
+								]
+							})
+						}
+					})
+				])
+			).projectWorld(issueProjectionPrincipal(config));
+			expect(validResult.clock).toEqual({
+				state: 'configured',
+				label: 'Health',
+				value: 3,
+				unit: 'hp'
+			});
+
+			await expect(
+				createWorldProjectionAdapter(
+					config,
+					queuedFetch([
+						jsonResponse({ data: { entitiesByPrefix: entityPage([]) } }),
+						jsonResponse({
+							data: {
+								entity: exactEntity({
+									id: characterId,
+									triples: [
+										{ subject: characterId, predicate: 'character.attribute.health', object: 3 },
+										{ subject: characterId, predicate: closedPredicate, object: invalidValue }
+									]
+								})
+							}
+						})
+					])
+				).projectWorld(issueProjectionPrincipal(config))
+			).rejects.toMatchObject({ code: 'invalid_clock' });
+		}
+	);
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		['root', { data: { entitiesByPrefix: entityPage([]) }, unexpectedRoot: true }],
+		['data', { data: { entitiesByPrefix: entityPage([]), extraField: null } }],
+		[
+			'extensions',
+			{
+				data: { entitiesByPrefix: entityPage([]) },
+				extensions: { damagedEntities: 0, extraExt: 1 }
+			}
+		]
+	] as const)(
+		'rejects unexpected %s key on entitiesByPrefix envelope',
+		async (_level, envelope) => {
+			const config = loadDeploymentConfig(environment);
+			await expect(
+				createWorldProjectionAdapter(config, queuedFetch([jsonResponse(envelope)])).projectWorld(
+					issueProjectionPrincipal(config)
+				)
+			).rejects.toMatchObject({ code: 'invalid_upstream' });
+		}
+	);
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		[
+			'root',
+			{
+				data: {
+					entity: exactEntity({
+						id: CLOCK_ID,
+						triples: [{ subject: CLOCK_ID, predicate: 'campaign.clock.current', object: 317 }]
+					})
+				},
+				unexpectedRoot: true
+			}
+		],
+		[
+			'data',
+			{
+				data: {
+					entity: exactEntity({
+						id: CLOCK_ID,
+						triples: [{ subject: CLOCK_ID, predicate: 'campaign.clock.current', object: 317 }]
+					}),
+					extraField: null
+				}
+			}
+		],
+		[
+			'extensions',
+			{
+				data: {
+					entity: exactEntity({
+						id: CLOCK_ID,
+						triples: [{ subject: CLOCK_ID, predicate: 'campaign.clock.current', object: 317 }]
+					})
+				},
+				extensions: { damagedEntities: 0, extraExt: 1 }
+			}
+		]
+	] as const)('rejects unexpected %s key on exact entity envelope', async (_level, envelope) => {
+		const config = loadDeploymentConfig({
+			...environment,
+			SEMMACHINA_CLOCK_ENTITY_ID: CLOCK_ID,
+			SEMMACHINA_CLOCK_PREDICATE: 'campaign.clock.current',
+			SEMMACHINA_CLOCK_LABEL: 'Village time',
+			SEMMACHINA_CLOCK_UNIT: 'minute',
+			SEMMACHINA_CLOCK_VALUE_TYPE: 'number'
+		});
+		await expect(
+			createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([]) } }),
+					jsonResponse(envelope)
+				])
+			).projectWorld(issueProjectionPrincipal(config))
+		).rejects.toMatchObject({ code: 'invalid_upstream' });
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('accepts empty errors array and zero damagedEntities on page and exact entity envelopes', async () => {
+		const config = loadDeploymentConfig({
+			...environment,
+			SEMMACHINA_CLOCK_ENTITY_ID: CLOCK_ID,
+			SEMMACHINA_CLOCK_PREDICATE: 'campaign.clock.current',
+			SEMMACHINA_CLOCK_LABEL: 'Village time',
+			SEMMACHINA_CLOCK_UNIT: 'minute',
+			SEMMACHINA_CLOCK_VALUE_TYPE: 'number'
+		});
+		const result = await createWorldProjectionAdapter(
+			config,
+			queuedFetch([
+				jsonResponse({
+					data: { entitiesByPrefix: entityPage([]) },
+					errors: [],
+					extensions: { damagedEntities: 0 }
+				}),
+				jsonResponse({
+					data: {
+						entity: exactEntity({
+							id: CLOCK_ID,
+							triples: [{ subject: CLOCK_ID, predicate: 'campaign.clock.current', object: 317 }]
+						})
+					},
+					errors: [],
+					extensions: { damagedEntities: 0 }
+				})
+			])
+		).projectWorld(issueProjectionPrincipal(config));
+		expect(result.clock).toEqual({
+			state: 'configured',
+			label: 'Village time',
+			value: 317,
+			unit: 'minute'
+		});
+	});
+
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
 		['boolean world.entity.name', 'world.entity.name', true],
 		['numeric world.entity.description', 'world.entity.description', 42],
 		['out-of-range geo.location.latitude', 'geo.location.latitude', 120]

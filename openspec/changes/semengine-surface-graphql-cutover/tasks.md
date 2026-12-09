@@ -29,5 +29,9 @@
 - [x] 7.3 Return a fixed constant structural error in `decodeExactObject` (`cmd/bellweather-surface-stack/graphql.go`) without interpolating unexpected upstream JSON key names, with a canary unit test proving the marker is absent from `err.Error()` and `task mutate:check` detection proof.
 - [x] 7.4 Bump `github.com/c360studio/semengine` to `v0.1.0-alpha.15` (`#8#issuecomment-7552067674`) in `go.mod`, `go.sum`, `internal/world/compat.go`, and OpenSpec docs, and re-stamp `Judged-by:` for the updated proposal digest.
 
-## 8. Archive OpenSpec Change
-- [ ] 8.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.
+## 8. Round-4 Review Fixes (`#23#issuecomment-7553042380` / `#23#issuecomment-7553102583`)
+- [x] 8.1 Enforce registered closed-string vocabulary membership for every closed string predicate across `internal/vocabulary/*.go` and `internal/payload/casedecision.go` in `validateDeclaredTripleObject` (`web/src/lib/server/world-projection.ts`), with registered vs unregistered sibling tests across both `projectClockFact` (`clock-projection.test.ts`) and `createWorldProjectionAdapter(...).projectWorld` (`world-projection.test.ts`).
+- [x] 8.2 Enforce strict own-key allowlists on GraphQL envelopes in `extractGraphQLField` (`web/src/lib/server/world-projection.ts`: root `data`/`errors`/`extensions`, `data` single requested field, `extensions` only `damagedEntities`), with extra-key refusal tests at each level on page and exact-entity reads plus valid `errors: []` / `damagedEntities: 0` controls.
+
+## 9. Archive OpenSpec Change
+- [ ] 9.1 After approving review record, archive `openspec/changes/semengine-surface-graphql-cutover/` to `openspec/changes/archive/<date>-semengine-surface-graphql-cutover/` in one docs-only commit with all tasks checked.
