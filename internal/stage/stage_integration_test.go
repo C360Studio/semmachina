@@ -267,13 +267,16 @@ func (l *loop) createEntity(t *testing.T, id string, facts map[string]any) {
 	}
 }
 
-// startRules boots the REAL rule processor on the engine's own pack.
+// startRules boots the REAL rule processor on the engine's own pack, narrowed
+// to this test world's namespace so bootstrap replay on the shared broker never
+// fires on parked turns left behind by earlier tests.
 func (l *loop) startRules(t *testing.T) {
 	t.Helper()
 	raw, err := rulepack.ProcessorConfig()
 	if err != nil {
 		t.Fatalf("the turn-sequencing rule config did not build: %v", err)
 	}
+	raw = []byte(strings.ReplaceAll(string(raw), "*.*.*.engine.turn.*", testOrg+".dep1."+l.namespace+".engine.turn.*"))
 	lm := lifecycle.NewManager(l.harness.Client, nil)
 	if err := lm.Register(caseflow.Workflow()); err != nil {
 		t.Fatalf("register caseflow workflow: %v", err)

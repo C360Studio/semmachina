@@ -283,13 +283,16 @@ type drainStage struct{ phase vocabulary.TurnPhase }
 func (d drainStage) Phase() vocabulary.TurnPhase            { return d.phase }
 func (drainStage) Run(context.Context, stage.Trigger) error { return nil }
 
-// startRules boots the REAL rule processor as this world's only one.
+// startRules boots the REAL rule processor as this world's only one, narrowed
+// to this test world's namespace so bootstrap replay on the shared broker never
+// fires on parked turns left behind by earlier tests.
 func (w *parkedWorld) startRules(t *testing.T) {
 	t.Helper()
 	raw, err := rulepack.ProcessorConfig()
 	if err != nil {
 		t.Fatalf("ProcessorConfig: %v", err)
 	}
+	raw = []byte(strings.ReplaceAll(string(raw), "*.*.*.engine.turn.*", testOrg+".dep1."+w.namespace+".engine.turn.*"))
 	lm := lifecycle.NewManager(w.harness.Client, nil)
 	if err := lm.Register(caseflow.Workflow()); err != nil {
 		t.Fatalf("register caseflow workflow: %v", err)
