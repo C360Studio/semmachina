@@ -97,38 +97,39 @@ describe('projectClockFact', () => {
 		}
 	});
 
+	// spec: campaign-clock-projection / Clock projection has configured and not-configured states
 	it('counts matching facts before applying clock-specific value validation', () => {
 		expect(
 			projectClockFact(configured, scope, {
 				id: entityId,
 				triples: [
 					{ subject: entityId, predicate, object: 317 },
-					{ subject: entityId, predicate, object: 'late', datatype: 'xsd:string' }
+					{ subject: entityId, predicate, object: 'late' }
 				]
 			})
 		).toEqual(failure('clock_ambiguous'));
 	});
 
-	it('allows generic typed and untyped facts to coexist with one clock fact', () => {
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('allows valid three-key literal, known-reference, and unknown triples beside one clock fact', () => {
 		expect(
 			projectClockFact(configured, scope, {
 				id: entityId,
 				triples: [
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.name',
-						object: 'Village clock',
-						datatype: 'xsd:string',
-						source: 'author',
-						timestamp: '2026-08-03T12:00:00Z',
-						confidence: 0.75,
-						context: 'campaign'
+						predicate: 'world.entity.name',
+						object: 'other.semmachina.foreign.world.location.fake'
 					},
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.owner',
-						object: `${scope.basePrefix}.engine.campaign.owner`,
-						datatype: '@id'
+						predicate: 'world.location.current',
+						object: `${scope.locationPrefix}.green`
+					},
+					{
+						subject: entityId,
+						predicate: 'case.solution.method',
+						object: `${scope.basePrefix}.world.item.poison`
 					},
 					{ subject: entityId, predicate: 'campaign.clock.running', object: true },
 					{ subject: entityId, predicate: 'campaign.clock.previous', object: 316 },
@@ -179,14 +180,14 @@ describe('projectClockFact', () => {
 		expect(projectClockFact(configured, scope, raw)).toEqual(failure('clock_malformed'));
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
-		['source', 1],
-		['timestamp', false],
-		['context', {}],
-		['confidence', -0.01],
-		['confidence', 1.01],
-		['confidence', Number.NaN]
-	])('rejects malformed unrelated metadata %s=%s', (field, value) => {
+		['datatype', 'xsd:string'],
+		['source', 'author'],
+		['timestamp', '2026-08-03T12:00:00Z'],
+		['context', 'campaign'],
+		['confidence', 0.75]
+	])('rejects extra triple key %s=%s', (field, value) => {
 		expect(
 			projectClockFact(configured, scope, {
 				id: entityId,
@@ -196,7 +197,6 @@ describe('projectClockFact', () => {
 						subject: entityId,
 						predicate: 'campaign.clock.note',
 						object: 'note',
-						datatype: 'xsd:string',
 						[field]: value
 					}
 				]
@@ -204,12 +204,19 @@ describe('projectClockFact', () => {
 		).toEqual(failure('clock_malformed'));
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
-		['unsupported datatype', { object: 1, datatype: 'xsd:double' }],
-		['string datatype with number', { object: 1, datatype: 'xsd:string' }],
-		['id datatype with boolean', { object: true, datatype: '@id' }],
-		['untyped string', { object: 'note' }],
-		['untyped nonfinite', { object: Number.NEGATIVE_INFINITY }]
+		['nonfinite number', { predicate: 'campaign.clock.note', object: Number.NEGATIVE_INFINITY }],
+		['null object', { predicate: 'campaign.clock.note', object: null }],
+		['object literal', { predicate: 'campaign.clock.note', object: { nested: true } }],
+		['non-entity location reference', { predicate: 'world.location.current', object: 'not-an-id' }],
+		['non-entity case reference', { predicate: 'case.solution.method', object: 42 }],
+		['boolean world.entity.name', { predicate: 'world.entity.name', object: true }],
+		['numeric world.entity.description', { predicate: 'world.entity.description', object: 7 }],
+		['out-of-range geo.location.latitude', { predicate: 'geo.location.latitude', object: 120 }],
+		['out-of-range geo.location.longitude', { predicate: 'geo.location.longitude', object: -181 }],
+		['string numeric attribute', { predicate: 'character.attribute.health', object: 'full' }],
+		['string boolean flag', { predicate: 'turn.verdict.requires-roll', object: 'yes' }]
 	])('rejects malformed unrelated value: %s', (_name, fields) => {
 		expect(
 			projectClockFact(configured, scope, {
@@ -218,7 +225,6 @@ describe('projectClockFact', () => {
 					{ subject: entityId, predicate, object: 317 },
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.note',
 						...fields
 					}
 				]
@@ -226,6 +232,7 @@ describe('projectClockFact', () => {
 		).toEqual(failure('clock_malformed'));
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		['configured entity', { ...configured, entityId: 'not-an-entity' }, rawClock()],
 		['returned entity', configured, rawClock(317, { id: 'not-an-entity' })],
@@ -235,7 +242,7 @@ describe('projectClockFact', () => {
 			rawClock(317, { triples: [{ subject: 'not-an-entity', predicate, object: 317 }] })
 		],
 		[
-			'@id object',
+			'known entity reference object',
 			configured,
 			{
 				id: entityId,
@@ -243,9 +250,8 @@ describe('projectClockFact', () => {
 					{ subject: entityId, predicate, object: 317 },
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.owner',
-						object: 'not-an-entity',
-						datatype: '@id'
+						predicate: 'world.location.current',
+						object: 'not-an-entity'
 					}
 				]
 			}
@@ -259,15 +265,7 @@ describe('projectClockFact', () => {
 		}
 	);
 
-	it.each([undefined, ''])('accepts an %s datatype', (datatype) => {
-		expect(
-			projectClockFact(configured, scope, {
-				id: entityId,
-				triples: [{ subject: entityId, predicate, object: 317, datatype }]
-			})
-		).toMatchObject({ ok: true, value: { value: 317 } });
-	});
-
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		[
 			'configured entity',
@@ -298,7 +296,7 @@ describe('projectClockFact', () => {
 			})
 		],
 		[
-			'@id object',
+			'out-of-world world.location.current on character clock read',
 			configured,
 			{
 				id: entityId,
@@ -306,9 +304,53 @@ describe('projectClockFact', () => {
 					{ subject: entityId, predicate, object: 317 },
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.owner',
-						object: 'c360.semmachina.world10.village.campaign.owner',
-						datatype: '@id'
+						predicate: 'world.location.current',
+						object: 'c360.semmachina.world10.world.location.green'
+					}
+				]
+			}
+		],
+		[
+			'non-location entity in world.location.current',
+			configured,
+			{
+				id: entityId,
+				triples: [
+					{ subject: entityId, predicate, object: 317 },
+					{
+						subject: entityId,
+						predicate: 'world.location.current',
+						object: `${scope.basePrefix}.world.character.rowan`
+					}
+				]
+			}
+		],
+		[
+			'out-of-world case.solution.method on case clock read',
+			configured,
+			{
+				id: entityId,
+				triples: [
+					{ subject: entityId, predicate, object: 317 },
+					{
+						subject: entityId,
+						predicate: 'case.solution.method',
+						object: 'c360.semmachina.world10.world.item.poison'
+					}
+				]
+			}
+		],
+		[
+			'out-of-world case.solution.motive on case clock read',
+			configured,
+			{
+				id: entityId,
+				triples: [
+					{ subject: entityId, predicate, object: 317 },
+					{
+						subject: entityId,
+						predicate: 'case.solution.motive',
+						object: 'c360.semmachina.world10.mystery.evidence.ledger'
 					}
 				]
 			}
@@ -317,6 +359,305 @@ describe('projectClockFact', () => {
 		expect(projectClockFact(config as ClockConfig, scope, raw)).toEqual(
 			failure('clock_out_of_scope')
 		);
+	});
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each(['nudge', 'connect', 'next-step'] as const)(
+		'accepts valid closed companion.bond.hint-level value %s alongside a valid clock',
+		(hintLevel) => {
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: 'companion.bond.hint-level', object: hintLevel }
+					]
+				})
+			).toEqual({
+				ok: true,
+				value: {
+					state: 'configured',
+					label: 'Village time',
+					value: 317,
+					unit: 'minute'
+				}
+			});
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([
+		['numeric companion.bond.hint-level', 'companion.bond.hint-level', 2],
+		['unknown companion.bond.hint-level', 'companion.bond.hint-level', 'reveal-the-culprit'],
+		['negative case.requirement.suspects', 'case.requirement.suspects', -1],
+		['zero case.requirement.suspects', 'case.requirement.suspects', 0],
+		['fractional case.requirement.suspects', 'case.requirement.suspects', 1.5],
+		['zero case.requirement.evidence', 'case.requirement.evidence', 0],
+		['negative case.timeline.order', 'case.timeline.order', -2],
+		['fractional case.timeline.order', 'case.timeline.order', 2.5],
+		[
+			'trailing-hyphen predicate',
+			'world.relation.knows-',
+			`${scope.basePrefix}.world.character.ada`
+		]
+	] as const)(
+		'classifies %s alongside a valid clock as clock_malformed',
+		(_name, siblingPredicate, siblingObject) => {
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: siblingPredicate, object: siblingObject }
+					]
+				})
+			).toEqual(failure('clock_malformed'));
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it('accepts positive whole-number ordinal predicates alongside a valid clock', () => {
+		expect(
+			projectClockFact(configured, scope, {
+				id: entityId,
+				triples: [
+					{ subject: entityId, predicate, object: 317 },
+					{ subject: entityId, predicate: 'case.requirement.suspects', object: 2 },
+					{ subject: entityId, predicate: 'case.requirement.evidence', object: 1 },
+					{ subject: entityId, predicate: 'case.timeline.order', object: 3 },
+					{ subject: entityId, predicate: 'turn.resume.attempts', object: 1 }
+				]
+			})
+		).toEqual({
+			ok: true,
+			value: {
+				state: 'configured',
+				label: 'Village time',
+				value: 317,
+				unit: 'minute'
+			}
+		});
+	});
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([-1, 0] as const)(
+		'classifies turn.resume.attempts=%d as clock_malformed both as clock and sibling',
+		(attempts) => {
+			const attemptsClock: ClockConfig = {
+				...configured,
+				predicate: 'turn.resume.attempts'
+			};
+			expect(
+				projectClockFact(attemptsClock, scope, {
+					id: entityId,
+					triples: [{ subject: entityId, predicate: 'turn.resume.attempts', object: attempts }]
+				})
+			).toEqual(failure('clock_malformed'));
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: 'turn.resume.attempts', object: attempts }
+					]
+				})
+			).toEqual(failure('clock_malformed'));
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it('accepts turn.resume.attempts=1 as configured clock fact', () => {
+		const attemptsClock: ClockConfig = {
+			...configured,
+			predicate: 'turn.resume.attempts'
+		};
+		expect(
+			projectClockFact(attemptsClock, scope, {
+				id: entityId,
+				triples: [{ subject: entityId, predicate: 'turn.resume.attempts', object: 1 }]
+			})
+		).toEqual({
+			ok: true,
+			value: {
+				state: 'configured',
+				label: 'Village time',
+				value: 1,
+				unit: 'minute'
+			}
+		});
+	});
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([
+		['empty world.entity.name', 'world.entity.name', ''],
+		['513-byte ASCII world.entity.name', 'world.entity.name', 'a'.repeat(513)],
+		['513-byte multibyte world.entity.name', 'world.entity.name', '€'.repeat(171)],
+		['empty world.entity.description', 'world.entity.description', ''],
+		['513-byte ASCII world.entity.description', 'world.entity.description', 'a'.repeat(513)],
+		['513-byte multibyte world.entity.description', 'world.entity.description', '€'.repeat(171)]
+	] as const)(
+		'classifies %s alongside a valid clock as clock_malformed',
+		(_label, textPredicate, textValue) => {
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: textPredicate, object: textValue }
+					]
+				})
+			).toEqual(failure('clock_malformed'));
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([
+		['512-byte ASCII', 'a'.repeat(512)],
+		['510-byte multibyte UTF-8', '€'.repeat(170)],
+		['6-part-ID-shaped display text', `${scope.basePrefix}.world.location.square`]
+	] as const)(
+		'accepts %s for world.entity.name and world.entity.description alongside a valid clock',
+		(_label, textValue) => {
+			expect(
+				projectClockFact(configured, scope, {
+					id: entityId,
+					triples: [
+						{ subject: entityId, predicate, object: 317 },
+						{ subject: entityId, predicate: 'world.entity.name', object: textValue },
+						{ subject: entityId, predicate: 'world.entity.description', object: textValue }
+					]
+				})
+			).toEqual({
+				ok: true,
+				value: {
+					state: 'configured',
+					label: 'Village time',
+					value: 317,
+					unit: 'minute'
+				}
+			});
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each([
+		['world.entity.kind', 'character', 'not-a-kind'],
+		['character.status.current', 'healthy', 'not-a-status'],
+		['evidence.truth.status', 'clue', 'not-a-truth-status'],
+		['evidence.reveal.phase', 'investigation', 'not-a-phase'],
+		['evidence.reveal.kind', 'observe', 'not-a-reveal-kind'],
+		['belief.stance.current', 'affirms', 'not-a-stance'],
+		['companion.candidate.policy', 'reactive', 'not-a-policy'],
+		['companion.bond.policy', 'bounded-initiative', 'not-a-policy'],
+		['companion.bond.hint-level', 'nudge', 'not-a-hint-level'],
+		['case.lifecycle.phase', 'cold_open', 'not-a-phase'],
+		['case.lifecycle.from-phase', 'discovery', 'not-a-phase'],
+		['case.lifecycle.to-phase', 'accusation', 'not-a-phase'],
+		['case.transition.from', 'denouement', 'not-a-phase'],
+		['case.lifecycle.event-kind', 'body-observed', 'not-an-event-kind'],
+		['turn.phase.current', 'accepted', 'not-a-turn-phase'],
+		['turn.case-decision.kind', 'question', 'not-a-decision-kind'],
+		['turn.companion.trigger-kind', 'player-hint', 'not-a-trigger-kind'],
+		['turn.companion.trigger-source', 'case-decision', 'not-a-trigger-source'],
+		['turn.verdict.plausibility', 'plausible', 'not-a-plausibility'],
+		['turn.verdict.risk', 'moderate', 'not-a-risk'],
+		['turn.verdict.consequence', 'complication', 'not-a-consequence'],
+		['turn.roll.band', 'partial', 'not-a-band'],
+		['turn.failure.reason', 'effect-invalid', 'not-a-failure-reason']
+	] as const)(
+		'accepts registered and rejects unregistered closed-vocabulary %s alongside a valid health clock',
+		(closedPredicate, validValue, invalidValue) => {
+			const characterId = `${scope.basePrefix}.world.character.ada`;
+			const healthClock: ClockConfig = {
+				state: 'configured',
+				entityId: characterId,
+				predicate: 'character.attribute.health',
+				label: 'Health',
+				unit: 'hp',
+				valueType: 'number'
+			};
+			expect(
+				projectClockFact(healthClock, scope, {
+					id: characterId,
+					triples: [
+						{ subject: characterId, predicate: 'character.attribute.health', object: 3 },
+						{ subject: characterId, predicate: closedPredicate, object: validValue }
+					]
+				})
+			).toEqual({
+				ok: true,
+				value: {
+					state: 'configured',
+					label: 'Health',
+					value: 3,
+					unit: 'hp'
+				}
+			});
+			expect(
+				projectClockFact(healthClock, scope, {
+					id: characterId,
+					triples: [
+						{ subject: characterId, predicate: 'character.attribute.health', object: 3 },
+						{ subject: characterId, predicate: closedPredicate, object: invalidValue }
+					]
+				})
+			).toEqual(failure('clock_malformed'));
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it.each(['rule', 'operator', 'component', 'framework'] as const)(
+		'accepts registered case.transition.source %s alongside a valid suspects clock',
+		(source) => {
+			const caseId = `${scope.basePrefix}.mystery.case.main`;
+			const suspectsClock: ClockConfig = {
+				state: 'configured',
+				entityId: caseId,
+				predicate: 'case.requirement.suspects',
+				label: 'Suspects',
+				unit: 'suspect',
+				valueType: 'number'
+			};
+			expect(
+				projectClockFact(suspectsClock, scope, {
+					id: caseId,
+					triples: [
+						{ subject: caseId, predicate: 'case.requirement.suspects', object: 3 },
+						{ subject: caseId, predicate: 'case.transition.source', object: source }
+					]
+				})
+			).toEqual({
+				ok: true,
+				value: {
+					state: 'configured',
+					label: 'Suspects',
+					value: 3,
+					unit: 'suspect'
+				}
+			});
+		}
+	);
+
+	// spec: campaign-clock-projection / Clock projection fails closed on missing, ambiguous, malformed, or out-of-scope facts
+	it('classifies unregistered case.transition.source alongside a valid suspects clock as clock_malformed', () => {
+		const caseId = `${scope.basePrefix}.mystery.case.main`;
+		const suspectsClock: ClockConfig = {
+			state: 'configured',
+			entityId: caseId,
+			predicate: 'case.requirement.suspects',
+			label: 'Suspects',
+			unit: 'suspect',
+			valueType: 'number'
+		};
+		expect(
+			projectClockFact(suspectsClock, scope, {
+				id: caseId,
+				triples: [
+					{ subject: caseId, predicate: 'case.requirement.suspects', object: 3 },
+					{ subject: caseId, predicate: 'case.transition.source', object: 'unregistered' }
+				]
+			})
+		).toEqual(failure('clock_malformed'));
 	});
 
 	it('does not depend on wall time or mutate its inputs', () => {

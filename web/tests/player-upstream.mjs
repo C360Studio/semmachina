@@ -203,8 +203,8 @@ function location(id, name, extras = []) {
 	return {
 		id,
 		triples: [
-			{ subject: id, predicate: 'world.entity.kind', object: 'location', datatype: 'xsd:string' },
-			{ subject: id, predicate: 'world.entity.name', object: name, datatype: 'xsd:string' },
+			{ subject: id, predicate: 'world.entity.kind', object: 'location' },
+			{ subject: id, predicate: 'world.entity.name', object: name },
 			...extras
 		]
 	};
@@ -231,8 +231,7 @@ async function handleGraphQL(request, response) {
 			{
 				subject: GREENHOUSE_ID,
 				predicate: 'location.relation.connects-to',
-				object: MAZE_ID,
-				datatype: '@id'
+				object: MAZE_ID
 			}
 		]);
 		json(response, 200, {
@@ -244,19 +243,32 @@ async function handleGraphQL(request, response) {
 		});
 		return;
 	}
-	if (typeof document.query === 'string' && document.query.includes('relationships')) {
+	if (typeof document.query === 'string' && document.query.includes('pathSearch')) {
+		const startEntity = document.variables?.startEntity;
+		const isGreenhouse = startEntity === GREENHOUSE_ID;
 		json(response, 200, {
 			data: {
-				relationships:
-					document.variables?.entityId === GREENHOUSE_ID
+				pathSearch: {
+					entities: isGreenhouse
 						? [
-								{
-									from: GREENHOUSE_ID,
-									to: MAZE_ID,
-									predicate: 'location.relation.connects-to'
-								}
+								{ id: GREENHOUSE_ID, depth: 0 },
+								{ id: MAZE_ID, depth: 1 }
 							]
-						: []
+						: [{ id: startEntity, depth: 0 }],
+					paths: isGreenhouse
+						? [
+								[],
+								[
+									{
+										from: GREENHOUSE_ID,
+										to: MAZE_ID,
+										predicate: 'location.relation.connects-to'
+									}
+								]
+							]
+						: [[]],
+					truncated: false
+				}
 			}
 		});
 		return;

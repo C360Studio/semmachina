@@ -46,7 +46,11 @@ export async function completeActionFreeJourney(page: Page, worldPrefix: string)
 		await expect
 			.poll(
 				async () =>
-					(await credentialInput.count()) === 0 || (await credentialInput.inputValue()) === '',
+					credentialInput.evaluateAll(
+						(elements) =>
+							elements.length === 0 ||
+							elements.every((element) => (element as HTMLInputElement).value === '')
+					),
 				{ message: 'creator credential input was not cleared after submission' }
 			)
 			.toBe(true);
