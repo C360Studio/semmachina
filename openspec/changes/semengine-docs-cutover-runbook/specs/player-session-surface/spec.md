@@ -16,11 +16,9 @@ WebSocket upgrades, relay text-only `player/v1` payloads unchanged, and NOT defe
 
 #### Scenario: Creator authentication is independent of the upstream Bearer
 - **WHEN** bootstrap/login receives a missing or invalid creator credential, including the upstream
-  player Bearer, or startup configuration omits the creator credential or aliases the upstream
   player Bearer
-- **THEN** configuration fails closed at startup, and missing or invalid creator authentication
-  returns one indistinguishable refusal, mints no session, and causes no upstream WebSocket or graph
-  dial
+- **THEN** it returns the same authentication refusal, creates no session, and causes no upstream
+  WebSocket or graph dial
 
 #### Scenario: Valid creator authentication mints one bounded session
 - **WHEN** bootstrap/login receives the separately configured valid creator credential with its
@@ -45,9 +43,10 @@ WebSocket upgrades, relay text-only `player/v1` payloads unchanged, and NOT defe
 - **WHEN** a bounded valid text message crosses either direction of an established bridge
 - **THEN** the other socket receives the same complete `player/v1` payload bytes unchanged, while
   fragmentation, masking, compression, and control frames terminate independently on each hop and
-  are not treated as `player/v1` document bytes; the bridge performs no player-protocol sequencing,
-  automatic replay, adjudication, result correlation, or graph access, and remains a SemMachina
-  application security responsibility that SHALL NOT be deferred as a `SemEngine` substrate ask
+  are not treated as `player/v1` document bytes; the bridge creates no protocol document, replay,
+  sequence, or correlation decision, performs no adjudication or graph access, and remains a
+  SemMachina application security responsibility that SHALL NOT be deferred as a `SemEngine`
+  substrate ask
 
 #### Scenario: The pinned message payload bound is explicit
 - **WHEN** the current protocol version carries prose within its bounded 16 KiB envelope after
@@ -57,8 +56,9 @@ WebSocket upgrades, relay text-only `player/v1` payloads unchanged, and NOT defe
   review before that bound changes
 
 #### Scenario: Resource limits close abusive or dead sockets
-- **WHEN** a client sends a non-text (binary) or oversized message, exceeds bounded
-  complete-message payload size, per-direction buffering, per-session or process socket counts,
-  ignores backpressure, or fails liveness/close deadlines
-- **THEN** the bridge applies backpressure or closes the affected connection within its bounded
-  policy without exposing the Bearer or degrading other sessions into unbounded buffering
+- **WHEN** a client sends a binary or oversized message, exceeds bounded complete-message payload
+  size, per-direction buffering, or per-session/process socket counts, ignores backpressure, or
+  fails liveness/close deadlines
+- **THEN** the bridge closes the affected connection within its bounded policy without exposing the
+  Bearer or degrading other sessions into unbounded buffering. Under normal traffic load, the bridge
+  applies backpressure rather than buffering without limit

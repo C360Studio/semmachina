@@ -48,7 +48,7 @@ Verified in this session against `aafd5a47d2f0f9e6e3a627475415ea7f78e93ab1` (`go
 ## Risks / Trade-offs
 
 - **`ateam state spec-check` 500-char requirement-body cap:** `spec-check` rejects any `### Requirement:` body exceeding 500 total chars before the first `#### Scenario:` (even with blank-line breaks). `player-session-surface` (2,521 chars) and `world-graph-projection` (606 chars) therefore keep concise requirement bodies while preserving 100% of canonical normative clauses and issue links verbatim in their scenarios.
-- **`mystery-companion-hardening` holds:** Preserve its intentional `Hold: OPEN-Q` and `Hold: BLOCKED` lines exactly so `task spec:check` stays green.
+- **`mystery-companion-hardening` holds:** Keep the OPEN-Q and BLOCKED holds in force. Update the dispatch hold to `Hold: BLOCKED awaits SemMachina persona-layer durable dispatch fencing (formerly SemStreams #807)` so `task spec:check` stays green.
 
 ## Migration Plan
 
