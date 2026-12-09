@@ -498,3 +498,98 @@ func TestIntegrationStore_PreliminaryReadFailureAndIntegerRollAgainstRealSemEngi
 		})
 	}
 }
+
+// spec: runtime-composition / Durable consumers stop on lost delivery ownership
+func TestIntegrationDurableConsumer_StopsReleasesClaimAndRebindsAfterOwnerStop(t *testing.T) {
+	_, client := startRealSemEngineIngest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	streamName := "DURABLE_OWNER_STOP_TEST"
+	consumerName := "durable-owner-stop-consumer"
+	subject := "durable.owner.stop.evt"
+	if _, err := client.EnsureStream(ctx, jetstream.StreamConfig{
+		Name:      streamName,
+		Subjects:  []string{subject},
+		Storage:   jetstream.MemoryStorage,
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    time.Minute,
+		MaxBytes:  1 << 20,
+		Discard:   jetstream.DiscardOld,
+	}); err != nil {
+		t.Fatalf("EnsureStream: %v", err)
+	}
+
+	durable := graphio.NewDurableConsumer(client)
+	defer durable.StopAllConsumers()
+
+	cfg := natsclient.StreamConsumerConfig{
+		StreamName:    streamName,
+		ConsumerName:  consumerName,
+		FilterSubject: subject,
+		DeliverPolicy: "all",
+		AckPolicy:     "explicit",
+		AckWait:       2 * time.Second,
+	}
+
+	firstSawMsg := make(chan struct{}, 1)
+	var firstCalls int
+	if err := durable.ConsumeDurable(ctx, cfg, 250*time.Millisecond, func(_ context.Context, data []byte) error {
+		firstCalls++
+		select {
+		case firstSawMsg <- struct{}{}:
+		default:
+		}
+		// Trigger DeliveryDecisionQuarantine -> OwnerStopRequired() == true inside
+		// real ConsumeDeliveryWithHeartbeat so the production binding fences, stops
+		// its native handle, and releases SemEngine's exclusive durable claim.
+		panic(fmt.Sprintf("simulated owner-stop panic for %s", string(data)))
+	}); err != nil {
+		t.Fatalf("first ConsumeDurable: %v", err)
+	}
+
+	if err := client.PublishToStream(ctx, subject, []byte("msg-1")); err != nil {
+		t.Fatalf("PublishToStream msg-1: %v", err)
+	}
+	select {
+	case <-firstSawMsg:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first consumer binding to receive msg-1")
+	}
+
+	// Poll rebinding the exact same durable on the same client until SemEngine's
+	// ownConsumer releases the stopped binding's exclusive claim.
+	reboundGot := make(chan string, 4)
+	deadline := time.Now().Add(10 * time.Second)
+	var rebindErr error
+	for time.Now().Before(deadline) {
+		rebindErr = durable.ConsumeDurable(ctx, cfg, 250*time.Millisecond, func(_ context.Context, data []byte) error {
+			reboundGot <- string(data)
+			return nil
+		})
+		if rebindErr == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if rebindErr != nil {
+		t.Fatalf("rebind same durable after OwnerStopRequired failed (native claim not released): %v", rebindErr)
+	}
+
+	if err := client.PublishToStream(ctx, subject, []byte("msg-2")); err != nil {
+		t.Fatalf("PublishToStream msg-2: %v", err)
+	}
+	gotMsg2 := false
+	for !gotMsg2 {
+		select {
+		case body := <-reboundGot:
+			if body == "msg-2" {
+				gotMsg2 = true
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for replacement binding to receive msg-2")
+		}
+	}
+	if firstCalls != 1 {
+		t.Fatalf("first stopped binding handled %d deliveries, want 1", firstCalls)
+	}
+}
