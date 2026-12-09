@@ -237,7 +237,8 @@ async function handleGraphQL(request, response) {
 		json(response, 200, {
 			data: {
 				entitiesByPrefix: {
-					entities: [green, location(MAZE_ID, 'Bellweather Maze')]
+					entities: [green, location(MAZE_ID, 'Bellweather Maze')],
+					next_cursor: null
 				}
 			}
 		});

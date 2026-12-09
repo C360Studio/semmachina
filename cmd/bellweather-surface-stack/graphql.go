@@ -193,10 +193,14 @@ func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 				break
 			}
 		}
+		rawCursor, ok := pageObj["next_cursor"]
+		if !ok {
+			return errors.New("entitiesByPrefix next_cursor is absent")
+		}
 		nextCursor := ""
-		if rawCursor, ok := pageObj["next_cursor"]; ok && !isJSONNull(rawCursor) {
+		if !isJSONNull(rawCursor) {
 			parsedCursor, err := decodeRequiredString(rawCursor)
-			if err != nil {
+			if err != nil || parsedCursor == "" {
 				return errors.New("entitiesByPrefix next_cursor is malformed")
 			}
 			nextCursor = parsedCursor

@@ -161,6 +161,84 @@ func TestProbeGraphQLRefusesAbsentNullTruncatedDamagedAndErrors(t *testing.T) {
 }
 
 // spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
+func TestProbeGraphQLRequiresExplicitEntityPageNextCursor(t *testing.T) {
+	worldPrefix := "c360.local.run"
+	locationPrefix := worldPrefix + ".world.location"
+	locationID := locationPrefix + ".fete-green-place"
+	otherID := locationPrefix + ".maze-entry"
+	validPath := `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":false}}}`
+
+	for _, test := range []struct {
+		name    string
+		pages   []string
+		wantErr bool
+	}{
+		{
+			name:    "explicit null terminal page accepted",
+			pages:   []string{`{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`},
+			wantErr: false,
+		},
+		{
+			name: "non-empty continuation cursor then explicit null accepted",
+			pages: []string{
+				`{"data":{"entitiesByPrefix":{"entities":[{"id":"` + otherID + `"}],"next_cursor":"opaque-2"}}}`,
+				`{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`,
+			},
+			wantErr: false,
+		},
+		{
+			name:    "omitted next_cursor on isolated valid location rejected",
+			pages:   []string{`{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}]}}}`},
+			wantErr: true,
+		},
+		{
+			name:    "empty string next_cursor on isolated valid location rejected",
+			pages:   []string{`{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":""}}}`},
+			wantErr: true,
+		},
+		{
+			name:    "non-string next_cursor rejected",
+			pages:   []string{`{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":7}}}`},
+			wantErr: true,
+		},
+		{
+			name: "omitted next_cursor on later page rejected",
+			pages: []string{
+				`{"data":{"entitiesByPrefix":{"entities":[{"id":"` + otherID + `"}],"next_cursor":"opaque-2"}}}`,
+				`{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}]}}}`,
+			},
+			wantErr: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pageIdx := 0
+			withGraphQLTransport(t, func(r *http.Request) string {
+				var request struct {
+					Query string `json:"query"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&request)
+				if strings.Contains(request.Query, "entitiesByPrefix") {
+					if pageIdx >= len(test.pages) {
+						t.Fatalf("unexpected extra entitiesByPrefix request %d", pageIdx)
+					}
+					body := test.pages[pageIdx]
+					pageIdx++
+					return body
+				}
+				return validPath
+			})
+			err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", worldPrefix, locationPrefix, locationID)
+			if test.wantErr && err == nil {
+				t.Fatalf("probeGraphQL() accepted %s", test.name)
+			}
+			if !test.wantErr && err != nil {
+				t.Fatalf("probeGraphQL() rejected %s: %v", test.name, err)
+			}
+		})
+	}
+}
+
+// spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
 func TestProbeGraphQLRefusesMalformedPathSearchMembers(t *testing.T) {
 	worldPrefix := "c360.local.run"
 	locationPrefix := worldPrefix + ".world.location"
