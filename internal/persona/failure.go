@@ -118,7 +118,7 @@ func RecordCapExhausted(
 		return turn.Transition{}, err
 	}
 	loop := payload.TurnLoopFailure{
-		LoopID:     clip(exhaustion.LoopID, MaxLoopIDBytes),
+		LoopID:     clip(exhaustion.LoopID, payload.MaxTripleObjectBytes),
 		Iterations: exhaustion.Iterations,
 		Cap:        spec.MaxIterations,
 	}
@@ -174,7 +174,7 @@ func RecordLoopFailed(
 		return turn.Transition{}, err
 	}
 	loop := payload.TurnLoopFailure{
-		LoopID:     clip(failure.LoopID, MaxLoopIDBytes),
+		LoopID:     clip(failure.LoopID, payload.MaxTripleObjectBytes),
 		Iterations: failure.Iterations,
 		Cap:        spec.MaxIterations,
 	}

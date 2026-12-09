@@ -24,3 +24,10 @@
 
 - [x] 6.1 Run `task verify`, `task mutate:check` on new guards, and `task default` (including Docker real-infrastructure lanes) with zero skips.
 - [ ] 6.2 Archive `openspec/changes/turn-bounds-stalls` to `openspec/changes/archive/<date>-turn-bounds-stalls/` in one docs-only commit after approving review record and before arming auto-merge.
+
+## 7. Round-1 Review Fixes
+
+- [x] 7.1 Give candidate failure details immutable content-addressed ObjectStore keys (`turn/<turnID>/<sha256>/failure` in `internal/content/{ref,store}.go`), keep legacy `turn/<turnID>/failure` keys readable, update `cmd/bellweather-surface-stack/observer.go` key ownership validation (`content.IsFailureDetailKeyForTurn`), and prove both competing commit orders between live abandonment and persona failure preserve both winning terminal reason and dereferenced `GetFailureDetail` bytes.
+- [x] 7.2 Preserve full supported `turn.loop.id` values up to `payload.MaxTripleObjectBytes` (256 bytes) across both `persona.RecordCapExhausted` and `persona.RecordLoopFailed` (`internal/persona/failure.go:121,177`), keeping 128-byte display clipping confined to explanation prose, and test initial + distinct long-prefix resumed loop IDs on both failure paths.
+- [x] 7.3 Fence `Recorder`'s guarded player pointer writes (`repairResolvedPointer` and `pointPlayerAtTurn` in `internal/turn/recorder.go`) on the player's `GetEntityExact` `KVRevision` via `Store.ReconcileAt` with conflict re-evaluation, and prove via controlled interleaving hooks (unit + real-NATS) that an intervening resolved Turn B survives a stale Turn A repair.
+- [x] 7.4 Tighten `TestConsumerTwoSuccessiveAccusations_WrongStaysInAccusationAndCorrectReachesDenouement` (`internal/accusation/consumer_internal_test.go`) to use distinct matching turn triggers and observe `accusation` -> `denouement` case lifecycle state through `caseflow.NewRecorder` and `caseflow.Workflow()`.

@@ -3,6 +3,8 @@ package content
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -693,13 +695,14 @@ func (s *Store) GetNarration(ctx context.Context, ref Ref) (*Narration, error) {
 	return narration, nil
 }
 
-// PutFailureDetail stores the explanation behind a turn's closed failure code.
+// PutFailureDetail stores the explanation behind a turn's closed failure code
+// under an immutable content-addressed key (turn/<turnID>/<sha256>/failure).
 //
 // The code on the graph answers "what kind of failure"; this answers "which
-// one". Without somewhere for that answer to live, the only place left for it
-// is the reason predicate itself — and a sentence written there lands free text
-// on rule-matching surface, which is precisely what the closed code exists to
-// prevent.
+// one". Content-addressing ensures a losing failure writer racing on the same
+// turn can never overwrite the winning terminal explanation before the graph's
+// KVRevision fence rejects the losing transition, while identical redeliveries
+// converge on the same key and legacy turn/<turnID>/failure refs stay readable.
 func (s *Store) PutFailureDetail(
 	ctx context.Context,
 	turnEntityID string,
@@ -711,14 +714,48 @@ func (s *Store) PutFailureDetail(
 	if err := payload.RequireTurnEntityID(detail.TurnID, turnEntityID); err != nil {
 		return Ref{}, err
 	}
-	return s.put(ctx, vocabulary.TurnFailureRef, SubjectTurn, detail.TurnID, detail)
+	if err := detail.Validate(); err != nil {
+		return Ref{}, fmt.Errorf("refusing to store an invalid artifact for %s %s: %w", SubjectTurn, detail.TurnID, err)
+	}
+	data, err := json.Marshal(detail)
+	if err != nil {
+		return Ref{}, fmt.Errorf("encode artifact for %s %s: %w", SubjectTurn, detail.TurnID, err)
+	}
+	key, err := FailureDetailKeyFor(detail.TurnID, data)
+	if err != nil {
+		return Ref{}, err
+	}
+	ref := Ref{Instance: s.backend.InstanceName(), Key: key}
+	if err := ref.Validate(); err != nil {
+		return Ref{}, err
+	}
+	if err := s.backend.Put(ctx, key, data); err != nil {
+		return Ref{}, fmt.Errorf("store artifact at %s: %w", ref, err)
+	}
+	return ref, nil
 }
 
-// GetFailureDetail reads a stored failure detail back.
+// GetFailureDetail reads a stored failure detail back. Both immutable
+// content-addressed references (turn/<turnID>/<sha256>/failure) and legacy
+// references (turn/<turnID>/failure) remain readable; content-addressed keys
+// verify their SHA-256 digest against the stored bytes.
 func (s *Store) GetFailureDetail(ctx context.Context, ref Ref) (*FailureDetail, error) {
-	detail := &FailureDetail{}
-	if err := s.get(ctx, vocabulary.TurnFailureRef, ref, detail); err != nil {
+	data, err := s.getRaw(ctx, vocabulary.TurnFailureRef, ref)
+	if err != nil {
 		return nil, err
+	}
+	if parts := strings.Split(ref.Key, refSeparator); len(parts) == 4 && isLowerSHA256Hex(parts[2]) {
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != parts[2] {
+			return nil, fmt.Errorf("%w: stored artifact at %s does not match its content digest", ErrArtifactCorrupt, ref)
+		}
+	}
+	detail := &FailureDetail{}
+	if err := json.Unmarshal(data, detail); err != nil {
+		return nil, fmt.Errorf("%w: decode artifact at %s: %v", ErrArtifactCorrupt, ref, err)
+	}
+	if err := detail.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: stored artifact at %s does not satisfy its own contract: %v", ErrArtifactCorrupt, ref, err)
 	}
 	return detail, nil
 }
@@ -779,11 +816,29 @@ func (s *Store) get(
 	ref Ref,
 	into artifact,
 ) error {
+	data, err := s.getRaw(ctx, refPredicate, ref)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, into); err != nil {
+		return fmt.Errorf("%w: decode artifact at %s: %v", ErrArtifactCorrupt, ref, err)
+	}
+	if err := into.Validate(); err != nil {
+		return fmt.Errorf("%w: stored artifact at %s does not satisfy its own contract: %v", ErrArtifactCorrupt, ref, err)
+	}
+	return nil
+}
+
+func (s *Store) getRaw(
+	ctx context.Context,
+	refPredicate vocabulary.Predicate,
+	ref Ref,
+) ([]byte, error) {
 	if err := ref.Validate(); err != nil {
-		return fmt.Errorf("%w: %v", ErrArtifactReference, err)
+		return nil, fmt.Errorf("%w: %v", ErrArtifactReference, err)
 	}
 	if ref.Instance != s.backend.InstanceName() {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"%w: reference %s names storage instance %q; this store is %q. A reference resolves through the "+
 				"instance that wrote it, so reading it here would read a different object or none",
 			ErrArtifactReference, ref, ref.Instance, s.backend.InstanceName())
@@ -794,10 +849,10 @@ func (s *Store) get(
 	// it as a validation error against fields the artifact never had.
 	slot, err := vocabulary.ArtifactSlot(refPredicate)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrArtifactReference, err)
+		return nil, fmt.Errorf("%w: %v", ErrArtifactReference, err)
 	}
 	if !strings.HasSuffix(ref.Key, refSeparator+slot) {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"%w: reference %s does not address a %q artifact; the key's last segment is the artifact kind, and "+
 				"decoding one kind's bytes as another's is how a persona reads the wrong turn's record",
 			ErrArtifactReference, ref, slot)
@@ -806,15 +861,9 @@ func (s *Store) get(
 	data, err := s.backend.Get(ctx, ref.Key)
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotFound) {
-			return fmt.Errorf("resolve %s: %w: %w", ref, ErrArtifactNotFound, err)
+			return nil, fmt.Errorf("resolve %s: %w: %w", ref, ErrArtifactNotFound, err)
 		}
-		return fmt.Errorf("resolve %s: %w", ref, err)
+		return nil, fmt.Errorf("resolve %s: %w", ref, err)
 	}
-	if err := json.Unmarshal(data, into); err != nil {
-		return fmt.Errorf("%w: decode artifact at %s: %v", ErrArtifactCorrupt, ref, err)
-	}
-	if err := into.Validate(); err != nil {
-		return fmt.Errorf("%w: stored artifact at %s does not satisfy its own contract: %v", ErrArtifactCorrupt, ref, err)
-	}
-	return nil
+	return data, nil
 }

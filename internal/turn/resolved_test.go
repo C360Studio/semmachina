@@ -355,10 +355,20 @@ func (s *playerMergeFailingStore) Reconcile(
 	entityID string,
 	triples []message.Triple,
 ) (*graph.EntityState, error) {
+	return s.ReconcileAt(ctx, target, entityID, 0, triples)
+}
+
+func (s *playerMergeFailingStore) ReconcileAt(
+	ctx context.Context,
+	target projectioncontract.Target,
+	entityID string,
+	expectedRevision uint64,
+	triples []message.Triple,
+) (*graph.EntityState, error) {
 	if s.fail && entityID == testPlayerID {
 		return nil, errors.New("the player lane is unreachable")
 	}
-	return s.fakeStore.Reconcile(ctx, target, entityID, triples)
+	return s.fakeStore.ReconcileAt(ctx, target, entityID, expectedRevision, triples)
 }
 
 // stripPredicate removes a fact from a stored entity, which is how a corrupt

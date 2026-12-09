@@ -1369,6 +1369,77 @@ func TestRecordLoopFailed_ProjectsZeroIterationsAndCapEvenWhenDetailStoreFails(t
 	}
 }
 
+// spec: turn-sequencing / Turn timing, failing persona loop, and cap facts are graph predicates
+func TestPersonaFailures_PreserveFullSupportedLoopIDsAndDistinguishLongSuffixes(t *testing.T) {
+	maxAction := strings.Repeat("a", vocabulary.MaxIDSegmentBytes-len(payload.TurnIDPrefix))
+	initialLong := "narrator-turn-" + maxAction
+	resumedFirst := "narrator/turn-" + maxAction + "/resume/1"
+	resumedSecond := "narrator/turn-" + maxAction + "/resume/2"
+	if len(initialLong) <= persona.MaxLoopIDBytes || len(resumedFirst) <= persona.MaxLoopIDBytes {
+		t.Fatalf("test setup expected IDs longer than MaxLoopIDBytes (%d): got %d, %d",
+			persona.MaxLoopIDBytes, len(initialLong), len(resumedFirst))
+	}
+
+	t.Run("RecordCapExhausted preserves full initial and distinct resumed loop IDs while clipping prose", func(t *testing.T) {
+		var seen []string
+		for _, loopID := range []string{initialLong, resumedFirst, resumedSecond} {
+			artifacts := newFakeArtifacts(&journal{})
+			failer := &fakeFailer{}
+			if _, err := persona.RecordCapExhausted(t.Context(), failer, artifacts, testIdentity(),
+				persona.CapExhaustion{
+					Role:       persona.RoleNarrator,
+					LoopID:     loopID,
+					Iterations: persona.NarratorMaxIterations,
+					LastError:  "cap reached",
+				}); err != nil {
+				t.Fatalf("RecordCapExhausted(%q): %v", loopID, err)
+			}
+			if failer.loop.LoopID != loopID {
+				t.Fatalf("projected LoopID = %q (len=%d), want full %q (len=%d)",
+					failer.loop.LoopID, len(failer.loop.LoopID), loopID, len(loopID))
+			}
+			stored := artifacts.failures[failer.detail.Key]
+			if stored == nil || strings.Contains(stored.Message, loopID) {
+				t.Fatalf("expected display clipping of >%d-byte loop ID in explanation prose; got %+v",
+					persona.MaxLoopIDBytes, stored)
+			}
+			seen = append(seen, failer.loop.LoopID)
+		}
+		if seen[1] == seen[2] {
+			t.Fatalf("distinct resumed loop IDs collapsed to %q", seen[1])
+		}
+	})
+
+	t.Run("RecordLoopFailed preserves full initial and distinct resumed loop IDs including under detail loss", func(t *testing.T) {
+		var seen []string
+		for _, loopID := range []string{initialLong, resumedFirst, resumedSecond} {
+			artifacts := newFakeArtifacts(&journal{})
+			artifacts.failureErr = errors.New("content store unreachable")
+			failer := &fakeFailer{}
+			_, err := persona.RecordLoopFailed(t.Context(), failer, artifacts, testIdentity(),
+				persona.LoopFailure{
+					Role:       persona.RoleNarrator,
+					LoopID:     loopID,
+					Reason:     "model_error",
+					Iterations: 0,
+					LastError:  "upstream 502",
+				})
+			var lost *persona.DetailLostError
+			if !errors.As(err, &lost) {
+				t.Fatalf("RecordLoopFailed(%q) err = %v, want *DetailLostError", loopID, err)
+			}
+			if failer.loop.LoopID != loopID {
+				t.Fatalf("projected LoopID = %q (len=%d), want full %q (len=%d)",
+					failer.loop.LoopID, len(failer.loop.LoopID), loopID, len(loopID))
+			}
+			seen = append(seen, failer.loop.LoopID)
+		}
+		if seen[1] == seen[2] {
+			t.Fatalf("distinct resumed loop IDs collapsed to %q", seen[1])
+		}
+	})
+}
+
 func TestRecordCapExhausted_RefusesARoleThisEngineDoesNotRun(t *testing.T) {
 	_, err := persona.RecordCapExhausted(t.Context(), &fakeFailer{}, newFakeArtifacts(&journal{}), testIdentity(),
 		persona.CapExhaustion{Role: "chronicler", Iterations: 3})

@@ -247,3 +247,155 @@ func TestRecorder_RepairResolvedPointerRepairsWithoutOverwritingTerminalFacts(t 
 		t.Fatalf("turn.time.ended = %v, want preserved [%s]", got, endedAt)
 	}
 }
+
+// spec: turn-sequencing / Stalled turns are detected and revisited while running
+func TestRecorder_GuardedPlayerPointerWritesFencePlayerRevisionAgainstInterleaving(t *testing.T) {
+	t.Run("RepairResolvedPointer preserves newer resolved turn B when B resolves and C starts between guard and write", func(t *testing.T) {
+		now := testTime
+		base := newFakeStore()
+		failing := &playerMergeFailingStore{fakeStore: base}
+		hooked := &hookedStore{fakeStore: base}
+
+		failRec, err := turn.NewRecorder(failing, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+		if err != nil {
+			t.Fatalf("NewRecorder(fail): %v", err)
+		}
+		repairRec, err := turn.NewRecorder(hooked, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+		if err != nil {
+			t.Fatalf("NewRecorder(repair): %v", err)
+		}
+		liveRec, err := turn.NewRecorder(base, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+		if err != nil {
+			t.Fatalf("NewRecorder(live): %v", err)
+		}
+
+		// Turn A is accepted, then fails while its initial resolved-pointer write is lost.
+		accA, err := failRec.Accept(t.Context(), testAction())
+		if err != nil {
+			t.Fatalf("Accept(A): %v", err)
+		}
+		failing.fail = true
+		if _, err := failRec.Fail(t.Context(), accA.TurnID, accA.TurnEntityID, vocabulary.FailureTurnStranded, content.Ref{}); err == nil {
+			t.Fatal("expected initial pointer write failure on Turn A")
+		}
+		failing.fail = false
+
+		// Between RepairResolvedPointer(A)'s guard read (seeing A as current) and its
+		// ReconcileAt write, Turn B is accepted and resolves, and Turn C becomes current.
+		actB := testAction()
+		actB.ActionID = "act-b"
+		actC := testAction()
+		actC.ActionID = "act-c"
+		var accB, accC turn.Acceptance
+		hooked.beforeReconcileAt = func(target projectioncontract.Target, entityID string, _ uint64) {
+			if target != projectioncontract.PlayerResolvedTurn || entityID != testPlayerID {
+				return
+			}
+			now = now.Add(5 * time.Second)
+			var bErr error
+			accB, bErr = liveRec.Accept(t.Context(), actB)
+			if bErr != nil {
+				t.Errorf("Accept(B): %v", bErr)
+				return
+			}
+			now = now.Add(5 * time.Second)
+			if _, bErr = liveRec.Fail(t.Context(), accB.TurnID, accB.TurnEntityID, vocabulary.FailureEffectInvalid, content.Ref{}); bErr != nil {
+				t.Errorf("Fail(B): %v", bErr)
+				return
+			}
+			now = now.Add(5 * time.Second)
+			accC, bErr = liveRec.Accept(t.Context(), actC)
+			if bErr != nil {
+				t.Errorf("Accept(C): %v", bErr)
+			}
+		}
+
+		if err := repairRec.RepairResolvedPointer(t.Context(), accA.TurnID, accA.TurnEntityID); err != nil {
+			t.Fatalf("RepairResolvedPointer(A): %v", err)
+		}
+		if got := resolvedPointers(t, base, testPlayerID); len(got) != 1 || got[0] != accB.TurnEntityID {
+			t.Fatalf("player.turn.resolved = %v, want Turn B (%s) preserved over stale Turn A repair", got, accB.TurnEntityID)
+		}
+		if got := playerPointers(t, base); len(got) != 1 || got[0] != accC.TurnEntityID {
+			t.Fatalf("player.turn.current = %v, want Turn C (%s)", got, accC.TurnEntityID)
+		}
+	})
+
+	t.Run("declined terminal Fail redelivery preserves newer resolved turn B across guard-to-write interleaving", func(t *testing.T) {
+		now := testTime
+		base := newFakeStore()
+		failing := &playerMergeFailingStore{fakeStore: base}
+		hooked := &hookedStore{fakeStore: base}
+
+		failRec, _ := turn.NewRecorder(failing, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+		redeliverRec, _ := turn.NewRecorder(hooked, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+		liveRec, _ := turn.NewRecorder(base, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+
+		accA, err := failRec.Accept(t.Context(), testAction())
+		if err != nil {
+			t.Fatalf("Accept(A): %v", err)
+		}
+		failing.fail = true
+		if _, err := failRec.Fail(t.Context(), accA.TurnID, accA.TurnEntityID, vocabulary.FailureTurnStranded, content.Ref{}); err == nil {
+			t.Fatal("expected initial pointer write failure on Turn A")
+		}
+		failing.fail = false
+
+		actB := testAction()
+		actB.ActionID = "act-b-declined"
+		var accB turn.Acceptance
+		hooked.beforeReconcileAt = func(target projectioncontract.Target, entityID string, _ uint64) {
+			if target != projectioncontract.PlayerResolvedTurn || entityID != testPlayerID {
+				return
+			}
+			now = now.Add(5 * time.Second)
+			var bErr error
+			accB, bErr = liveRec.Accept(t.Context(), actB)
+			if bErr != nil {
+				t.Errorf("Accept(B): %v", bErr)
+				return
+			}
+			if _, bErr = liveRec.Fail(t.Context(), accB.TurnID, accB.TurnEntityID, vocabulary.FailureEffectInvalid, content.Ref{}); bErr != nil {
+				t.Errorf("Fail(B): %v", bErr)
+			}
+		}
+
+		tr, err := redeliverRec.Fail(t.Context(), accA.TurnID, accA.TurnEntityID, vocabulary.FailureTurnStranded, content.Ref{})
+		if err != nil || tr.Outcome != turn.OutcomeDeclined {
+			t.Fatalf("declined Fail(A) = (%+v, %v), want declined", tr, err)
+		}
+		if got := resolvedPointers(t, base, testPlayerID); len(got) != 1 || got[0] != accB.TurnEntityID {
+			t.Fatalf("player.turn.resolved = %v, want Turn B (%s) preserved", got, accB.TurnEntityID)
+		}
+	})
+
+	t.Run("late Accept current-turn pointer write preserves newer live turn B across guard-to-write interleaving", func(t *testing.T) {
+		now := testTime
+		base := newFakeStore()
+		hooked := &hookedStore{fakeStore: base}
+
+		acceptARec, _ := turn.NewRecorder(hooked, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+		acceptBRec, _ := turn.NewRecorder(base, newFakeActions(base.journal), testIdentity(), turn.WithClock(func() time.Time { return now }))
+
+		actB := testAction()
+		actB.ActionID = "act-b-current"
+		var accB turn.Acceptance
+		hooked.beforeReconcileAt = func(target projectioncontract.Target, entityID string, _ uint64) {
+			if target != projectioncontract.PlayerCurrentTurn || entityID != testPlayerID {
+				return
+			}
+			var bErr error
+			accB, bErr = acceptBRec.Accept(t.Context(), actB)
+			if bErr != nil {
+				t.Errorf("Accept(B): %v", bErr)
+			}
+		}
+
+		if _, err := acceptARec.Accept(t.Context(), testAction()); err != nil {
+			t.Fatalf("Accept(A): %v", err)
+		}
+		if got := playerPointers(t, base); len(got) != 1 || got[0] != accB.TurnEntityID {
+			t.Fatalf("player.turn.current = %v, want newer live Turn B (%s) preserved", got, accB.TurnEntityID)
+		}
+	})
+}

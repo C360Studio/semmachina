@@ -303,28 +303,36 @@ func (r *Recorder) pointPlayerAtTurn(ctx context.Context, playerID string, accep
 	if acceptance.Phase.IsTerminal() {
 		return nil
 	}
-	late, err := r.holdsAnotherLiveTurn(ctx, playerID, acceptance.TurnEntityID)
-	if err != nil {
-		return err
-	}
-	if late {
+	for attempt := 0; attempt < maxRevisionConflictRetries; attempt++ {
+		late, playerRev, err := r.holdsAnotherLiveTurn(ctx, playerID, acceptance.TurnEntityID)
+		if err != nil {
+			return err
+		}
+		if late {
+			return nil
+		}
+		pointer := &payload.PlayerTurn{
+			PlayerID:     playerID,
+			TurnID:       acceptance.TurnID,
+			TurnEntityID: acceptance.TurnEntityID,
+		}
+		triples, err := pointer.Triples(playerID, Source, r.now().UTC())
+		if err != nil {
+			return err
+		}
+		if _, err := r.store.ReconcileAt(ctx, projectioncontract.PlayerCurrentTurn, playerID, playerRev, triples); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return fmt.Errorf(
+				"point player %s at turn %s: %w; the turn exists, so this is retried on redelivery rather than "+
+					"failing the action", playerID, acceptance.TurnEntityID, err)
+		}
 		return nil
 	}
-	pointer := &payload.PlayerTurn{
-		PlayerID:     playerID,
-		TurnID:       acceptance.TurnID,
-		TurnEntityID: acceptance.TurnEntityID,
-	}
-	triples, err := pointer.Triples(playerID, Source, r.now().UTC())
-	if err != nil {
-		return err
-	}
-	if _, err := r.store.Reconcile(ctx, projectioncontract.PlayerCurrentTurn, playerID, triples); err != nil {
-		return fmt.Errorf(
-			"point player %s at turn %s: %w; the turn exists, so this is retried on redelivery rather than "+
-				"failing the action", playerID, acceptance.TurnEntityID, err)
-	}
-	return nil
+	return fmt.Errorf(
+		"point player %s at turn %s: exceeded %d revision-conflict retries",
+		playerID, acceptance.TurnEntityID, maxRevisionConflictRetries)
 }
 
 // acceptedEntity builds the turn's birth record.
@@ -458,13 +466,13 @@ func PhaseOf(state *graph.EntityState, turnEntityID string) (vocabulary.TurnPhas
 //
 // Only a transport failure is returned as an error, because that one is
 // answerable later: intake naks, redelivers, and asks again.
-func (r *Recorder) holdsAnotherLiveTurn(ctx context.Context, playerID, exceptTurnEntityID string) (bool, error) {
-	state, err := r.store.GetEntity(ctx, playerID)
+func (r *Recorder) holdsAnotherLiveTurn(ctx context.Context, playerID, exceptTurnEntityID string) (bool, uint64, error) {
+	state, rev, err := r.store.GetEntityExact(ctx, playerID)
 	switch {
 	case errors.Is(err, graphio.ErrEntityNotFound):
-		return false, nil
+		return false, 0, nil
 	case err != nil:
-		return false, fmt.Errorf("read player %s to place their turn pointer: %w", playerID, err)
+		return false, 0, fmt.Errorf("read player %s to place their turn pointer: %w", playerID, err)
 	}
 
 	held, _ := HeldTurns(state)
@@ -474,13 +482,13 @@ func (r *Recorder) holdsAnotherLiveTurn(ctx context.Context, playerID, exceptTur
 		}
 		live, err := r.turnIsLive(ctx, turnEntityID)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if live {
-			return true, nil
+			return true, rev, nil
 		}
 	}
-	return false, nil
+	return false, rev, nil
 }
 
 // turnIsLive reports whether a turn exists and has not ended.
@@ -971,43 +979,51 @@ func (r *Recorder) repairResolvedPointer(
 	if err != nil {
 		return err
 	}
-	player, err := r.store.GetEntity(ctx, playerID)
-	switch {
-	case errors.Is(err, graphio.ErrEntityNotFound):
-		// Nothing to repair a pointer on. A player entity that is gone is not a
-		// player waiting for an answer, and refusing here would nak forever over
-		// a turn that has already ended.
-		return nil
-	case err != nil:
-		return fmt.Errorf("read player %s to repair their resolved-turn pointer: %w", playerID, err)
-	}
+	for attempt := 0; attempt < maxRevisionConflictRetries; attempt++ {
+		player, playerRev, err := r.store.GetEntityExact(ctx, playerID)
+		switch {
+		case errors.Is(err, graphio.ErrEntityNotFound):
+			// Nothing to repair a pointer on. A player entity that is gone is not a
+			// player waiting for an answer, and refusing here would nak forever over
+			// a turn that has already ended.
+			return nil
+		case err != nil:
+			return fmt.Errorf("read player %s to repair their resolved-turn pointer: %w", playerID, err)
+		}
 
-	resolved, _ := ResolvedTurns(player)
-	if slices.Contains(resolved, turnEntityID) {
-		// Already landed. The common case on a redelivery, and worth one read to
-		// avoid: an unconditional write would churn the pointer's timestamp on
-		// every duplicate trigger.
-		return nil
-	}
-	held, _ := HeldTurns(player)
-	if !slices.Contains(held, turnEntityID) {
-		return nil
-	}
+		resolved, _ := ResolvedTurns(player)
+		if slices.Contains(resolved, turnEntityID) {
+			// Already landed. The common case on a redelivery, and worth one read to
+			// avoid: an unconditional write would churn the pointer's timestamp on
+			// every duplicate trigger.
+			return nil
+		}
+		held, _ := HeldTurns(player)
+		if !slices.Contains(held, turnEntityID) {
+			return nil
+		}
 
-	pointer := &payload.PlayerResolvedTurn{
-		PlayerID:     playerID,
-		TurnID:       turnID,
-		TurnEntityID: turnEntityID,
+		pointer := &payload.PlayerResolvedTurn{
+			PlayerID:     playerID,
+			TurnID:       turnID,
+			TurnEntityID: turnEntityID,
+		}
+		triples, err := pointer.Triples(playerID, Source, r.now().UTC())
+		if err != nil {
+			return err
+		}
+		if _, err := r.store.ReconcileAt(ctx, projectioncontract.PlayerResolvedTurn, playerID, playerRev, triples); err != nil {
+			if isRevisionConflict(err) {
+				continue
+			}
+			return fmt.Errorf(
+				"repair player %s's pointer at their resolved turn %s: %w", playerID, turnEntityID, err)
+		}
+		return nil
 	}
-	triples, err := pointer.Triples(playerID, Source, r.now().UTC())
-	if err != nil {
-		return err
-	}
-	if _, err := r.store.Reconcile(ctx, projectioncontract.PlayerResolvedTurn, playerID, triples); err != nil {
-		return fmt.Errorf(
-			"repair player %s's pointer at their resolved turn %s: %w", playerID, turnEntityID, err)
-	}
-	return nil
+	return fmt.Errorf(
+		"repair player %s's pointer at their resolved turn %s: exceeded %d revision-conflict retries",
+		playerID, turnEntityID, maxRevisionConflictRetries)
 }
 
 // playerOf reads the player a turn belongs to off its birth record.

@@ -461,17 +461,29 @@ func TestIntegrationLiveStall_DuplicateAfterArtifactSightingAndBothCommitOrders(
 
 type failPlayerPointerStore struct {
 	*graphio.Store
-	playerID    string
-	failPointer atomic.Bool
+	playerID          string
+	failPointer       atomic.Bool
+	beforeReconcileAt func(target projectioncontract.Target, entityID string, rev uint64)
 }
 
 func (s *failPlayerPointerStore) Reconcile(
 	ctx context.Context, target projectioncontract.Target, entityID string, desired []message.Triple,
 ) (*graph.EntityState, error) {
+	return s.ReconcileAt(ctx, target, entityID, 0, desired)
+}
+
+func (s *failPlayerPointerStore) ReconcileAt(
+	ctx context.Context, target projectioncontract.Target, entityID string, expectedRevision uint64, desired []message.Triple,
+) (*graph.EntityState, error) {
+	if s.beforeReconcileAt != nil {
+		fn := s.beforeReconcileAt
+		s.beforeReconcileAt = nil
+		fn(target, entityID, expectedRevision)
+	}
 	if s.failPointer.Load() && entityID == s.playerID && target == projectioncontract.PlayerResolvedTurn {
 		return nil, errors.New("injected player resolved-pointer failure")
 	}
-	return s.Store.Reconcile(ctx, target, entityID, desired)
+	return s.Store.ReconcileAt(ctx, target, entityID, expectedRevision, desired)
 }
 
 // spec: turn-sequencing / Stalled turns are detected and revisited while running
@@ -556,5 +568,267 @@ func TestIntegrationLiveStall_StrandedPointerRepairOnRedeliveryPreservesTerminal
 	turnEnt, _ = f.store.GetEntity(t.Context(), acc.TurnEntityID)
 	if got, _ := readTripleObject(turnEnt, vocabulary.TurnTimeEnded); got != endedAt {
 		t.Fatalf("turn.time.ended after repair = %v, want preserved %s", got, endedAt)
+	}
+}
+
+type hookedDetailStore struct {
+	*content.Store
+	beforePut func(turnEntityID string, detail *content.FailureDetail)
+}
+
+func (s *hookedDetailStore) PutFailureDetail(
+	ctx context.Context, turnEntityID string, detail *content.FailureDetail,
+) (content.Ref, error) {
+	if s.beforePut != nil {
+		fn := s.beforePut
+		s.beforePut = nil
+		fn(turnEntityID, detail)
+	}
+	return s.Store.PutFailureDetail(ctx, turnEntityID, detail)
+}
+
+// spec: turn-sequencing / Stalled turns are detected and revisited while running
+func TestIntegrationLiveStall_CompetingFailureDetailsPreserveWinningExplanationInBothOrders(t *testing.T) {
+	now := time.Now().UTC()
+	f := startLiveStallFixture(t, func() time.Time { return now })
+	f.ackStageConsumer(t, vocabulary.PhaseInterpreting)
+
+	drainPending := func(t *testing.T, turnEntityID string) {
+		t.Helper()
+		wait := time.Now().Add(5 * time.Second)
+		for time.Now().Before(wait) {
+			pending, err := f.queues.Pending(t.Context())
+			if err == nil && pending[turnEntityID] == 0 {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("pending stage trigger for %s did not drain", turnEntityID)
+	}
+
+	const revisit = 30 * time.Second
+
+	t.Run("persona failure wins while paused abandonment writes stranded detail afterward", func(t *testing.T) {
+		acc := f.acceptTurn(t, "act-detail-race-persona-wins")
+		hookedDetails := &hookedDetailStore{Store: f.content}
+		reconciler, err := resume.NewReconciler(f.store, f.harness.Client, f.recorder, hookedDetails, f.queues, f.campaignID,
+			resume.WithMaxAttempts(1), resume.WithClock(func() time.Time { return now }))
+		if err != nil {
+			t.Fatalf("NewReconciler: %v", err)
+		}
+
+		// Exhaust the single recovery attempt so the next due revisit attempts abandonFenced.
+		if out, err := reconciler.ReconcileTurn(t.Context(), acc.TurnEntityID, vocabulary.PhaseAccepted, revisit); err != nil || out != resume.StallOutcomeRevisit {
+			t.Fatalf("attempt 1 = (%v, %v), want (Revisit, nil)", out, err)
+		}
+		drainPending(t, acc.TurnEntityID)
+
+		// Pause abandonFenced AFTER it read the turn revision and BEFORE it stores its
+		// turn-stranded explanation; let persona.RecordLoopFailed commit its failure first.
+		const personaErrText = "provider returned 503 during adjudication"
+		hookedDetails.beforePut = func(turnEntityID string, _ *content.FailureDetail) {
+			if turnEntityID != acc.TurnEntityID {
+				return
+			}
+			pID := persona.Identity{
+				TurnID:       acc.TurnID,
+				TurnEntityID: acc.TurnEntityID,
+				ActionID:     "act-detail-race-persona-wins",
+				SceneID:      f.sceneID,
+			}
+			if _, pErr := persona.RecordLoopFailed(t.Context(), f.recorder, f.content, pID, persona.LoopFailure{
+				Role:       persona.RoleAdjudicator,
+				LoopID:     "adjudicator-" + acc.TurnID,
+				Reason:     "model_error",
+				Iterations: 1,
+				LastError:  personaErrText,
+			}); pErr != nil {
+				t.Errorf("concurrent RecordLoopFailed: %v", pErr)
+			}
+		}
+
+		now = now.Add(revisit)
+		out, err := reconciler.ReconcileTurn(t.Context(), acc.TurnEntityID, vocabulary.PhaseAccepted, revisit)
+		if err != nil || out != resume.StallOutcomeDone {
+			t.Fatalf("losing abandonFenced after competing terminal = (%v, %v), want (Done, nil)", out, err)
+		}
+
+		ent, err := f.store.GetEntity(t.Context(), acc.TurnEntityID)
+		if err != nil {
+			t.Fatalf("GetEntity: %v", err)
+		}
+		if reason, _ := readTripleObject(ent, vocabulary.TurnFailureReason); reason != string(vocabulary.FailurePersonaLoopFailed) {
+			t.Fatalf("turn.failure.reason = %v, want %s", reason, vocabulary.FailurePersonaLoopFailed)
+		}
+		refText, _ := readTripleObject(ent, vocabulary.TurnFailureRef)
+		ref, err := content.ParseRef(fmt.Sprint(refText))
+		if err != nil || ref.IsZero() {
+			t.Fatalf("turn.failure.ref = %v, err=%v", refText, err)
+		}
+		detail, err := f.content.GetFailureDetail(t.Context(), ref)
+		if err != nil {
+			t.Fatalf("GetFailureDetail(%s): %v", ref, err)
+		}
+		if detail.Reason != vocabulary.FailurePersonaLoopFailed || !strings.Contains(detail.Message, personaErrText) {
+			t.Fatalf("winning failure detail overwritten: got reason=%q message=%q, want %q containing %q",
+				detail.Reason, detail.Message, vocabulary.FailurePersonaLoopFailed, personaErrText)
+		}
+	})
+
+	t.Run("abandonment wins while paused persona failure writes loop detail afterward", func(t *testing.T) {
+		acc := f.acceptTurn(t, "act-detail-race-stranded-wins")
+		reconciler, err := resume.NewReconciler(f.store, f.harness.Client, f.recorder, f.content, f.queues, f.campaignID,
+			resume.WithMaxAttempts(1), resume.WithClock(func() time.Time { return now }))
+		if err != nil {
+			t.Fatalf("NewReconciler: %v", err)
+		}
+
+		if out, err := reconciler.ReconcileTurn(t.Context(), acc.TurnEntityID, vocabulary.PhaseAccepted, revisit); err != nil || out != resume.StallOutcomeRevisit {
+			t.Fatalf("attempt 1 = (%v, %v), want (Revisit, nil)", out, err)
+		}
+		drainPending(t, acc.TurnEntityID)
+
+		now = now.Add(revisit)
+		hookedPersonaDetails := &hookedDetailStore{Store: f.content}
+		hookedPersonaDetails.beforePut = func(turnEntityID string, _ *content.FailureDetail) {
+			if turnEntityID != acc.TurnEntityID {
+				return
+			}
+			if out, aErr := reconciler.ReconcileTurn(t.Context(), acc.TurnEntityID, vocabulary.PhaseAccepted, revisit); aErr != nil || out != resume.StallOutcomeDone {
+				t.Errorf("concurrent abandonFenced = (%v, %v), want (Done, nil)", out, aErr)
+			}
+		}
+
+		pID := persona.Identity{
+			TurnID:       acc.TurnID,
+			TurnEntityID: acc.TurnEntityID,
+			ActionID:     "act-detail-race-stranded-wins",
+			SceneID:      f.sceneID,
+		}
+		tr, err := persona.RecordLoopFailed(t.Context(), f.recorder, hookedPersonaDetails, pID, persona.LoopFailure{
+			Role:       persona.RoleAdjudicator,
+			LoopID:     "adjudicator-" + acc.TurnID,
+			Reason:     "model_error",
+			Iterations: 1,
+			LastError:  "late losing persona error",
+		})
+		if err != nil || tr.Outcome != turn.OutcomeDeclined {
+			t.Fatalf("late RecordLoopFailed = (%+v, %v), want declined", tr, err)
+		}
+
+		ent, err := f.store.GetEntity(t.Context(), acc.TurnEntityID)
+		if err != nil {
+			t.Fatalf("GetEntity: %v", err)
+		}
+		if reason, _ := readTripleObject(ent, vocabulary.TurnFailureReason); reason != string(vocabulary.FailureTurnStranded) {
+			t.Fatalf("turn.failure.reason = %v, want %s", reason, vocabulary.FailureTurnStranded)
+		}
+		refText, _ := readTripleObject(ent, vocabulary.TurnFailureRef)
+		ref, err := content.ParseRef(fmt.Sprint(refText))
+		if err != nil || ref.IsZero() {
+			t.Fatalf("turn.failure.ref = %v, err=%v", refText, err)
+		}
+		detail, err := f.content.GetFailureDetail(t.Context(), ref)
+		if err != nil {
+			t.Fatalf("GetFailureDetail(%s): %v", ref, err)
+		}
+		if detail.Reason != vocabulary.FailureTurnStranded || !strings.Contains(detail.Message, "recovery passes") {
+			t.Fatalf("winning stranded detail overwritten: got reason=%q message=%q", detail.Reason, detail.Message)
+		}
+	})
+}
+
+// spec: turn-sequencing / Stalled turns are detected and revisited while running
+func TestIntegrationLiveStall_RepairResolvedPointerPreservesInterveningResolvedTurnB(t *testing.T) {
+	now := time.Now().UTC()
+	f := startLiveStallFixture(t, func() time.Time { return now })
+	f.ackStageConsumer(t, vocabulary.PhaseInterpreting)
+
+	wrapped := &failPlayerPointerStore{Store: f.store, playerID: f.playerID}
+	wrappedRec, err := turn.NewRecorder(wrapped, f.content, f.identity, turn.WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("turn.NewRecorder: %v", err)
+	}
+	reconciler, err := resume.NewReconciler(f.store, f.harness.Client, wrappedRec, f.content, f.queues, f.campaignID,
+		resume.WithMaxAttempts(1), resume.WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("NewReconciler: %v", err)
+	}
+
+	// Accept Turn A and fail it with an injected player.turn.resolved write failure.
+	accA, err := wrappedRec.Accept(t.Context(), &payload.PlayerAction{
+		ActionID:   "act-race-ptr-a",
+		PlayerID:   f.playerID,
+		CampaignID: f.campaignID,
+		SceneID:    f.sceneID,
+		Text:       "Turn A action.",
+		ArrivedAt:  now,
+		Channel:    payload.ChannelBinding{Adapter: vocabulary.AdapterWebSocket, ReplyTo: "conn-1"},
+	})
+	if err != nil {
+		t.Fatalf("Accept(A): %v", err)
+	}
+	wrapped.failPointer.Store(true)
+	if _, err := wrappedRec.Fail(t.Context(), accA.TurnID, accA.TurnEntityID, vocabulary.FailureTurnStranded, content.Ref{}); err == nil {
+		t.Fatal("expected injected resolved-pointer failure on Turn A")
+	}
+	wrapped.failPointer.Store(false)
+
+	// On redelivery of Turn A's stall check, pause right before ReconcileAt(PlayerResolvedTurn)
+	// and let Turn B accept + resolve and Turn C accept.
+	var accB, accC turn.Acceptance
+	wrapped.beforeReconcileAt = func(target projectioncontract.Target, entityID string, _ uint64) {
+		if target != projectioncontract.PlayerResolvedTurn || entityID != f.playerID {
+			return
+		}
+		now = now.Add(5 * time.Second)
+		var bErr error
+		accB, bErr = f.recorder.Accept(t.Context(), &payload.PlayerAction{
+			ActionID:   "act-race-ptr-b",
+			PlayerID:   f.playerID,
+			CampaignID: f.campaignID,
+			SceneID:    f.sceneID,
+			Text:       "Turn B action.",
+			ArrivedAt:  now,
+			Channel:    payload.ChannelBinding{Adapter: vocabulary.AdapterWebSocket, ReplyTo: "conn-1"},
+		})
+		if bErr != nil {
+			t.Errorf("Accept(B): %v", bErr)
+			return
+		}
+		now = now.Add(5 * time.Second)
+		if _, bErr = f.recorder.Fail(t.Context(), accB.TurnID, accB.TurnEntityID, vocabulary.FailureEffectInvalid, content.Ref{}); bErr != nil {
+			t.Errorf("Fail(B): %v", bErr)
+			return
+		}
+		now = now.Add(5 * time.Second)
+		accC, bErr = f.recorder.Accept(t.Context(), &payload.PlayerAction{
+			ActionID:   "act-race-ptr-c",
+			PlayerID:   f.playerID,
+			CampaignID: f.campaignID,
+			SceneID:    f.sceneID,
+			Text:       "Turn C action.",
+			ArrivedAt:  now,
+			Channel:    payload.ChannelBinding{Adapter: vocabulary.AdapterWebSocket, ReplyTo: "conn-1"},
+		})
+		if bErr != nil {
+			t.Errorf("Accept(C): %v", bErr)
+		}
+	}
+
+	out, err := reconciler.ReconcileTurn(t.Context(), accA.TurnEntityID, vocabulary.PhaseAccepted, 30*time.Second)
+	if err != nil || out != resume.StallOutcomeDone {
+		t.Fatalf("redelivery ReconcileTurn(A) = (%v, %v), want (Done, nil)", out, err)
+	}
+
+	playerEnt, err := f.store.GetEntity(t.Context(), f.playerID)
+	if err != nil {
+		t.Fatalf("GetEntity(player): %v", err)
+	}
+	if resolved, _ := turn.ResolvedTurns(playerEnt); len(resolved) != 1 || resolved[0] != accB.TurnEntityID {
+		t.Fatalf("player.turn.resolved = %v, want Turn B (%s) preserved", resolved, accB.TurnEntityID)
+	}
+	if held, _ := turn.HeldTurns(playerEnt); len(held) != 1 || held[0] != accC.TurnEntityID {
+		t.Fatalf("player.turn.current = %v, want Turn C (%s)", held, accC.TurnEntityID)
 	}
 }

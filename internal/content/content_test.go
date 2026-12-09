@@ -3,6 +3,7 @@ package content_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -516,6 +517,120 @@ func TestFailureDetail_RefusesRecordsThatExplainNothing(t *testing.T) {
 	}
 	if len(backend.objects) != 0 {
 		t.Fatalf("refused failure details left %d object(s)", len(backend.objects))
+	}
+}
+
+// spec: turn-sequencing / Stalled turns are detected and revisited while running
+func TestFailureDetail_ContentAddressedKeysIsolateCompetingWritesAndKeepLegacyReadable(t *testing.T) {
+	store, backend := newTestStore(t)
+	turnID := "turn-act-race"
+	turnEntityID := compose(t, "turn", turnID)
+
+	personaDetail := &content.FailureDetail{
+		TurnID:  turnID,
+		Reason:  vocabulary.FailurePersonaLoopFailed,
+		Class:   content.FailureClassProviderModel,
+		Message: "the adjudicator persona loop ended with provider 503",
+	}
+	strandedDetail := &content.FailureDetail{
+		TurnID:  turnID,
+		Reason:  vocabulary.FailureTurnStranded,
+		Class:   content.FailureClassDeterministic,
+		Message: "the turn exhausted its 2 recovery passes without producing an artifact",
+	}
+
+	personaRef, err := store.PutFailureDetail(t.Context(), turnEntityID, personaDetail)
+	if err != nil {
+		t.Fatalf("PutFailureDetail(persona): %v", err)
+	}
+	strandedRef, err := store.PutFailureDetail(t.Context(), turnEntityID, strandedDetail)
+	if err != nil {
+		t.Fatalf("PutFailureDetail(stranded): %v", err)
+	}
+	if personaRef == strandedRef {
+		t.Fatalf("distinct competing failure details collided on key %s", personaRef)
+	}
+	if !content.IsFailureDetailKeyForTurn(turnID, personaRef.Key) || !content.IsFailureDetailKeyForTurn(turnID, strandedRef.Key) {
+		t.Fatalf("IsFailureDetailKeyForTurn rejected emitted keys: %s, %s", personaRef.Key, strandedRef.Key)
+	}
+
+	// Identical redelivery converges on the exact same content-addressed key.
+	personaRedelivery, err := store.PutFailureDetail(t.Context(), turnEntityID, personaDetail)
+	if err != nil {
+		t.Fatalf("PutFailureDetail(persona redelivery): %v", err)
+	}
+	if personaRedelivery != personaRef {
+		t.Fatalf("identical redelivery ref = %s, want %s", personaRedelivery, personaRef)
+	}
+
+	// Both distinct details remain readable with their original explanations intact.
+	gotPersona, err := store.GetFailureDetail(t.Context(), personaRef)
+	if err != nil {
+		t.Fatalf("GetFailureDetail(persona): %v", err)
+	}
+	if gotPersona.Reason != vocabulary.FailurePersonaLoopFailed || gotPersona.Message != personaDetail.Message {
+		t.Fatalf("persona detail was overwritten or altered: %+v", gotPersona)
+	}
+	gotStranded, err := store.GetFailureDetail(t.Context(), strandedRef)
+	if err != nil {
+		t.Fatalf("GetFailureDetail(stranded): %v", err)
+	}
+	if gotStranded.Reason != vocabulary.FailureTurnStranded || gotStranded.Message != strandedDetail.Message {
+		t.Fatalf("stranded detail was overwritten or altered: %+v", gotStranded)
+	}
+
+	// Legacy turn/<turnID>/failure keys remain readable.
+	legacyKey, err := content.KeyFor(vocabulary.TurnFailureRef, content.SubjectTurn, turnID)
+	if err != nil {
+		t.Fatalf("KeyFor legacy: %v", err)
+	}
+	legacyBytes, err := json.Marshal(personaDetail)
+	if err != nil {
+		t.Fatalf("marshal legacy detail: %v", err)
+	}
+	if err := backend.Put(t.Context(), legacyKey, legacyBytes); err != nil {
+		t.Fatalf("seed legacy object: %v", err)
+	}
+	legacyRef := content.Ref{Instance: store.InstanceName(), Key: legacyKey}
+	if !content.IsFailureDetailKeyForTurn(turnID, legacyRef.Key) {
+		t.Fatalf("IsFailureDetailKeyForTurn rejected legacy key %s", legacyRef.Key)
+	}
+	gotLegacy, err := store.GetFailureDetail(t.Context(), legacyRef)
+	if err != nil || gotLegacy.Message != personaDetail.Message {
+		t.Fatalf("legacy GetFailureDetail = (%+v, %v), want message %q", gotLegacy, err, personaDetail.Message)
+	}
+
+	// Corrupted bytes at a content-addressed key are detected via digest mismatch.
+	if err := backend.Put(t.Context(), personaRef.Key, []byte(`{"turn_id":"turn-act-race","reason":"turn-stranded","message":"tampered"}`)); err != nil {
+		t.Fatalf("tamper content-addressed object: %v", err)
+	}
+	if _, err := store.GetFailureDetail(t.Context(), personaRef); !errors.Is(err, content.ErrArtifactCorrupt) {
+		t.Fatalf("tampered content-addressed detail error = %v, want ErrArtifactCorrupt", err)
+	}
+
+	// Worst-case content-addressed reference fits the 256-byte triple-object budget.
+	longestTurnID := "turn-" + strings.Repeat("a", vocabulary.MaxIDSegmentBytes-len(payload.TurnIDPrefix))
+	worstKey, err := content.FailureDetailKeyFor(longestTurnID, legacyBytes)
+	if err != nil {
+		t.Fatalf("FailureDetailKeyFor worst case: %v", err)
+	}
+	worstRef := content.Ref{Instance: strings.Repeat("b", content.MaxInstanceNameBytes), Key: worstKey}
+	if err := worstRef.Validate(); err != nil {
+		t.Fatalf("worst-case failure detail ref %q (%d bytes) failed Validate: %v", worstRef, len(worstRef.String()), err)
+	}
+
+	// Foreign and malformed keys are rejected by IsFailureDetailKeyForTurn.
+	for _, bad := range []string{
+		"turn/turn-other/failure",
+		"turn/turn-other/" + strings.Repeat("a", 64) + "/failure",
+		"turn/" + turnID + "/" + strings.Repeat("A", 64) + "/failure",
+		"turn/" + turnID + "/short/failure",
+		"turn/" + turnID + "/" + strings.Repeat("a", 64) + "/action",
+		"turn/" + turnID + "/extra/" + strings.Repeat("a", 64) + "/failure",
+	} {
+		if content.IsFailureDetailKeyForTurn(turnID, bad) {
+			t.Fatalf("IsFailureDetailKeyForTurn(%q, %q) = true, want false", turnID, bad)
+		}
 	}
 }
 

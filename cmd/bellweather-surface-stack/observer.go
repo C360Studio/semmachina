@@ -138,8 +138,7 @@ func (o *productionObserver) failureFrom(
 		return nil, fmt.Errorf("%w: detail reference is malformed", errFailureStateInvariant)
 	}
 	turnID := turnEntityID[strings.LastIndex(turnEntityID, ".")+1:]
-	expectedKey, err := content.KeyFor(vocabulary.TurnFailureRef, content.SubjectTurn, turnID)
-	if err != nil || ref.Key != expectedKey {
+	if !content.IsFailureDetailKeyForTurn(turnID, ref.Key) {
 		return nil, fmt.Errorf("%w: detail reference names another turn", errFailureStateInvariant)
 	}
 	detail, err := o.details.GetFailureDetail(ctx, ref)

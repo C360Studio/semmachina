@@ -370,3 +370,53 @@ func TestProductionObserverFailsClosedOnMalformedFailureEvidence(t *testing.T) {
 		})
 	}
 }
+
+// spec: turn-sequencing / Stalled turns are detected and revisited while running
+func TestProductionObserverAcceptsContentAddressedFailureKeyAndRejectsForeignDigestKey(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	validRef := content.Ref{Instance: "CONTENT", Key: "turn/turn-42/" + digest + "/failure"}
+	details := &recordingFailureDetailReader{
+		details: map[string]*content.FailureDetail{
+			validRef.String(): {
+				TurnID:  "turn-42",
+				Reason:  vocabulary.FailureTurnStranded,
+				Class:   content.FailureClassDeterministic,
+				Message: "stranded explanation",
+			},
+		},
+	}
+	obs := &productionObserver{
+		graph: &recordingEntityReader{states: map[string]*graph.EntityState{
+			"prefix.engine.turn.turn-42": failedTurnState(string(vocabulary.FailureTurnStranded), validRef.String()),
+			"prefix.case.main":           failureCaseState(),
+		}, errs: map[string]error{}, reads: map[string]int{}},
+		details: details,
+	}
+	rec := httptest.NewRecorder()
+	diagnosticHandler(obs, "prefix", "prefix.case.main").ServeHTTP(rec,
+		httptest.NewRequest(http.MethodGet, "/turns/turn-42", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("content-addressed failure key response = %d %q, want 200", rec.Code, rec.Body.String())
+	}
+
+	foreignRef := content.Ref{Instance: "CONTENT", Key: "turn/turn-foreign/" + digest + "/failure"}
+	foreignDetails := &recordingFailureDetailReader{
+		errs: map[string]error{foreignRef.String(): errors.New("must-not-read-foreign")},
+	}
+	foreignObs := &productionObserver{
+		graph: &recordingEntityReader{states: map[string]*graph.EntityState{
+			"prefix.engine.turn.turn-42": failedTurnState(string(vocabulary.FailureTurnStranded), foreignRef.String()),
+		}, errs: map[string]error{}, reads: map[string]int{}},
+		details: foreignDetails,
+	}
+	rec = httptest.NewRecorder()
+	diagnosticHandler(foreignObs, "prefix", "prefix.case.main").ServeHTTP(rec,
+		httptest.NewRequest(http.MethodGet, "/turns/turn-42", nil))
+	if rec.Code != http.StatusInternalServerError ||
+		strings.TrimSpace(rec.Body.String()) != `{"error":"failure_state_invariant"}` {
+		t.Fatalf("foreign content-addressed key response = %d %q", rec.Code, rec.Body.String())
+	}
+	if len(foreignDetails.reads) != 0 {
+		t.Fatalf("foreign content-addressed ref triggered %d read(s)", len(foreignDetails.reads))
+	}
+}
