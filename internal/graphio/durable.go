@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -15,6 +16,133 @@ const defaultDurableRetryDelay = 30 * time.Second
 
 type durableStopper interface {
 	Stop()
+}
+
+type heartbeatLane struct {
+	stream   string
+	consumer string
+	logger   *slog.Logger
+
+	mu      sync.Mutex
+	fenced  bool
+	stopped bool
+	handle  durableStopper
+}
+
+func (l *heartbeatLane) handleMessage(
+	ctx context.Context,
+	msg jetstream.Msg,
+	consume func(context.Context, jetstream.Msg) natsclient.DeliveryResult,
+) {
+	if l.isFenced() {
+		return
+	}
+	result := consume(ctx, msg)
+	if !result.OwnerStopRequired() {
+		return
+	}
+	l.fenceAndStop(result)
+}
+
+func (l *heartbeatLane) isFenced() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.fenced
+}
+
+func (l *heartbeatLane) fenceAndStop(result natsclient.DeliveryResult) {
+	l.mu.Lock()
+	first := !l.fenced
+	l.fenced = true
+	var toStop durableStopper
+	if l.handle != nil && !l.stopped {
+		l.stopped = true
+		toStop = l.handle
+	}
+	l.mu.Unlock()
+
+	if first {
+		logger := l.logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Error(
+			"stopping durable consumer lane after delivery ownership loss",
+			slog.String("stream", l.stream),
+			slog.String("consumer", l.consumer),
+			slog.Any("error", result.Err()),
+		)
+	}
+	if toStop != nil {
+		toStop.Stop()
+	}
+}
+
+func (l *heartbeatLane) bind(handle durableStopper) {
+	l.mu.Lock()
+	l.handle = handle
+	var toStop durableStopper
+	if l.fenced && handle != nil && !l.stopped {
+		l.stopped = true
+		toStop = handle
+	}
+	l.mu.Unlock()
+
+	if toStop != nil {
+		toStop.Stop()
+	}
+}
+
+func bindHeartbeatLane[H durableStopper](
+	ctx context.Context,
+	streamName, consumerName string,
+	logger *slog.Logger,
+	acquire func(context.Context, func(context.Context, jetstream.Msg)) (H, error),
+	consume func(context.Context, jetstream.Msg) natsclient.DeliveryResult,
+) (H, error) {
+	lane := &heartbeatLane{
+		stream:   streamName,
+		consumer: consumerName,
+		logger:   logger,
+	}
+	handle, err := acquire(ctx, func(msgCtx context.Context, msg jetstream.Msg) {
+		lane.handleMessage(msgCtx, msg, consume)
+	})
+	if err != nil {
+		var zero H
+		return zero, err
+	}
+	lane.bind(handle)
+	return handle, nil
+}
+
+// BindHeartbeatConsumer binds one durable internal stream consumer with
+// heartbeat delivery settlement. When ConsumeDeliveryWithHeartbeat reports
+// OwnerStopRequired(), this subscription is fenced before its callback returns,
+// its handle is stopped as soon as available, and stream, consumer, and
+// result.Err() are logged once.
+func BindHeartbeatConsumer(
+	ctx context.Context,
+	client *natsclient.Client,
+	cfg natsclient.StreamConsumerConfig,
+	policy natsclient.HeartbeatDeliveryPolicy,
+	logger *slog.Logger,
+) (jetstream.ConsumeContext, error) {
+	if client == nil {
+		return nil, errors.New("heartbeat consumer requires a NATS client")
+	}
+	return bindHeartbeatLane(
+		ctx,
+		cfg.StreamName,
+		cfg.ConsumerName,
+		logger,
+		func(bindCtx context.Context, cb func(context.Context, jetstream.Msg)) (jetstream.ConsumeContext, error) {
+			return client.ConsumeInternalStreamWithConfig(bindCtx, cfg, cb)
+		},
+		func(msgCtx context.Context, msg jetstream.Msg) natsclient.DeliveryResult {
+			return natsclient.ConsumeDeliveryWithHeartbeat(msgCtx, msg, policy)
+		},
+	)
 }
 
 // DurableConsumer adapts *natsclient.Client to the ConsumeDurable contract used
@@ -68,11 +196,7 @@ func (d *DurableConsumer) ConsumeDurable(
 	if err != nil {
 		return fmt.Errorf("validate durable consumer policy %q: %w", cfg.ConsumerName, err)
 	}
-	handle, err := d.client.ConsumeInternalStreamWithConfig(
-		ctx, cfg, func(msgCtx context.Context, msg jetstream.Msg) {
-			_ = natsclient.ConsumeDeliveryWithHeartbeat(msgCtx, msg, policy)
-		},
-	)
+	handle, err := BindHeartbeatConsumer(ctx, d.client, cfg, policy, slog.Default())
 	if err != nil {
 		return err
 	}

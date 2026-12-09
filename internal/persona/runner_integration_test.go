@@ -1697,6 +1697,108 @@ func TestRunner_EnforcesSingleRoleToolBoundaryOnDecodedDelivery(t *testing.T) {
 	}
 }
 
+// spec: runtime-composition / Owned bounded persona runner
+func TestRunner_RejectsMissingTurnIdentityWithZeroModelSpendAndPreservesAttribution(t *testing.T) {
+	ctx := t.Context()
+	seClient, decoder, store := setupRunnerInfra(t, "identity-spend-world")
+
+	var providerHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		providerHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		resp := modelwire.ChatCompletionResponse{
+			ID: "chatcmpl-id-guard",
+			Choices: []modelwire.Choice{{
+				Index:        0,
+				FinishReason: "tool_calls",
+				Message: &modelwire.Message{
+					Role: "assistant",
+					ToolCalls: []modelwire.ToolCall{{
+						ID:   "call-verdict-1",
+						Type: "function",
+						Function: modelwire.Function{
+							Name: persona.VerdictToolName,
+							Arguments: `{"scalars":{"plausibility":"certain","risk":"none","consequence":"none","requires_roll":false},` +
+								`"bands":{"auto":[]},"rationale":"clear path"}`,
+						},
+					}},
+				},
+			}},
+			Usage: &modelwire.Usage{PromptTokens: 12, CompletionTokens: 8, TotalTokens: 20},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	validID := uniqueIdentity("valid-attrib")
+	runner, _, _ := newTestAdjudicatorRunner(t, seClient, decoder, store, srv.URL, validID.TurnEntityID)
+	budget := persona.AdjudicatorMaxIterations
+
+	badTask := payload.TaskMessage{
+		TaskID:        "bad-missing-turn-identity",
+		Role:          string(persona.RoleAdjudicator),
+		Model:         persona.CapabilityAdjudication,
+		Prompt:        "Rook inspects the cellar.",
+		Tools:         []payload.ToolDefinition{persona.Adjudicator().Tool},
+		ToolChoice:    &payload.ToolChoice{Mode: "required"},
+		MaxIterations: &budget,
+		Timeout:       persona.AdjudicatorTimeout.String(),
+		Metadata:      nil,
+	}
+	payloadJSON, err := json.Marshal(&badTask)
+	if err != nil {
+		t.Fatalf("marshal bad task: %v", err)
+	}
+	env := map[string]any{
+		"id":      "msg-" + badTask.TaskID,
+		"type":    map[string]any{"domain": payload.Domain, "category": payload.CategoryPersonaTask, "version": payload.SchemaVersion},
+		"payload": json.RawMessage(payloadJSON),
+		"meta":    map[string]any{"created_at": time.Now().UnixMilli(), "received_at": time.Now().UnixMilli(), "source": "test"},
+	}
+	rawBad, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal bad envelope: %v", err)
+	}
+	err = runner.HandleTask(ctx, rawBad)
+	var permErr *natsclient.PermanentDeliveryError
+	if !errors.As(err, &permErr) {
+		t.Fatalf("HandleTask(missing identity) err = %v, want PermanentDeliveryError", err)
+	}
+	if providerHits.Load() != 0 {
+		t.Fatalf("providerHits after malformed task = %d, want 0", providerHits.Load())
+	}
+	if badSpends := readSpendEventsForTask(t, ctx, seClient, decoder, badTask.TaskID); len(badSpends) != 0 {
+		t.Fatalf("spend events for malformed task = %d, want 0", len(badSpends))
+	}
+
+	// Valid task succeeds and preserves full M7 turn attribution on ModelCallEvent.
+	validTask, err := persona.Adjudicator().Task(persona.TaskRequest{
+		Identity: validID,
+		Prompt:   "Rook opens the shutter.",
+	})
+	if err != nil {
+		t.Fatalf("Spec.Task: %v", err)
+	}
+	validRaw, err := json.Marshal(message.NewBaseMessage(validTask.Schema(), &validTask, "test"))
+	if err != nil {
+		t.Fatalf("marshal valid task: %v", err)
+	}
+	if err := runner.HandleTask(ctx, validRaw); err != nil {
+		t.Fatalf("HandleTask(valid) = %v, want nil", err)
+	}
+	if providerHits.Load() != 1 {
+		t.Fatalf("providerHits after valid task = %d, want 1", providerHits.Load())
+	}
+	spends := readSpendEventsForTask(t, ctx, seClient, decoder, validTask.TaskID)
+	if len(spends) != 1 {
+		t.Fatalf("spend events for valid task = %d, want 1", len(spends))
+	}
+	if spends[0].TurnID != validID.TurnID || spends[0].TurnEntityID != validID.TurnEntityID {
+		t.Fatalf("spend attribution = (%q, %q), want (%q, %q)",
+			spends[0].TurnID, spends[0].TurnEntityID, validID.TurnID, validID.TurnEntityID)
+	}
+}
+
 type chatClientFunc func(context.Context, modelwire.ChatCompletionRequest) (*modelwire.ChatCompletionResponse, error)
 
 func (f chatClientFunc) ChatCompletion(ctx context.Context, req modelwire.ChatCompletionRequest) (*modelwire.ChatCompletionResponse, error) {

@@ -17,8 +17,8 @@ import (
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/natsclient"
-	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/modelwire"
 	"github.com/c360studio/semmachina/internal/payload"
 )
@@ -245,11 +245,7 @@ func (r *Runner) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("persona runner: validate consumer policy: %w", err)
 	}
-	handle, err := r.client.ConsumeInternalStreamWithConfig(
-		ctx, cfg, func(msgCtx context.Context, msg jetstream.Msg) {
-			_ = natsclient.ConsumeDeliveryWithHeartbeat(msgCtx, msg, policy)
-		},
-	)
+	handle, err := graphio.BindHeartbeatConsumer(ctx, r.client, cfg, policy, r.logger)
 	if err != nil {
 		return fmt.Errorf("persona runner: bind consumer %s: %w", r.consumerName, err)
 	}
@@ -316,6 +312,29 @@ func (r *Runner) validateTaskBoundary(task *payload.TaskMessage) error {
 		if task.ToolChoice.Mode == "function" && task.ToolChoice.FunctionName != spec.Tool.Name {
 			return fmt.Errorf("persona %q tool_choice %q does not match terminal tool %q",
 				task.Role, task.ToolChoice.FunctionName, spec.Tool.Name)
+		}
+	}
+	return validateTaskIdentity(spec, task.Metadata)
+}
+
+func validateTaskIdentity(spec Spec, metadata map[string]any) error {
+	switch {
+	case spec.NeedsCase:
+		if _, err := CaseIdentityFrom(metadata); err != nil {
+			return err
+		}
+	case spec.NeedsCompanion:
+		if _, err := CompanionIdentityFrom(metadata); err != nil {
+			return err
+		}
+	default:
+		if _, err := IdentityFrom(metadata); err != nil {
+			return err
+		}
+	}
+	if spec.NeedsBand {
+		if _, err := BandFrom(metadata); err != nil {
+			return err
 		}
 	}
 	return nil
