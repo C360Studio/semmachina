@@ -35,8 +35,6 @@ var forbiddenImports = map[string]string{
 	"github.com/c360studio/semmachina/internal/modelwire": "a model wire client in the archive is history being invented",
 	"github.com/c360studio/semmachina/internal/scene":     "assembling context is what you do BEFORE calling a model",
 	"github.com/c360studio/semengine/model":               "a model endpoint in the archive is history being invented",
-	"github.com/c360studio/semstreams/agentic":            "an agentic loop here could only regenerate an artifact",
-	"github.com/c360studio/semstreams/model":              "a model endpoint in the archive is history being invented",
 }
 
 // forbiddenDeps are packages that must not appear anywhere in the linked

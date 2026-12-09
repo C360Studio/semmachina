@@ -16,8 +16,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c360studio/semengine/component"
+	ssconfig "github.com/c360studio/semengine/config"
+	graphgateway "github.com/c360studio/semengine/gateway/graph-gateway"
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
+	graphquery "github.com/c360studio/semengine/processor/graph-query"
+	"github.com/c360studio/semengine/service"
+	"github.com/c360studio/semengine/types"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -67,8 +74,10 @@ func TestRequirePaidOptInDoesNotEchoSecrets(t *testing.T) {
 	}
 }
 
-func TestProbeGraphQLRequiresKnownLocationAndRelationshipsShape(t *testing.T) {
+// spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
+func TestProbeGraphQLRequiresKnownLocationAndPathSearchShape(t *testing.T) {
 	locationID := "c360.local.run.world.location.fete-green-place"
+	neighborID := "c360.local.run.world.location.maze-entry"
 	original := graphqlHTTPClient
 	graphqlHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var request struct {
@@ -77,7 +86,7 @@ func TestProbeGraphQLRequiresKnownLocationAndRelationshipsShape(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
 		}
-		body := `{"data":{"relationships":[]}}`
+		body := `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","predicate":"location.relation.connects-to","to":"` + neighborID + `"}]],"truncated":false}}}`
 		if strings.Contains(request.Query, "entitiesByPrefix") {
 			body = `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`
 		}
@@ -93,12 +102,17 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestProbeGraphQLRefusesAbsentNullAndErrors(t *testing.T) {
+// spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
+func TestProbeGraphQLRefusesAbsentNullTruncatedDamagedAndErrors(t *testing.T) {
 	locationID := "c360.local.run.world.location.fete-green-place"
-	for _, test := range []struct{ name, relationshipBody string }{
+	validPath := `{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":false}`
+	for _, test := range []struct{ name, pathBody string }{
 		{"absent", `{"data":{}}`},
-		{"null", `{"data":{"relationships":null}}`},
-		{"graphql error", `{"errors":[{"message":"broken"}],"data":{"relationships":[]}}`},
+		{"null", `{"data":{"pathSearch":null}}`},
+		{"graphql error", `{"errors":[{"message":"broken"}],"data":{"pathSearch":` + validPath + `}}`},
+		{"truncated", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]],"truncated":true}}}`},
+		{"missing truncated", `{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0}],"paths":[[]]}}}`},
+		{"damaged entities", `{"data":{"pathSearch":` + validPath + `},"extensions":{"damagedEntities":1}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			withGraphQLTransport(t, func(r *http.Request) string {
@@ -109,7 +123,7 @@ func TestProbeGraphQLRefusesAbsentNullAndErrors(t *testing.T) {
 				if strings.Contains(request.Query, "entitiesByPrefix") {
 					return `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`
 				}
-				return test.relationshipBody
+				return test.pathBody
 			})
 			if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
 				t.Fatal("probeGraphQL() error = nil")
@@ -118,13 +132,18 @@ func TestProbeGraphQLRefusesAbsentNullAndErrors(t *testing.T) {
 	}
 }
 
-func TestProbeGraphQLRefusesMalformedRelationshipMembers(t *testing.T) {
+// spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
+func TestProbeGraphQLRefusesMalformedPathSearchMembers(t *testing.T) {
 	locationID := "c360.local.run.world.location.fete-green-place"
+	neighborID := "c360.local.run.world.location.maze-entry"
 	for _, body := range []string{
-		`{"data":{"relationships":[{}]}}`,
-		`{"data":{"relationships":[{"from":"a","to":"b"}]}}`,
-		`{"data":{"relationships":[{"from":"","to":"b","predicate":"p"}]}}`,
-		`{"data":{"relationships":[{"from":"a","from_entity_id":"a","to_entity_id":"b","edge_type":"p"}]}}`,
+		`{"data":{"pathSearch":{"entities":[],"paths":[],"truncated":false}}}`,
+		`{"data":{"pathSearch":{"entities":[{"id":"wrong","depth":0}],"paths":[[]],"truncated":false}}}`,
+		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{}]],"truncated":false}}}`,
+		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `"}]],"truncated":false}}}`,
+		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"","to":"` + neighborID + `","predicate":"p"}]],"truncated":false}}}`,
+		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from_entity_id":"` + locationID + `","to_entity_id":"` + neighborID + `","edge_type":"p"}]],"truncated":false}}}`,
+		`{"data":{"pathSearch":{"entities":[{"id":"` + locationID + `","depth":0},{"id":"` + neighborID + `","depth":1}],"paths":[[],[{"from":"` + locationID + `","to":"` + neighborID + `","predicate":"p","extra":"x"}]],"truncated":false}}}`,
 	} {
 		withGraphQLTransport(t, func(r *http.Request) string {
 			var request struct {
@@ -142,37 +161,85 @@ func TestProbeGraphQLRefusesMalformedRelationshipMembers(t *testing.T) {
 	}
 }
 
-func TestProbeGraphQLRejectsBeta159Relationships(t *testing.T) {
-	locationID := "c360.local.run.world.location.fete-green-place"
-	withGraphQLTransport(t, func(r *http.Request) string {
-		var request struct {
-			Query string `json:"query"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&request)
-		if strings.Contains(request.Query, "entitiesByPrefix") {
-			return `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`
-		}
-		return `{"data":{"relationships":[{"from_entity_id":"a","to_entity_id":"b","edge_type":"world.relation.knows"}]}}`
-	})
-	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
-		t.Fatal("probeGraphQL() accepted retired beta.159 relationship fields")
+// spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
+func TestMountSingleGatewayHandlerServesRealPostAndRefusesIntrospection(t *testing.T) {
+	client, err := natsclient.NewClient("nats://127.0.0.1:4222")
+	if err != nil {
+		t.Fatalf("new nats client: %v", err)
 	}
-}
-
-func TestProbeGraphQLRejectsConflictingDualRelationships(t *testing.T) {
-	locationID := "c360.local.run.world.location.fete-green-place"
-	withGraphQLTransport(t, func(r *http.Request) string {
-		var request struct {
-			Query string `json:"query"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&request)
-		if strings.Contains(request.Query, "entitiesByPrefix") {
-			return `{"data":{"entitiesByPrefix":{"entities":[{"id":"` + locationID + `"}],"next_cursor":null}}}`
-		}
-		return `{"data":{"relationships":[{"from":"a","to":"b","predicate":"p","from_entity_id":"x","to_entity_id":"b","edge_type":"p"}]}}`
+	queryRaw, err := json.Marshal(graphquery.DefaultConfig())
+	if err != nil {
+		t.Fatalf("marshal query config: %v", err)
+	}
+	gatewayRaw, err := json.Marshal(graphgateway.DefaultConfig())
+	if err != nil {
+		t.Fatalf("marshal gateway config: %v", err)
+	}
+	reg := component.NewRegistry()
+	if err := graphquery.Register(reg); err != nil {
+		t.Fatalf("register graph-query: %v", err)
+	}
+	if err := graphgateway.Register(reg); err != nil {
+		t.Fatalf("register graph-gateway: %v", err)
+	}
+	configManager, err := ssconfig.NewConfigManager(&ssconfig.Config{
+		Version:  "1.1.0",
+		Platform: ssconfig.PlatformConfig{Org: "c360", ID: "surface-unit", Type: "application", Environment: "test"},
+		Components: ssconfig.ComponentConfigs{
+			"graph-query":   componentConfig("graph-query", types.ComponentTypeProcessor, queryRaw),
+			"graph-gateway": componentConfig("graph-gateway", types.ComponentTypeGateway, gatewayRaw),
+		},
+	}, client, nil)
+	if err != nil {
+		t.Fatalf("new config manager: %v", err)
+	}
+	constructed, err := service.NewComponentManager(nil, &service.Dependencies{
+		NATSClient:        client,
+		Manager:           configManager,
+		ComponentRegistry: reg,
 	})
-	if err := probeGraphQL(context.Background(), "http://graph.invalid/graphql", "c360.local.run.world.location", locationID); err == nil {
-		t.Fatal("probeGraphQL() accepted conflicting dual relationship")
+	if err != nil {
+		t.Fatalf("new component manager: %v", err)
+	}
+	manager := constructed.(*service.ComponentManager)
+	services := service.NewServiceManager(service.NewServiceRegistry())
+	if err := services.RegisterInstance("component-manager", manager); err != nil {
+		t.Fatalf("register component-manager: %v", err)
+	}
+
+	mux, err := mountSingleGatewayHandler(services)
+	if err != nil {
+		t.Fatalf("mountSingleGatewayHandler() = %v", err)
+	}
+	gateways := service.ComponentsImplementing[*graphgateway.Component](services)
+	if len(gateways) != 1 {
+		t.Fatalf("admitted graph-gateway count = %d, want 1", len(gateways))
+	}
+	if err := gateways[0].Start(context.Background()); err != nil {
+		t.Fatalf("start graph-gateway: %v", err)
+	}
+	defer func() { _ = gateways[0].Stop(context.Background()) }()
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/graphql", "application/json", strings.NewReader(`{"query":"{ __typename }"}`))
+	if err != nil {
+		t.Fatalf("POST /graphql __typename: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"__typename":"Query"`) {
+		t.Fatalf("__typename response = %d %s", resp.StatusCode, body)
+	}
+
+	introspectResp, err := http.Post(srv.URL+"/graphql", "application/json", strings.NewReader(`{"query":"{ __schema { types { name } } }"}`))
+	if err != nil {
+		t.Fatalf("POST /graphql __schema: %v", err)
+	}
+	_ = introspectResp.Body.Close()
+	if introspectResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("__schema status = %d, want 400", introspectResp.StatusCode)
 	}
 }
 
@@ -242,12 +309,20 @@ type recordingStopper struct {
 	order *[]string
 }
 
-func (s recordingStopper) Stop(time.Duration) error { *s.order = append(*s.order, s.name); return nil }
+func (s recordingStopper) Stop(context.Context) error {
+	*s.order = append(*s.order, s.name)
+	return nil
+}
 
-func TestStopReadSurfaceDelegatesToComponentManager(t *testing.T) {
+// spec: runtime-composition / Read surface composes SemEngine graph-query and strict graph-gateway without semstreams
+func TestStopReadSurfaceDelegatesInReverseOrder(t *testing.T) {
 	var order []string
-	stopReadSurface(recordingStopper{"manager", &order})
-	if strings.Join(order, ",") != "manager" {
+	stopReadSurface(&readSurfaceHandle{
+		server:        &fallbackServer{},
+		manager:       recordingStopper{"manager", &order},
+		configManager: recordingStopper{"config", &order},
+	})
+	if strings.Join(order, ",") != "manager,config" {
 		t.Fatalf("order = %v", order)
 	}
 }

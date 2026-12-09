@@ -1,5 +1,5 @@
 // Command bellweather-surface-stack starts the paid Bellweather engine and its
-// real beta.160 read surface for a separate same-origin browser acceptance run.
+// real SemEngine read surface for a separate same-origin browser acceptance run.
 package main
 
 import (
@@ -19,15 +19,16 @@ import (
 	"syscall"
 	"time"
 
-	senats "github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/component"
+	ssconfig "github.com/c360studio/semengine/config"
+	graphgateway "github.com/c360studio/semengine/gateway/graph-gateway"
+	"github.com/c360studio/semengine/natsclient"
 	sepayloadregistry "github.com/c360studio/semengine/payloadregistry"
-	"github.com/c360studio/semstreams/component"
-	ssconfig "github.com/c360studio/semstreams/config"
-	graphgateway "github.com/c360studio/semstreams/gateway/graph-gateway"
-	"github.com/c360studio/semstreams/natsclient"
-	graphquery "github.com/c360studio/semstreams/processor/graph-query"
-	"github.com/c360studio/semstreams/service"
-	"github.com/c360studio/semstreams/types"
+	graphquery "github.com/c360studio/semengine/processor/graph-query"
+	"github.com/c360studio/semengine/service"
+	"github.com/c360studio/semengine/types"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/c360studio/semmachina/internal/boot"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -39,6 +40,7 @@ const (
 	defaultConfigPath = "configs/instance.gemini35-flash-lite.bellweather.example.json"
 	defaultWorldPath  = "fixtures/worlds/bellweather-maze"
 	templateID        = "bellweather-maze"
+	natsImage         = "nats:2.15.3-alpine"
 )
 
 type options struct {
@@ -53,6 +55,20 @@ type manifest struct {
 	DiagnosticsURL     string `json:"diagnostics_url"`
 	WorldPrefix        string `json:"world_prefix"`
 	CampaignID         string `json:"campaign_id"`
+}
+
+// httpRouteRegistrar matches SemEngine's single-method gateway registration
+// seam (service/service_manager_http.go), since graph-gateway does not
+// implement OpenAPISpec.
+type httpRouteRegistrar interface {
+	RegisterHTTPHandlers(prefix string, mux *http.ServeMux)
+}
+
+type readSurfaceHandle struct {
+	manager       componentStopper
+	configManager componentStopper
+	server        diagnosticServer
+	serveErrors   <-chan error
 }
 
 func main() {
@@ -80,22 +96,18 @@ func run(ctx context.Context, opts options) (runErr error) {
 	}
 
 	engineLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	freshNATS, err := natsclient.NewSharedTestClient(
-		natsclient.WithJetStream(),
-		natsclient.WithNATSVersion("2.14.4"),
-		natsclient.WithFileStorage(),
-	)
+	natsURL, stopNATS, err := startFreshNATS(ctx)
 	if err != nil {
 		return fmt.Errorf("start fresh NATS broker: %w", err)
 	}
-	defer freshNATS.Terminate() //nolint:errcheck
+	defer stopNATS()
 
 	cfg, packageRoot, err := loadConfig(opts.configPath, opts.worldPath, engineLogger)
 	if err != nil {
 		return fmt.Errorf("load Bellweather binding: %w", err)
 	}
 	defer packageRoot.Close() //nolint:errcheck
-	cfg.NATSURL = freshNATS.URL
+	cfg.NATSURL = natsURL
 	cfg.WorldNS = fmt.Sprintf("%s-%d", cfg.WorldNS, time.Now().UTC().UnixNano())
 	cfg.Socket.Addr = opts.playerAddr
 
@@ -123,28 +135,18 @@ func run(ctx context.Context, opts options) (runErr error) {
 		return fmt.Errorf("start engine: %w", err)
 	}
 
-	queryClient, err := natsclient.NewClient(freshNATS.URL,
-		natsclient.WithName("bellweather-surface-query"), natsclient.WithLogger(engineLogger))
+	surfaceClient, closeSurfaceClient, err := connectSurfaceClient(runtimeCtx, natsURL, engineLogger)
 	if err != nil {
-		return fmt.Errorf("build query client: %w", err)
+		return err
 	}
-	if err := queryClient.Connect(runtimeCtx); err != nil {
-		return fmt.Errorf("connect query client: %w", err)
-	}
-	defer closeClient(queryClient)
+	defer closeSurfaceClient()
 
-	readSurface, err := startReadSurface(runtimeCtx, queryClient, cfg.Org, cfg.WorldNS,
+	surface, err := startReadSurface(runtimeCtx, surfaceClient, cfg.Org, cfg.WorldNS,
 		opts.graphAddr, engineLogger)
 	if err != nil {
 		return err
 	}
-	defer stopReadSurface(readSurface)
-
-	seObserverClient, closeObserver, err := connectObserverClient(runtimeCtx, freshNATS.URL, engineLogger)
-	if err != nil {
-		return err
-	}
-	defer closeObserver()
+	defer stopReadSurface(surface)
 
 	platform := resolvedPlatform(cfg.Platform)
 	worldPrefix := strings.Join([]string{cfg.Org, platform, cfg.WorldNS}, ".")
@@ -156,10 +158,10 @@ func run(ctx context.Context, opts options) (runErr error) {
 	}
 	graphqlURL := "http://" + opts.graphAddr + "/graphql"
 	if err := awaitGraphQL(runtimeCtx, graphqlURL, locationPrefix, locationID); err != nil {
-		return fmt.Errorf("beta.160 GraphQL readiness: %w", err)
+		return fmt.Errorf("SemEngine GraphQL readiness: %w", err)
 	}
 
-	observer, err := newProductionObserver(seObserverClient, engine)
+	observer, err := newProductionObserver(surfaceClient, engine)
 	if err != nil {
 		return fmt.Errorf("open authoritative observer: %w", err)
 	}
@@ -188,6 +190,8 @@ func run(ctx context.Context, opts options) (runErr error) {
 	select {
 	case <-ctx.Done():
 		return nil
+	case err := <-surface.serveErrors:
+		return err
 	case err := <-diagnosticErrors:
 		return err
 	case <-runtimeCtx.Done():
@@ -196,6 +200,37 @@ func run(ctx context.Context, opts options) (runErr error) {
 		}
 		return context.Cause(runtimeCtx)
 	}
+}
+
+func startFreshNATS(ctx context.Context) (string, func(), error) {
+	ctr, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        natsImage,
+			ExposedPorts: []string{"4222/tcp"},
+			Cmd:          []string{"-js"},
+			WaitingFor:   wait.ForListeningPort("4222/tcp").WithStartupTimeout(30 * time.Second),
+		},
+		Started: true,
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("start %s container: %w", natsImage, err)
+	}
+	host, err := ctr.Host(ctx)
+	if err != nil {
+		_ = ctr.Terminate(context.Background())
+		return "", nil, fmt.Errorf("read NATS container host: %w", err)
+	}
+	port, err := ctr.MappedPort(ctx, "4222/tcp")
+	if err != nil {
+		_ = ctr.Terminate(context.Background())
+		return "", nil, fmt.Errorf("read NATS container port: %w", err)
+	}
+	cleanup := func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = ctr.Terminate(stopCtx)
+	}
+	return fmt.Sprintf("nats://%s:%s", host, port.Port()), cleanup, nil
 }
 
 func buildReadyManifest(opts options, socketPath, graphqlURL, worldPrefix, campaignID string) manifest {
@@ -262,7 +297,7 @@ func loadConfig(configPath, worldPath string, logger *slog.Logger) (boot.Config,
 }
 
 func startReadSurface(ctx context.Context, client *natsclient.Client,
-	org, worldNS, graphAddr string, logger *slog.Logger) (*service.ComponentManager, error) {
+	org, worldNS, graphAddr string, logger *slog.Logger) (*readSurfaceHandle, error) {
 	queryCfg := graphquery.DefaultConfig()
 	queryRaw, err := json.Marshal(queryCfg)
 	if err != nil {
@@ -270,12 +305,11 @@ func startReadSurface(ctx context.Context, client *natsclient.Client,
 	}
 
 	gatewayCfg := graphgateway.DefaultConfig()
-	gatewayCfg.StandaloneServer, gatewayCfg.BindAddress = true, graphAddr
 	gatewayRaw, err := json.Marshal(gatewayCfg)
 	if err != nil {
 		return nil, fmt.Errorf("encode graph-gateway: %w", err)
 	}
-	componentRegistry := component.NewRegistry(component.WithLogger(logger))
+	componentRegistry := component.NewRegistry()
 	if err := graphquery.Register(componentRegistry); err != nil {
 		return nil, fmt.Errorf("register graph-query: %w", err)
 	}
@@ -294,37 +328,107 @@ func startReadSurface(ctx context.Context, client *natsclient.Client,
 	if err != nil {
 		return nil, fmt.Errorf("build read-surface config manager: %w", err)
 	}
-	constructed, err := service.NewComponentManager(json.RawMessage(`{"watch_config":false}`), &service.Dependencies{
+	if err := configManager.Start(ctx); err != nil {
+		return nil, fmt.Errorf("start read-surface config manager: %w", err)
+	}
+	stopConfigManager := func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = configManager.Stop(stopCtx)
+	}
+
+	platformCfg := configManager.GetConfig().Get().Platform
+	constructed, err := service.NewComponentManager(nil, &service.Dependencies{
 		NATSClient: client, Logger: logger,
-		Platform: types.PlatformMeta{Org: org, Platform: "semmachina-surface-" + worldNS},
+		Platform: types.PlatformMeta{Org: platformCfg.Org, Platform: platformCfg.ID},
 		Manager:  configManager, ComponentRegistry: componentRegistry,
 	})
 	if err != nil {
+		stopConfigManager()
 		return nil, fmt.Errorf("build read-surface component manager: %w", err)
 	}
 	manager, ok := constructed.(*service.ComponentManager)
 	if !ok {
+		stopConfigManager()
 		return nil, fmt.Errorf("read-surface constructor returned %T", constructed)
 	}
-	if len(manager.GetManagedComponents()) != 2 {
+	if len(manager.GetComponentStatus()) != 2 {
+		stopConfigManager()
 		return nil, fmt.Errorf("read-surface manager did not admit both configured components")
 	}
+
+	services := service.NewServiceManager(service.NewServiceRegistry())
+	if err := services.RegisterInstance("component-manager", manager); err != nil {
+		stopConfigManager()
+		return nil, fmt.Errorf("register read-surface component manager: %w", err)
+	}
+	mux, err := mountSingleGatewayHandler(services)
+	if err != nil {
+		stopConfigManager()
+		return nil, err
+	}
+
 	if err := manager.Start(ctx); err != nil {
-		_ = manager.Stop(5 * time.Second)
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = manager.Stop(stopCtx)
+		cancel()
+		stopConfigManager()
 		return nil, fmt.Errorf("start read-surface component manager: %w", err)
 	}
-	return manager, nil
+
+	listener, err := net.Listen("tcp", graphAddr)
+	if err != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = manager.Stop(stopCtx)
+		cancel()
+		stopConfigManager()
+		return nil, fmt.Errorf("bind GraphQL endpoint: %w", err)
+	}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	serveErrors := make(chan error, 1)
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErrors <- fmt.Errorf("GraphQL server stopped: %w", err)
+		}
+	}()
+	return &readSurfaceHandle{
+		manager:       manager,
+		configManager: configManager,
+		server:        server,
+		serveErrors:   serveErrors,
+	}, nil
+}
+
+func mountSingleGatewayHandler(services *service.Manager) (*http.ServeMux, error) {
+	registrars := service.ComponentsImplementing[httpRouteRegistrar](services)
+	if len(registrars) != 1 {
+		return nil, fmt.Errorf("read-surface manager admitted %d HTTP route registrars, want 1", len(registrars))
+	}
+	mux := http.NewServeMux()
+	registrars[0].RegisterHTTPHandlers("", mux)
+	return mux, nil
 }
 
 func componentConfig(name string, kind types.ComponentType, raw json.RawMessage) types.ComponentConfig {
 	return types.ComponentConfig{Type: kind, Name: name, Enabled: true, Config: raw}
 }
 
-type componentStopper interface{ Stop(time.Duration) error }
+type componentStopper interface{ Stop(context.Context) error }
 
-func stopReadSurface(manager componentStopper) {
-	if manager != nil {
-		_ = manager.Stop(5 * time.Second)
+func stopReadSurface(handle *readSurfaceHandle) {
+	if handle == nil {
+		return
+	}
+	if handle.server != nil {
+		shutdownDiagnostic(handle.server, 5*time.Second)
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if handle.manager != nil {
+		_ = handle.manager.Stop(stopCtx)
+	}
+	if handle.configManager != nil {
+		_ = handle.configManager.Stop(stopCtx)
 	}
 }
 
@@ -379,19 +483,13 @@ func resolvedPlatform(platform string) string {
 	return platform
 }
 
-func closeClient(client *natsclient.Client) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = client.Close(ctx)
-}
-
-func connectObserverClient(ctx context.Context, url string, logger *slog.Logger) (*senats.Client, func(), error) {
-	client, err := senats.NewClient(url, senats.WithName("bellweather-surface-observer"), senats.WithLogger(logger))
+func connectSurfaceClient(ctx context.Context, url string, logger *slog.Logger) (*natsclient.Client, func(), error) {
+	client, err := natsclient.NewClient(url, natsclient.WithName("bellweather-surface"), natsclient.WithLogger(logger))
 	if err != nil {
-		return nil, nil, fmt.Errorf("build SemEngine observer client: %w", err)
+		return nil, nil, fmt.Errorf("build SemEngine surface client: %w", err)
 	}
 	if err := client.Connect(ctx); err != nil {
-		return nil, nil, fmt.Errorf("connect SemEngine observer client: %w", err)
+		return nil, nil, fmt.Errorf("connect SemEngine surface client: %w", err)
 	}
 	closeFn := func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -32,10 +32,14 @@ func awaitGraphQL(ctx context.Context, endpoint, prefix, locationID string) erro
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-deadline.C:
-			return fmt.Errorf("real entity and relationship probes did not pass: %w", last)
+			return fmt.Errorf("real entity and pathSearch probes did not pass: %w", last)
 		case <-ticker.C:
 		}
 	}
+}
+
+type graphqlExtensions struct {
+	DamagedEntities int `json:"damagedEntities"`
 }
 
 func probeGraphQL(ctx context.Context, endpoint, prefix, locationID string) error {
@@ -55,6 +59,7 @@ func probeGraphQL(ctx context.Context, endpoint, prefix, locationID string) erro
 			Errors []struct {
 				Message string `json:"message"`
 			} `json:"errors"`
+			Extensions *graphqlExtensions `json:"extensions"`
 		}
 		if err := postGraphQL(ctx, endpoint,
 			`query($prefix:String!,$cursor:String){entitiesByPrefix(prefix:$prefix,limit:999,cursor:$cursor){entities{id} next_cursor}}`,
@@ -63,6 +68,9 @@ func probeGraphQL(ctx context.Context, endpoint, prefix, locationID string) erro
 		}
 		if len(prefixResponse.Errors) != 0 {
 			return errors.New("entitiesByPrefix returned a GraphQL error")
+		}
+		if prefixResponse.Extensions != nil && prefixResponse.Extensions.DamagedEntities > 0 {
+			return errors.New("entitiesByPrefix reported damaged entities")
 		}
 		for _, entity := range prefixResponse.Data.Page.Entities {
 			if entity.ID == locationID {
@@ -83,41 +91,72 @@ func probeGraphQL(ctx context.Context, endpoint, prefix, locationID string) erro
 		return errors.New("known Bellweather location is absent")
 	}
 
-	var relationshipResponse struct {
+	var pathResponse struct {
 		Data struct {
-			Relationships json.RawMessage `json:"relationships"`
+			PathSearch json.RawMessage `json:"pathSearch"`
 		} `json:"data"`
 		Errors []struct {
 			Message string `json:"message"`
 		} `json:"errors"`
+		Extensions *graphqlExtensions `json:"extensions"`
 	}
 	if err := postGraphQL(ctx, endpoint,
-		`query($entityId:String!,$direction:String!){relationships(entityId:$entityId,direction:$direction){from to predicate}}`,
-		map[string]any{"entityId": locationID, "direction": "outgoing"}, &relationshipResponse); err != nil {
+		`query($startEntity:String!){pathSearch(startEntity:$startEntity,direction:"outgoing",maxDepth:1,maxNodes:500){entities{id depth} paths{from predicate to} truncated}}`,
+		map[string]any{"startEntity": locationID}, &pathResponse); err != nil {
 		return err
 	}
-	if len(relationshipResponse.Errors) != 0 {
-		return errors.New("relationships returned a GraphQL error")
+	if len(pathResponse.Errors) != 0 {
+		return errors.New("pathSearch returned a GraphQL error")
 	}
-	if len(relationshipResponse.Data.Relationships) == 0 || bytes.Equal(bytes.TrimSpace(relationshipResponse.Data.Relationships), []byte("null")) {
-		return errors.New("relationships result is absent")
+	if pathResponse.Extensions != nil && pathResponse.Extensions.DamagedEntities > 0 {
+		return errors.New("pathSearch reported damaged entities")
 	}
-	var relationships []map[string]json.RawMessage
-	if err := json.Unmarshal(relationshipResponse.Data.Relationships, &relationships); err != nil {
-		return errors.New("relationships result is not an array")
+	return validatePathSearchProbe(pathResponse.Data.PathSearch, locationID)
+}
+
+func validatePathSearchProbe(raw json.RawMessage, locationID string) error {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return errors.New("pathSearch result is absent")
 	}
-	for _, candidate := range relationships {
+	var result struct {
+		Entities []struct {
+			ID    string `json:"id"`
+			Depth int    `json:"depth"`
+		} `json:"entities"`
+		Paths     [][]map[string]json.RawMessage `json:"paths"`
+		Truncated *bool                          `json:"truncated"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return errors.New("pathSearch result is malformed")
+	}
+	if result.Truncated == nil {
+		return errors.New("pathSearch truncated field is absent")
+	}
+	if *result.Truncated {
+		return errors.New("pathSearch result was truncated")
+	}
+	if len(result.Entities) == 0 || result.Entities[0].ID != locationID || result.Entities[0].Depth != 0 {
+		return errors.New("pathSearch start entity is missing or mismatched")
+	}
+	if len(result.Paths) != len(result.Entities) || len(result.Paths[0]) != 0 {
+		return errors.New("pathSearch paths do not align with entities")
+	}
+	for idx := 1; idx < len(result.Entities); idx++ {
+		if result.Entities[idx].Depth != 1 || len(result.Paths[idx]) != 1 {
+			return errors.New("pathSearch depth-1 path is malformed")
+		}
+		edge := result.Paths[idx][0]
 		for _, retired := range []string{"from_entity_id", "to_entity_id", "edge_type"} {
-			if _, present := candidate[retired]; present {
-				return errors.New("relationships result contains a retired beta.159 member")
+			if _, present := edge[retired]; present {
+				return errors.New("pathSearch edge contains a retired beta.159 member")
 			}
 		}
-		corrected, correctedPresent, err := readRelationshipRepresentation(candidate, [3]string{"from", "to", "predicate"})
+		normalized, ok, err := readRelationshipRepresentation(edge, [3]string{"from", "to", "predicate"})
 		if err != nil {
 			return err
 		}
-		if !correctedPresent || corrected.From == "" {
-			return errors.New("relationships result contains no canonical representation")
+		if !ok || normalized.From != locationID || normalized.To != result.Entities[idx].ID {
+			return errors.New("pathSearch edge does not match start and neighbor")
 		}
 	}
 	return nil
@@ -126,6 +165,9 @@ func probeGraphQL(ctx context.Context, endpoint, prefix, locationID string) erro
 type normalizedRelationship struct{ From, To, Predicate string }
 
 func readRelationshipRepresentation(candidate map[string]json.RawMessage, keys [3]string) (normalizedRelationship, bool, error) {
+	if len(candidate) != len(keys) {
+		return normalizedRelationship{}, true, errors.New("pathSearch edge contains unexpected members")
+	}
 	present := false
 	for _, key := range keys {
 		if _, ok := candidate[key]; ok {
@@ -139,7 +181,7 @@ func readRelationshipRepresentation(candidate map[string]json.RawMessage, keys [
 	for index, key := range keys {
 		raw, ok := candidate[key]
 		if !ok || json.Unmarshal(raw, &values[index]) != nil || strings.TrimSpace(values[index]) == "" {
-			return normalizedRelationship{}, true, errors.New("relationships result contains an incomplete member")
+			return normalizedRelationship{}, true, errors.New("pathSearch edge contains an incomplete member")
 		}
 	}
 	return normalizedRelationship{From: values[0], To: values[1], Predicate: values[2]}, true, nil

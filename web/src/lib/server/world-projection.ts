@@ -1,4 +1,5 @@
 import {
+	isCanonicalEntityId,
 	isCanonicalPredicate,
 	isLocationEntityId,
 	isScopedEntityId,
@@ -11,7 +12,8 @@ import {
 } from './projection-principal';
 
 export const MAX_GRAPHQL_RESPONSE_BYTES = 1_048_576;
-export const MAX_RELATIONSHIPS_PER_PLACE = 999;
+export const MAX_PATH_SEARCH_NODES = 500;
+export const MAX_NEIGHBORS_PER_PLACE = MAX_PATH_SEARCH_NODES - 1;
 export const DEFAULT_PROJECTION_DEADLINE_MS = 5000;
 const MAX_TRIPLES_PER_ENTITY = 2048;
 const LOCATION_KIND = 'world.entity.kind';
@@ -20,23 +22,65 @@ const LATITUDE = 'geo.location.latitude';
 const LONGITUDE = 'geo.location.longitude';
 const CONNECTS_TO = 'location.relation.connects-to';
 
+// Authoritative entity-valued predicate sets matching internal/vocabulary/world.go
+// (referenceObjectKinds / IsEntityReference) and runtime pointers in predicates.go.
+export const KNOWN_LOCATION_REFERENCE_PREDICATES: ReadonlySet<string> = new Set([
+	'world.location.current',
+	'scene.location.current',
+	'location.relation.connects-to'
+]);
+
+export const KNOWN_WORLD_REFERENCE_PREDICATES: ReadonlySet<string> = new Set([
+	'player.character.current',
+	'player.turn.current',
+	'player.turn.resolved',
+	'turn.action.player',
+	'turn.action.scene',
+	'world.relation.allied-with',
+	'world.relation.hostile-to',
+	'world.relation.knows',
+	'world.relation.carries',
+	'world.relation.owes-debt',
+	'case.solution.culprit',
+	'case.solution.method',
+	'case.solution.motive',
+	'case.member.suspect',
+	'case.member.evidence',
+	'case.member.timeline',
+	'case.member.victim',
+	'belief.actor.holder',
+	'evidence.reveal.target',
+	'belief.evidence.target',
+	'knowledge.actor.holder',
+	'knowledge.evidence.target',
+	'revelation.evidence.target',
+	'revelation.actor.holder',
+	'revelation.source.actor',
+	'companion.bond.player',
+	'companion.bond.character'
+]);
+
 export const LOCATIONS_QUERY = `query SemMachinaLocations($prefix: String!, $limit: Int!, $cursor: String) {
   entitiesByPrefix(prefix: $prefix, limit: $limit, cursor: $cursor) {
     entities {
       id
-      triples { subject predicate object datatype }
+      triples { subject predicate object }
     }
     next_cursor
   }
 }`;
 
-export const RELATIONSHIPS_QUERY = `query SemMachinaRelationships($entityId: String!, $direction: String!) {
-  relationships(entityId: $entityId, direction: $direction) { from to predicate }
+export const PATH_SEARCH_QUERY = `query SemMachinaLocationPaths($startEntity: String!, $direction: String!, $maxDepth: Int!, $maxNodes: Int!) {
+  pathSearch(startEntity: $startEntity, direction: $direction, maxDepth: $maxDepth, maxNodes: $maxNodes) {
+    entities { id depth }
+    paths { from predicate to }
+    truncated
+  }
 }`;
 
 export const ENTITY_QUERY = `query SemMachinaEntity($id: String!) {
   entity(id: $id) {
-    entity { id triples { subject predicate object datatype } }
+    entity { id triples { subject predicate object } }
     kvRevision
   }
 }`;
@@ -86,7 +130,6 @@ interface RawTriple {
 	readonly subject: string;
 	readonly predicate: string;
 	readonly object: string | number | boolean;
-	readonly datatype?: string;
 }
 
 interface ParsedLocation {
@@ -96,7 +139,7 @@ interface ParsedLocation {
 	readonly authoredConnections: readonly string[];
 }
 
-interface Relationship {
+interface PathEdge {
 	readonly from: string;
 	readonly to: string;
 	readonly predicate: string;
@@ -110,56 +153,55 @@ function record(value: unknown): JsonRecord | undefined {
 		: undefined;
 }
 
-function validateDatatypeObject(
+export type TripleObjectValidationResult = 'ok' | 'malformed' | 'out_of_scope';
+
+export function validateDeclaredTripleObject(
+	predicate: string,
 	object: unknown,
-	datatype: unknown,
 	scope: DeploymentScope
-): object is string | number | boolean {
-	if (datatype === '@id') {
-		if (typeof object !== 'string' || !isScopedEntityId(object, scope.basePrefix)) {
-			throw new ProjectionError('scope_violation');
-		}
-		return true;
+): TripleObjectValidationResult {
+	if (KNOWN_LOCATION_REFERENCE_PREDICATES.has(predicate)) {
+		if (typeof object !== 'string' || !isCanonicalEntityId(object)) return 'malformed';
+		return isLocationEntityId(object, scope.locationPrefix) ? 'ok' : 'out_of_scope';
 	}
-	if (datatype === 'xsd:string') return typeof object === 'string';
-	if (datatype === undefined && typeof object === 'string') return true;
-	if (datatype !== undefined && datatype !== '') return false;
-	return typeof object === 'boolean' || (typeof object === 'number' && Number.isFinite(object));
+	if (KNOWN_WORLD_REFERENCE_PREDICATES.has(predicate)) {
+		if (typeof object !== 'string' || !isCanonicalEntityId(object)) return 'malformed';
+		return isScopedEntityId(object, scope.basePrefix) ? 'ok' : 'out_of_scope';
+	}
+	if (
+		typeof object === 'string' ||
+		typeof object === 'boolean' ||
+		(typeof object === 'number' && Number.isFinite(object))
+	) {
+		return 'ok';
+	}
+	return 'malformed';
 }
 
 function parseRawTriple(value: unknown, entityId: string, scope: DeploymentScope): RawTriple {
 	const candidate = record(value);
-	if (candidate === undefined) throw new ProjectionError('invalid_upstream');
-	const { subject, predicate, object, datatype } = candidate;
+	if (
+		candidate === undefined ||
+		Object.keys(candidate).length !== 3 ||
+		!Object.hasOwn(candidate, 'subject') ||
+		!Object.hasOwn(candidate, 'predicate') ||
+		!Object.hasOwn(candidate, 'object')
+	) {
+		throw new ProjectionError('invalid_upstream');
+	}
+	const { subject, predicate, object } = candidate;
 	if (
 		typeof subject !== 'string' ||
 		subject !== entityId ||
 		typeof predicate !== 'string' ||
-		!isCanonicalPredicate(predicate) ||
-		(datatype !== undefined && typeof datatype !== 'string') ||
-		!validateDatatypeObject(object, datatype, scope)
+		!isCanonicalPredicate(predicate)
 	) {
 		throw new ProjectionError('invalid_upstream');
 	}
-	if ('source' in candidate && typeof candidate.source !== 'string') {
-		throw new ProjectionError('invalid_upstream');
-	}
-	if ('timestamp' in candidate && typeof candidate.timestamp !== 'string') {
-		throw new ProjectionError('invalid_upstream');
-	}
-	if (
-		'confidence' in candidate &&
-		(typeof candidate.confidence !== 'number' ||
-			!Number.isFinite(candidate.confidence) ||
-			candidate.confidence < 0 ||
-			candidate.confidence > 1)
-	) {
-		throw new ProjectionError('invalid_upstream');
-	}
-	if ('context' in candidate && typeof candidate.context !== 'string') {
-		throw new ProjectionError('invalid_upstream');
-	}
-	return { subject, predicate, object, ...(datatype === undefined ? {} : { datatype }) };
+	const verdict = validateDeclaredTripleObject(predicate, object, scope);
+	if (verdict === 'out_of_scope') throw new ProjectionError('scope_violation');
+	if (verdict === 'malformed') throw new ProjectionError('invalid_upstream');
+	return { subject, predicate, object: object as string | number | boolean };
 }
 
 function parseRawEntity(
@@ -202,15 +244,10 @@ function parseLocation(value: unknown, scope: DeploymentScope): ParsedLocation {
 	}
 	const kind = oneTriple(entity.triples, LOCATION_KIND);
 	const name = oneTriple(entity.triples, LOCATION_NAME);
-	if (kind.object !== 'location' || kind.datatype !== 'xsd:string') {
+	if (kind.object !== 'location') {
 		throw new ProjectionError('invalid_upstream');
 	}
-	if (
-		typeof name.object !== 'string' ||
-		name.object.length === 0 ||
-		name.object.length > 512 ||
-		name.datatype !== 'xsd:string'
-	) {
+	if (typeof name.object !== 'string' || name.object.length === 0 || name.object.length > 512) {
 		throw new ProjectionError('invalid_upstream');
 	}
 
@@ -224,8 +261,6 @@ function parseLocation(value: unknown, scope: DeploymentScope): ParsedLocation {
 		const latitude = latitudeFacts[0].object;
 		const longitude = longitudeFacts[0].object;
 		if (
-			(latitudeFacts[0].datatype !== undefined && latitudeFacts[0].datatype !== '') ||
-			(longitudeFacts[0].datatype !== undefined && longitudeFacts[0].datatype !== '') ||
 			typeof latitude !== 'number' ||
 			!Number.isFinite(latitude) ||
 			latitude < -90 ||
@@ -244,7 +279,6 @@ function parseLocation(value: unknown, scope: DeploymentScope): ParsedLocation {
 	for (const triple of entity.triples.filter((candidate) => candidate.predicate === CONNECTS_TO)) {
 		if (
 			typeof triple.object !== 'string' ||
-			triple.datatype !== '@id' ||
 			!isLocationEntityId(triple.object, scope.locationPrefix) ||
 			authoredConnections.includes(triple.object)
 		) {
@@ -260,40 +294,30 @@ function parseLocation(value: unknown, scope: DeploymentScope): ParsedLocation {
 	});
 }
 
-function readRepresentation(
-	candidate: JsonRecord,
-	keys: readonly [string, string, string]
-): Relationship | undefined {
-	const values = keys.map((key) => candidate[key]);
-	if (values.every((value) => value === undefined)) return undefined;
-	if (!values.every((value) => typeof value === 'string')) {
-		throw new ProjectionError('invalid_upstream');
-	}
-	return { from: values[0] as string, to: values[1] as string, predicate: values[2] as string };
-}
-
-function parseRelationship(value: unknown, scope: DeploymentScope): Relationship {
+function parseEdge(value: unknown, scope: DeploymentScope): PathEdge {
 	const candidate = record(value);
-	if (candidate === undefined) throw new ProjectionError('invalid_upstream');
 	if (
+		candidate === undefined ||
 		Object.keys(candidate).length !== 3 ||
-		!['from', 'to', 'predicate'].every((key) => Object.hasOwn(candidate, key))
+		!Object.hasOwn(candidate, 'from') ||
+		!Object.hasOwn(candidate, 'to') ||
+		!Object.hasOwn(candidate, 'predicate') ||
+		typeof candidate.from !== 'string' ||
+		typeof candidate.to !== 'string' ||
+		typeof candidate.predicate !== 'string'
 	) {
 		throw new ProjectionError('invalid_upstream');
 	}
-	const corrected = readRepresentation(candidate, ['from', 'to', 'predicate']);
-	if (corrected === undefined) throw new ProjectionError('invalid_upstream');
-	const relationship = corrected;
 	if (
-		!isScopedEntityId(relationship.from, scope.basePrefix) ||
-		!isScopedEntityId(relationship.to, scope.basePrefix)
+		!isScopedEntityId(candidate.from, scope.basePrefix) ||
+		!isScopedEntityId(candidate.to, scope.basePrefix)
 	) {
 		throw new ProjectionError('scope_violation');
 	}
-	if (!isCanonicalPredicate(relationship.predicate)) {
+	if (!isCanonicalPredicate(candidate.predicate)) {
 		throw new ProjectionError('invalid_upstream');
 	}
-	return relationship;
+	return { from: candidate.from, to: candidate.to, predicate: candidate.predicate };
 }
 
 function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -364,6 +388,18 @@ function extractGraphQLField(document: unknown, field: string): unknown {
 		}
 		throw new ProjectionError('invalid_upstream');
 	}
+	if ('extensions' in root && root.extensions !== undefined) {
+		const extensions = record(root.extensions);
+		if (extensions === undefined) throw new ProjectionError('invalid_upstream');
+		if (
+			'damagedEntities' in extensions &&
+			(typeof extensions.damagedEntities !== 'number' ||
+				!Number.isInteger(extensions.damagedEntities) ||
+				extensions.damagedEntities !== 0)
+		) {
+			throw new ProjectionError('invalid_upstream');
+		}
+	}
 	const data = record(root.data);
 	if (data === undefined || !(field in data)) throw new ProjectionError('invalid_upstream');
 	return data[field];
@@ -421,37 +457,90 @@ export function createWorldProjectionAdapter(
 	const query = createGraphQLClient(config, fetcher);
 	const scope = config.scope;
 
-	async function queryRelationships(
+	async function queryPathSearch(
 		location: ParsedLocation,
 		knownIds: ReadonlySet<string>,
 		signal: AbortSignal
 	) {
 		const raw = await query(
-			RELATIONSHIPS_QUERY,
-			{ entityId: location.id, direction: 'outgoing' },
-			'relationships',
+			PATH_SEARCH_QUERY,
+			{
+				startEntity: location.id,
+				direction: 'outgoing',
+				maxDepth: 1,
+				maxNodes: MAX_PATH_SEARCH_NODES
+			},
+			'pathSearch',
 			signal
 		);
-		if (!Array.isArray(raw)) throw new ProjectionError('invalid_upstream');
-		if (raw.length > MAX_RELATIONSHIPS_PER_PLACE) {
+		const result = record(raw);
+		if (
+			result === undefined ||
+			Object.keys(result).length !== 3 ||
+			!Object.hasOwn(result, 'entities') ||
+			!Object.hasOwn(result, 'paths') ||
+			!Object.hasOwn(result, 'truncated') ||
+			!Array.isArray(result.entities) ||
+			!Array.isArray(result.paths) ||
+			typeof result.truncated !== 'boolean'
+		) {
+			throw new ProjectionError('invalid_upstream');
+		}
+		if (result.truncated) throw new ProjectionError('projection_capacity_exceeded');
+		if (result.entities.length > MAX_PATH_SEARCH_NODES) {
 			throw new ProjectionError('projection_capacity_exceeded');
 		}
-		const relationships = raw.map((value) => parseRelationship(value, scope));
+		if (result.entities.length === 0 || result.paths.length !== result.entities.length) {
+			throw new ProjectionError('invalid_upstream');
+		}
+		const start = record(result.entities[0]);
+		if (
+			start === undefined ||
+			Object.keys(start).length !== 2 ||
+			start.id !== location.id ||
+			start.depth !== 0 ||
+			!Array.isArray(result.paths[0]) ||
+			result.paths[0].length !== 0
+		) {
+			throw new ProjectionError('invalid_upstream');
+		}
+
 		const connections = new Set<string>();
-		for (const relationship of relationships) {
-			if (relationship.from !== location.id) throw new ProjectionError('invalid_upstream');
-			if (relationship.predicate !== CONNECTS_TO) continue;
+		const seenNeighbors = new Set<string>();
+		for (let index = 1; index < result.entities.length; index += 1) {
+			const node = record(result.entities[index]);
 			if (
-				!isLocationEntityId(relationship.from, scope.locationPrefix) ||
-				!isLocationEntityId(relationship.to, scope.locationPrefix)
+				node === undefined ||
+				Object.keys(node).length !== 2 ||
+				typeof node.id !== 'string' ||
+				node.depth !== 1
+			) {
+				throw new ProjectionError('invalid_upstream');
+			}
+			if (!isScopedEntityId(node.id, scope.basePrefix)) {
+				throw new ProjectionError('scope_violation');
+			}
+			if (seenNeighbors.has(node.id)) throw new ProjectionError('invalid_upstream');
+			seenNeighbors.add(node.id);
+
+			const path = result.paths[index];
+			if (!Array.isArray(path) || path.length !== 1) {
+				throw new ProjectionError('invalid_upstream');
+			}
+			const edge = parseEdge(path[0], scope);
+			if (edge.from !== location.id || edge.to !== node.id) {
+				throw new ProjectionError('invalid_upstream');
+			}
+			if (edge.predicate !== CONNECTS_TO) continue;
+			if (
+				!isLocationEntityId(edge.from, scope.locationPrefix) ||
+				!isLocationEntityId(edge.to, scope.locationPrefix)
 			) {
 				throw new ProjectionError('scope_violation');
 			}
-			if (!knownIds.has(relationship.to)) throw new ProjectionError('dangling_relationship');
-			if (connections.has(relationship.to)) {
-				throw new ProjectionError('invalid_upstream');
-			}
-			connections.add(relationship.to);
+			if (!knownIds.has(edge.to)) throw new ProjectionError('dangling_relationship');
+			if (connections.has(edge.to)) throw new ProjectionError('invalid_upstream');
+			connections.add(edge.to);
 		}
 		const projected = [...connections].sort();
 		if (
@@ -485,13 +574,13 @@ export function createWorldProjectionAdapter(
 				throw new ProjectionError('invalid_clock');
 			}
 			entity = parseRawEntity(exact.entity, scope, clock.entityId);
-		} catch {
+		} catch (error) {
+			if (error instanceof ProjectionError && error.code === 'scope_violation') throw error;
 			throw new ProjectionError('invalid_clock');
 		}
 		const facts = entity.triples.filter((triple) => triple.predicate === clock.predicate);
 		if (
 			facts.length !== 1 ||
-			(facts[0].datatype !== undefined && facts[0].datatype !== '') ||
 			typeof facts[0].object !== 'number' ||
 			!Number.isFinite(facts[0].object)
 		) {
@@ -573,7 +662,7 @@ export function createWorldProjectionAdapter(
 				}
 				const places: PlaceProjection[] = [];
 				for (const location of locations) {
-					const connections = await queryRelationships(location, knownIds, controller.signal);
+					const connections = await queryPathSearch(location, knownIds, controller.signal);
 					places.push(
 						Object.freeze({
 							id: location.id,

@@ -97,38 +97,39 @@ describe('projectClockFact', () => {
 		}
 	});
 
+	// spec: campaign-clock-projection / Clock projection has configured and not-configured states
 	it('counts matching facts before applying clock-specific value validation', () => {
 		expect(
 			projectClockFact(configured, scope, {
 				id: entityId,
 				triples: [
 					{ subject: entityId, predicate, object: 317 },
-					{ subject: entityId, predicate, object: 'late', datatype: 'xsd:string' }
+					{ subject: entityId, predicate, object: 'late' }
 				]
 			})
 		).toEqual(failure('clock_ambiguous'));
 	});
 
-	it('allows generic typed and untyped facts to coexist with one clock fact', () => {
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('allows valid three-key literal, known-reference, and unknown triples beside one clock fact', () => {
 		expect(
 			projectClockFact(configured, scope, {
 				id: entityId,
 				triples: [
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.name',
-						object: 'Village clock',
-						datatype: 'xsd:string',
-						source: 'author',
-						timestamp: '2026-08-03T12:00:00Z',
-						confidence: 0.75,
-						context: 'campaign'
+						predicate: 'world.entity.name',
+						object: 'other.semmachina.foreign.world.location.fake'
 					},
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.owner',
-						object: `${scope.basePrefix}.engine.campaign.owner`,
-						datatype: '@id'
+						predicate: 'world.location.current',
+						object: `${scope.locationPrefix}.green`
+					},
+					{
+						subject: entityId,
+						predicate: 'case.solution.method',
+						object: `${scope.basePrefix}.world.item.poison`
 					},
 					{ subject: entityId, predicate: 'campaign.clock.running', object: true },
 					{ subject: entityId, predicate: 'campaign.clock.previous', object: 316 },
@@ -179,14 +180,14 @@ describe('projectClockFact', () => {
 		expect(projectClockFact(configured, scope, raw)).toEqual(failure('clock_malformed'));
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
-		['source', 1],
-		['timestamp', false],
-		['context', {}],
-		['confidence', -0.01],
-		['confidence', 1.01],
-		['confidence', Number.NaN]
-	])('rejects malformed unrelated metadata %s=%s', (field, value) => {
+		['datatype', 'xsd:string'],
+		['source', 'author'],
+		['timestamp', '2026-08-03T12:00:00Z'],
+		['context', 'campaign'],
+		['confidence', 0.75]
+	])('rejects extra triple key %s=%s', (field, value) => {
 		expect(
 			projectClockFact(configured, scope, {
 				id: entityId,
@@ -196,7 +197,6 @@ describe('projectClockFact', () => {
 						subject: entityId,
 						predicate: 'campaign.clock.note',
 						object: 'note',
-						datatype: 'xsd:string',
 						[field]: value
 					}
 				]
@@ -204,12 +204,13 @@ describe('projectClockFact', () => {
 		).toEqual(failure('clock_malformed'));
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
-		['unsupported datatype', { object: 1, datatype: 'xsd:double' }],
-		['string datatype with number', { object: 1, datatype: 'xsd:string' }],
-		['id datatype with boolean', { object: true, datatype: '@id' }],
-		['untyped string', { object: 'note' }],
-		['untyped nonfinite', { object: Number.NEGATIVE_INFINITY }]
+		['nonfinite number', { predicate: 'campaign.clock.note', object: Number.NEGATIVE_INFINITY }],
+		['null object', { predicate: 'campaign.clock.note', object: null }],
+		['object literal', { predicate: 'campaign.clock.note', object: { nested: true } }],
+		['non-entity location reference', { predicate: 'world.location.current', object: 'not-an-id' }],
+		['non-entity case reference', { predicate: 'case.solution.method', object: 42 }]
 	])('rejects malformed unrelated value: %s', (_name, fields) => {
 		expect(
 			projectClockFact(configured, scope, {
@@ -218,7 +219,6 @@ describe('projectClockFact', () => {
 					{ subject: entityId, predicate, object: 317 },
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.note',
 						...fields
 					}
 				]
@@ -226,6 +226,7 @@ describe('projectClockFact', () => {
 		).toEqual(failure('clock_malformed'));
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		['configured entity', { ...configured, entityId: 'not-an-entity' }, rawClock()],
 		['returned entity', configured, rawClock(317, { id: 'not-an-entity' })],
@@ -235,7 +236,7 @@ describe('projectClockFact', () => {
 			rawClock(317, { triples: [{ subject: 'not-an-entity', predicate, object: 317 }] })
 		],
 		[
-			'@id object',
+			'known entity reference object',
 			configured,
 			{
 				id: entityId,
@@ -243,9 +244,8 @@ describe('projectClockFact', () => {
 					{ subject: entityId, predicate, object: 317 },
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.owner',
-						object: 'not-an-entity',
-						datatype: '@id'
+						predicate: 'world.location.current',
+						object: 'not-an-entity'
 					}
 				]
 			}
@@ -259,15 +259,7 @@ describe('projectClockFact', () => {
 		}
 	);
 
-	it.each([undefined, ''])('accepts an %s datatype', (datatype) => {
-		expect(
-			projectClockFact(configured, scope, {
-				id: entityId,
-				triples: [{ subject: entityId, predicate, object: 317, datatype }]
-			})
-		).toMatchObject({ ok: true, value: { value: 317 } });
-	});
-
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		[
 			'configured entity',
@@ -298,7 +290,7 @@ describe('projectClockFact', () => {
 			})
 		],
 		[
-			'@id object',
+			'out-of-world world.location.current on character clock read',
 			configured,
 			{
 				id: entityId,
@@ -306,9 +298,53 @@ describe('projectClockFact', () => {
 					{ subject: entityId, predicate, object: 317 },
 					{
 						subject: entityId,
-						predicate: 'campaign.clock.owner',
-						object: 'c360.semmachina.world10.village.campaign.owner',
-						datatype: '@id'
+						predicate: 'world.location.current',
+						object: 'c360.semmachina.world10.world.location.green'
+					}
+				]
+			}
+		],
+		[
+			'non-location entity in world.location.current',
+			configured,
+			{
+				id: entityId,
+				triples: [
+					{ subject: entityId, predicate, object: 317 },
+					{
+						subject: entityId,
+						predicate: 'world.location.current',
+						object: `${scope.basePrefix}.world.character.rowan`
+					}
+				]
+			}
+		],
+		[
+			'out-of-world case.solution.method on case clock read',
+			configured,
+			{
+				id: entityId,
+				triples: [
+					{ subject: entityId, predicate, object: 317 },
+					{
+						subject: entityId,
+						predicate: 'case.solution.method',
+						object: 'c360.semmachina.world10.world.item.poison'
+					}
+				]
+			}
+		],
+		[
+			'out-of-world case.solution.motive on case clock read',
+			configured,
+			{
+				id: entityId,
+				triples: [
+					{ subject: entityId, predicate, object: 317 },
+					{
+						subject: entityId,
+						predicate: 'case.solution.motive',
+						object: 'c360.semmachina.world10.mystery.evidence.ledger'
 					}
 				]
 			}

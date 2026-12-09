@@ -5,9 +5,10 @@ import { issueProjectionPrincipal } from './projection-principal';
 import {
 	ENTITY_QUERY,
 	LOCATIONS_QUERY,
-	RELATIONSHIPS_QUERY,
+	PATH_SEARCH_QUERY,
 	MAX_GRAPHQL_RESPONSE_BYTES,
-	MAX_RELATIONSHIPS_PER_PLACE,
+	MAX_NEIGHBORS_PER_PLACE,
+	MAX_PATH_SEARCH_NODES,
 	createWorldProjectionAdapter
 } from './world-projection';
 import { assembleWorldProjectionRoute, createWorldProjectionRoute } from './world-projection-route';
@@ -22,6 +23,7 @@ interface RawTriple {
 	predicate: string;
 	object: unknown;
 	datatype?: string;
+	source?: string;
 }
 
 const environment = {
@@ -37,8 +39,8 @@ function entity(id: string, name = 'A place') {
 	return {
 		id,
 		triples: [
-			{ subject: id, predicate: 'world.entity.kind', object: 'location', datatype: 'xsd:string' },
-			{ subject: id, predicate: 'world.entity.name', object: name, datatype: 'xsd:string' }
+			{ subject: id, predicate: 'world.entity.kind', object: 'location' },
+			{ subject: id, predicate: 'world.entity.name', object: name }
 		] as RawTriple[],
 		storage_ref: { bucket: 'must-not-leak' },
 		message_type: { domain: 'private' },
@@ -51,6 +53,18 @@ function entityPage(entities: unknown[], next_cursor?: string | null) {
 	return next_cursor === undefined || next_cursor === null
 		? { entities }
 		: { entities, next_cursor };
+}
+
+function pathSearchResult(
+	startId: string,
+	edges: ReadonlyArray<{ from: string; to: string; predicate: string }> = [],
+	truncated = false
+) {
+	return {
+		entities: [{ id: startId, depth: 0 }, ...edges.map((edge) => ({ id: edge.to, depth: 1 }))],
+		paths: [[], ...edges.map((edge) => [edge])],
+		truncated
+	};
 }
 
 function exactEntity(value: unknown, kvRevision = 1) {
@@ -232,14 +246,15 @@ describe('world projection route', () => {
 	});
 });
 
-describe('fixed beta.160 GraphQL adapter', () => {
+describe('fixed SemEngine GraphQL adapter', () => {
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
 	it('traverses every EntityPage and forwards opaque cursors', async () => {
 		const config = loadDeploymentConfig(environment);
 		const fetcher = queuedFetch([
 			jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A)], 'opaque-2') } }),
 			jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_B)]) } }),
-			jsonResponse({ data: { relationships: [] } }),
-			jsonResponse({ data: { relationships: [] } })
+			jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A) } }),
+			jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_B) } })
 		]);
 
 		await expect(
@@ -302,6 +317,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		});
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it('rejects beta.159 relationship aliases even alongside canonical fields', async () => {
 		const config = loadDeploymentConfig(environment);
 		const adapter = createWorldProjectionAdapter(
@@ -310,16 +326,26 @@ describe('fixed beta.160 GraphQL adapter', () => {
 				jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A)]) } }),
 				jsonResponse({
 					data: {
-						relationships: [
-							{
-								from: LOCATION_A,
-								to: CLOCK_ID,
-								predicate: 'world.entity.belongs-to',
-								from_entity_id: LOCATION_A,
-								to_entity_id: CLOCK_ID,
-								edge_type: 'world.entity.belongs-to'
-							}
-						]
+						pathSearch: {
+							entities: [
+								{ id: LOCATION_A, depth: 0 },
+								{ id: CLOCK_ID, depth: 1 }
+							],
+							paths: [
+								[],
+								[
+									{
+										from: LOCATION_A,
+										to: CLOCK_ID,
+										predicate: 'world.entity.belongs-to',
+										from_entity_id: LOCATION_A,
+										to_entity_id: CLOCK_ID,
+										edge_type: 'world.entity.belongs-to'
+									}
+								]
+							],
+							truncated: false
+						}
 					}
 				})
 			])
@@ -383,9 +409,10 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			)
 		).rejects.toMatchObject({ code: 'projection_capacity_exceeded' });
 	});
-	it('ignores beta.160 graph-ingest bookkeeping strings with an omitted datatype', async () => {
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('accepts identifier-shaped display names and strips unknown three-key triples', async () => {
 		const config = loadDeploymentConfig(environment);
-		const candidate = entity(LOCATION_A, 'Fete Green');
+		const candidate = entity(LOCATION_A, 'other.semmachina.foreign.world.location.fake');
 		candidate.triples.push(
 			{
 				subject: LOCATION_A,
@@ -402,22 +429,25 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			config,
 			queuedFetch([
 				jsonResponse({ data: { entitiesByPrefix: entityPage([candidate]) } }),
-				jsonResponse({ data: { relationships: [] } })
+				jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A) } })
 			])
 		);
 
 		await expect(adapter.projectWorld(issueProjectionPrincipal(config))).resolves.toEqual({
-			places: [{ id: LOCATION_A, label: 'Fete Green', connections: [] }],
+			places: [
+				{ id: LOCATION_A, label: 'other.semmachina.foreign.world.location.fake', connections: [] }
+			],
 			clock: { state: 'not_configured' }
 		});
 	});
 
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
 	it('uses only fixed documents, server-derived variables, and no browser credentials', async () => {
 		const config = loadDeploymentConfig(environment);
 		const principal = issueProjectionPrincipal(config);
 		const fetcher = queuedFetch([
 			jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A, 'Green')]) } }),
-			jsonResponse({ data: { relationships: [] } })
+			jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A) } })
 		]);
 		const adapter = createWorldProjectionAdapter(config, fetcher);
 		await adapter.projectWorld(principal);
@@ -433,8 +463,13 @@ describe('fixed beta.160 GraphQL adapter', () => {
 				}
 			},
 			{
-				query: RELATIONSHIPS_QUERY,
-				variables: { entityId: LOCATION_A, direction: 'outgoing' }
+				query: PATH_SEARCH_QUERY,
+				variables: {
+					startEntity: LOCATION_A,
+					direction: 'outgoing',
+					maxDepth: 1,
+					maxNodes: MAX_PATH_SEARCH_NODES
+				}
 			}
 		]);
 		for (const call of fetcher.mock.calls) {
@@ -485,24 +520,23 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		expect(headers.get('authorization')).toBe('Bearer server-only-proxy-token');
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it('strips raw entity state and projects exact labels, authored coordinates, and directed edges', async () => {
 		const config = loadDeploymentConfig(environment);
 		const principal = issueProjectionPrincipal(config);
 		const located = entity(LOCATION_A, 'Fete Green');
 		located.triples.push(
-			{ subject: LOCATION_A, predicate: 'geo.location.latitude', object: 51.5, datatype: '' },
-			{ subject: LOCATION_A, predicate: 'geo.location.longitude', object: -0.1, datatype: '' },
+			{ subject: LOCATION_A, predicate: 'geo.location.latitude', object: 51.5 },
+			{ subject: LOCATION_A, predicate: 'geo.location.longitude', object: -0.1 },
 			{
 				subject: LOCATION_A,
 				predicate: 'location.relation.connects-to',
-				object: LOCATION_B,
-				datatype: '@id'
+				object: LOCATION_B
 			},
 			{
 				subject: LOCATION_A,
 				predicate: 'world.entity.description',
-				object: 'must not leak',
-				datatype: 'xsd:string'
+				object: 'must not leak'
 			}
 		);
 		const fetcher = queuedFetch([
@@ -511,16 +545,16 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			}),
 			jsonResponse({
 				data: {
-					relationships: [
+					pathSearch: pathSearchResult(LOCATION_A, [
 						{
 							from: LOCATION_A,
 							to: LOCATION_B,
 							predicate: 'location.relation.connects-to'
 						}
-					]
+					])
 				}
 			}),
-			jsonResponse({ data: { relationships: [] } })
+			jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_B) } })
 		]);
 		const result = await createWorldProjectionAdapter(config, fetcher).projectWorld(principal);
 		expect(result).toEqual({
@@ -586,31 +620,35 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		});
 	});
 
-	it('rejects an out-of-prefix relationship endpoint instead of filtering it', async () => {
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
+	it('rejects an out-of-prefix indexed edge including unrelated predicates instead of filtering it', async () => {
 		const config = loadDeploymentConfig(environment);
-		const adapter = createWorldProjectionAdapter(
-			config,
-			queuedFetch([
-				jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A)]) } }),
-				jsonResponse({
-					data: {
-						relationships: [
-							{
-								from: LOCATION_A,
-								to: FOREIGN_LOCATION,
-								predicate: 'location.relation.connects-to'
-							}
-						]
-					}
-				})
-			])
-		);
-		await expect(adapter.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
-			code: 'scope_violation'
-		});
+		for (const predicate of ['location.relation.connects-to', 'world.entity.belongs-to']) {
+			const adapter = createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A)]) } }),
+					jsonResponse({
+						data: {
+							pathSearch: pathSearchResult(LOCATION_A, [
+								{
+									from: LOCATION_A,
+									to: FOREIGN_LOCATION,
+									predicate
+								}
+							])
+						}
+					})
+				])
+			);
+			await expect(adapter.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
+				code: 'scope_violation'
+			});
+		}
 	});
 
-	it('validates then omits a well-formed in-scope non-map relationship', async () => {
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
+	it('validates then omits a well-formed in-scope non-map indexed edge', async () => {
 		const config = loadDeploymentConfig(environment);
 		const adapter = createWorldProjectionAdapter(
 			config,
@@ -618,13 +656,13 @@ describe('fixed beta.160 GraphQL adapter', () => {
 				jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A)]) } }),
 				jsonResponse({
 					data: {
-						relationships: [
+						pathSearch: pathSearchResult(LOCATION_A, [
 							{
 								from: LOCATION_A,
 								to: CLOCK_ID,
 								predicate: 'world.entity.belongs-to'
 							}
-						]
+						])
 					}
 				})
 			])
@@ -635,14 +673,14 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		});
 	});
 
-	it('rejects a dangling authored connection before querying relationships', async () => {
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
+	it('rejects a dangling authored connection before querying pathSearch', async () => {
 		const config = loadDeploymentConfig(environment);
 		const place = entity(LOCATION_A);
 		place.triples.push({
 			subject: LOCATION_A,
 			predicate: 'location.relation.connects-to',
-			object: LOCATION_B,
-			datatype: '@id'
+			object: LOCATION_B
 		});
 		const fetcher = queuedFetch([
 			jsonResponse({ data: { entitiesByPrefix: entityPage([place]) } })
@@ -654,21 +692,21 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		expect(fetcher).toHaveBeenCalledTimes(1);
 	});
 
-	it('accepts canonical relationship fields but rejects beta.159 aliases', async () => {
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('accepts canonical pathSearch edge fields but rejects beta.159 aliases', async () => {
 		const config = loadDeploymentConfig(environment);
 		const place = entity(LOCATION_A);
 		place.triples.push({
 			subject: LOCATION_A,
 			predicate: 'location.relation.connects-to',
-			object: LOCATION_B,
-			datatype: '@id'
+			object: LOCATION_B
 		});
 		const places = { data: { entitiesByPrefix: entityPage([place, entity(LOCATION_B)]) } };
 		const corrected = {
 			data: {
-				relationships: [
+				pathSearch: pathSearchResult(LOCATION_A, [
 					{ from: LOCATION_A, to: LOCATION_B, predicate: 'location.relation.connects-to' }
-				]
+				])
 			}
 		};
 		const valid = createWorldProjectionAdapter(
@@ -676,7 +714,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			queuedFetch([
 				jsonResponse(places),
 				jsonResponse(corrected),
-				jsonResponse({ data: { relationships: [] } })
+				jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_B) } })
 			])
 		);
 		const validProjection = await valid.projectWorld(issueProjectionPrincipal(config));
@@ -684,16 +722,26 @@ describe('fixed beta.160 GraphQL adapter', () => {
 
 		const conflicting = {
 			data: {
-				relationships: [
-					{
-						from: LOCATION_A,
-						to: LOCATION_B,
-						predicate: 'location.relation.connects-to',
-						from_entity_id: LOCATION_B,
-						to_entity_id: LOCATION_A,
-						edge_type: 'location.relation.connects-to'
-					}
-				]
+				pathSearch: {
+					entities: [
+						{ id: LOCATION_A, depth: 0 },
+						{ id: LOCATION_B, depth: 1 }
+					],
+					paths: [
+						[],
+						[
+							{
+								from: LOCATION_A,
+								to: LOCATION_B,
+								predicate: 'location.relation.connects-to',
+								from_entity_id: LOCATION_B,
+								to_entity_id: LOCATION_A,
+								edge_type: 'location.relation.connects-to'
+							}
+						]
+					],
+					truncated: false
+				}
 			}
 		};
 		const invalid = createWorldProjectionAdapter(
@@ -705,7 +753,8 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		});
 	});
 
-	it('enforces byte and relationship count caps without returning partial projections', async () => {
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
+	it('enforces byte cap, pathSearch truncation, and damagedEntities without partial projections', async () => {
 		const config = loadDeploymentConfig(environment);
 		const oversized = jsonResponse({
 			data: { entitiesByPrefix: entityPage([]) },
@@ -716,39 +765,46 @@ describe('fixed beta.160 GraphQL adapter', () => {
 			code: 'projection_capacity_exceeded'
 		});
 
+		const damaged = createWorldProjectionAdapter(
+			config,
+			queuedFetch([
+				jsonResponse({
+					data: { entitiesByPrefix: entityPage([]) },
+					extensions: { damagedEntities: 1 }
+				})
+			])
+		);
+		await expect(damaged.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
+			code: 'invalid_upstream'
+		});
+
 		const place = entity(LOCATION_A);
 		place.triples.push({
 			subject: LOCATION_A,
 			predicate: 'location.relation.connects-to',
-			object: LOCATION_B,
-			datatype: '@id'
+			object: LOCATION_B
 		});
-		const relationship = {
-			from: LOCATION_A,
-			to: LOCATION_B,
-			predicate: 'location.relation.connects-to'
-		};
-		const countLimited = createWorldProjectionAdapter(
+		const truncated = createWorldProjectionAdapter(
 			config,
 			queuedFetch([
 				jsonResponse({ data: { entitiesByPrefix: entityPage([place, entity(LOCATION_B)]) } }),
 				jsonResponse({
 					data: {
-						relationships: Array.from(
-							{ length: MAX_RELATIONSHIPS_PER_PLACE + 1 },
-							() => relationship
+						pathSearch: pathSearchResult(
+							LOCATION_A,
+							[{ from: LOCATION_A, to: LOCATION_B, predicate: 'location.relation.connects-to' }],
+							true
 						)
 					}
 				})
 			])
 		);
-		await expect(countLimited.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject(
-			{
-				code: 'projection_capacity_exceeded'
-			}
-		);
+		await expect(truncated.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
+			code: 'projection_capacity_exceeded'
+		});
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		[
 			'duplicate label',
@@ -756,8 +812,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 				candidate.triples.push({
 					subject: LOCATION_A,
 					predicate: 'world.entity.name',
-					object: 'Other',
-					datatype: 'xsd:string'
+					object: 'Other'
 				})
 		],
 		[
@@ -766,8 +821,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 				candidate.triples.push({
 					subject: LOCATION_A,
 					predicate: 'geo.location.latitude',
-					object: 42,
-					datatype: ''
+					object: 42
 				})
 		],
 		[
@@ -777,10 +831,9 @@ describe('fixed beta.160 GraphQL adapter', () => {
 					{
 						subject: LOCATION_A,
 						predicate: 'geo.location.latitude',
-						object: 'north',
-						datatype: ''
+						object: 'north'
 					},
-					{ subject: LOCATION_A, predicate: 'geo.location.longitude', object: 2, datatype: '' }
+					{ subject: LOCATION_A, predicate: 'geo.location.longitude', object: 2 }
 				)
 		],
 		[
@@ -789,8 +842,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 				candidate.triples.push({
 					subject: FOREIGN_LOCATION,
 					predicate: 'world.entity.name',
-					object: 'Other',
-					datatype: 'xsd:string'
+					object: 'Other'
 				})
 		]
 	])('rejects over-broad or malformed place data: %s', async (_name, mutate) => {
@@ -806,55 +858,55 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		});
 	});
 
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
 	it.each([
 		[
-			'string object with an untyped scalar datatype',
+			'extra datatype key on triple',
 			(candidate: ReturnType<typeof entity>) =>
 				candidate.triples.push({
 					subject: LOCATION_A,
 					predicate: 'world.entity.description',
 					object: 'private',
-					datatype: ''
+					datatype: 'xsd:string'
 				}),
 			'invalid_upstream'
 		],
 		[
-			'coordinate with a non-canonical numeric datatype',
-			(candidate: ReturnType<typeof entity>) =>
-				candidate.triples.push(
-					{
-						subject: LOCATION_A,
-						predicate: 'geo.location.latitude',
-						object: 42,
-						datatype: 'xsd:double'
-					},
-					{ subject: LOCATION_A, predicate: 'geo.location.longitude', object: 2 }
-				),
-			'invalid_upstream'
-		],
-		[
-			'foreign @id hidden behind a non-projected predicate',
+			'extra source metadata key on triple',
 			(candidate: ReturnType<typeof entity>) =>
 				candidate.triples.push({
 					subject: LOCATION_A,
-					predicate: 'world.entity.belongs-to',
-					object: FOREIGN_LOCATION,
-					datatype: '@id'
+					predicate: 'world.entity.description',
+					object: 'private',
+					source: 'author'
+				}),
+			'invalid_upstream'
+		],
+		[
+			'foreign world.relation.knows hidden behind a non-projected predicate',
+			(candidate: ReturnType<typeof entity>) =>
+				candidate.triples.push({
+					subject: LOCATION_A,
+					predicate: 'world.relation.knows',
+					object: FOREIGN_LOCATION
 				}),
 			'scope_violation'
 		]
-	])('rejects datatype or hidden-reference violation: %s', async (_name, mutate, code) => {
-		const config = loadDeploymentConfig(environment);
-		const candidate = entity(LOCATION_A);
-		mutate(candidate);
-		const adapter = createWorldProjectionAdapter(
-			config,
-			queuedFetch([jsonResponse({ data: { entitiesByPrefix: entityPage([candidate]) } })])
-		);
-		await expect(adapter.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
-			code
-		});
-	});
+	])(
+		'rejects extra triple keys or declared-reference violation: %s',
+		async (_name, mutate, code) => {
+			const config = loadDeploymentConfig(environment);
+			const candidate = entity(LOCATION_A);
+			mutate(candidate);
+			const adapter = createWorldProjectionAdapter(
+				config,
+				queuedFetch([jsonResponse({ data: { entitiesByPrefix: entityPage([candidate]) } })])
+			);
+			await expect(adapter.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
+				code
+			});
+		}
+	);
 
 	it('returns not_configured without issuing an exact entity query', async () => {
 		const fetcher = queuedFetch([jsonResponse({ data: { entitiesByPrefix: entityPage([]) } })]);
@@ -919,8 +971,7 @@ describe('fixed beta.160 GraphQL adapter', () => {
 							{
 								subject: CLOCK_ID,
 								predicate: 'campaign.clock.current',
-								object: 317,
-								datatype: ''
+								object: 317
 							}
 						]
 					})
@@ -940,7 +991,8 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		expect(finalBody).toEqual({ query: ENTITY_QUERY, variables: { id: CLOCK_ID } });
 	});
 
-	it('rejects a configured clock number with a non-canonical datatype', async () => {
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it('rejects a configured clock triple carrying an extra datatype key', async () => {
 		const config = loadDeploymentConfig({
 			...environment,
 			SEMMACHINA_CLOCK_ENTITY_ID: CLOCK_ID,
@@ -975,7 +1027,62 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		});
 	});
 
-	it('supports 999 places, calls, and validated raw edges without a self connection', async () => {
+	// spec: world-graph-projection / Raw GraphQL responses become closed DTOs only after full validation
+	it.each([
+		[
+			'world.location.current on character clock read',
+			'c360.semmachina.bellweather.world.character.rowan',
+			'world.location.current',
+			FOREIGN_LOCATION
+		],
+		[
+			'case.solution.method on case clock read',
+			'c360.semmachina.bellweather.mystery.case.main',
+			'case.solution.method',
+			'other.semmachina.bellweather.world.item.poison'
+		],
+		[
+			'case.solution.motive on case clock read',
+			'c360.semmachina.bellweather.mystery.case.main',
+			'case.solution.motive',
+			'other.semmachina.bellweather.mystery.evidence.ledger'
+		]
+	])(
+		'fails closed with no value when exact clock read carries out-of-world %s',
+		async (_label, clockEntityId, refPredicate, foreignTarget) => {
+			const config = loadDeploymentConfig({
+				...environment,
+				SEMMACHINA_CLOCK_ENTITY_ID: clockEntityId,
+				SEMMACHINA_CLOCK_PREDICATE: 'campaign.clock.current',
+				SEMMACHINA_CLOCK_LABEL: 'Village time',
+				SEMMACHINA_CLOCK_UNIT: 'minute',
+				SEMMACHINA_CLOCK_VALUE_TYPE: 'number'
+			});
+			const adapter = createWorldProjectionAdapter(
+				config,
+				queuedFetch([
+					jsonResponse({ data: { entitiesByPrefix: entityPage([]) } }),
+					jsonResponse({
+						data: {
+							entity: exactEntity({
+								id: clockEntityId,
+								triples: [
+									{ subject: clockEntityId, predicate: 'campaign.clock.current', object: 317 },
+									{ subject: clockEntityId, predicate: refPredicate, object: foreignTarget }
+								]
+							})
+						}
+					})
+				])
+			);
+			await expect(adapter.projectWorld(issueProjectionPrincipal(config))).rejects.toMatchObject({
+				code: 'scope_violation'
+			});
+		}
+	);
+
+	// spec: world-graph-projection / Exhaustive map discovery follows bounded beta.160 pages
+	it('supports 999 places and enforces the 499 vs 500 distinct-neighbor pathSearch boundary', async () => {
 		const config = loadDeploymentConfig({
 			...environment,
 			SEMMACHINA_GRAPHQL_PROJECTION_DEADLINE_MS: '30000'
@@ -988,16 +1095,16 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		);
 		const ids = locations.map((location) => location.id);
 		const source = locations[0];
+		const neighborIds = ids.slice(1, MAX_NEIGHBORS_PER_PLACE);
 		source.triples.push(
-			...ids.slice(1).map((target) => ({
+			...neighborIds.map((target) => ({
 				subject: source.id,
 				predicate: 'location.relation.connects-to',
-				object: target,
-				datatype: '@id'
+				object: target
 			}))
 		);
-		const relationships = [
-			...ids.slice(1).map((target) => ({
+		const edges = [
+			...neighborIds.map((target) => ({
 				from: source.id,
 				to: target,
 				predicate: 'location.relation.connects-to'
@@ -1008,10 +1115,11 @@ describe('fixed beta.160 GraphQL adapter', () => {
 				predicate: 'world.entity.belongs-to'
 			}
 		];
+		expect(edges).toHaveLength(MAX_NEIGHBORS_PER_PLACE);
 		const fetcher = vi.fn<typeof fetch>(async (_input, init) => {
 			const body = JSON.parse(String(init?.body)) as {
 				query: string;
-				variables: { entityId?: string; cursor?: string | null };
+				variables: { startEntity?: string; cursor?: string | null };
 			};
 			if (body.query === LOCATIONS_QUERY) {
 				const start = body.variables.cursor === null ? 0 : Number(body.variables.cursor);
@@ -1025,8 +1133,11 @@ describe('fixed beta.160 GraphQL adapter', () => {
 					}
 				});
 			}
+			const startEntity = body.variables.startEntity ?? source.id;
 			return jsonResponse({
-				data: { relationships: body.variables.entityId === source.id ? relationships : [] }
+				data: {
+					pathSearch: pathSearchResult(startEntity, startEntity === source.id ? edges : [])
+				}
 			});
 		});
 		const projection = await createWorldProjectionAdapter(config, fetcher).projectWorld(
@@ -1034,10 +1145,62 @@ describe('fixed beta.160 GraphQL adapter', () => {
 		);
 		expect(projection.places).toHaveLength(999);
 		expect(projection.places.find((place) => place.id === source.id)?.connections).toHaveLength(
-			MAX_RELATIONSHIPS_PER_PLACE - 1
+			MAX_NEIGHBORS_PER_PLACE - 1
 		);
-		expect(relationships).toHaveLength(MAX_RELATIONSHIPS_PER_PLACE);
 		expect(fetcher).toHaveBeenCalledTimes(1004);
+
+		// 500th distinct outgoing neighbor hits SemEngine's maxNodes=500 cap (truncated: true) and fails closed.
+		const overCapLocations = Array.from({ length: 501 }, (_, index) =>
+			entity(
+				`c360.semmachina.bellweather.world.location.hub-${String(index).padStart(3, '0')}`,
+				`Hub ${index}`
+			)
+		);
+		const hub = overCapLocations[0];
+		const hubTargets = overCapLocations.slice(1).map((loc) => loc.id);
+		hub.triples.push(
+			...hubTargets.map((target) => ({
+				subject: hub.id,
+				predicate: 'location.relation.connects-to',
+				object: target
+			}))
+		);
+		const overCapFetcher = vi.fn<typeof fetch>(async (_input, init) => {
+			const body = JSON.parse(String(init?.body)) as {
+				query: string;
+				variables: { cursor?: string | null };
+			};
+			if (body.query === LOCATIONS_QUERY) {
+				const start = body.variables.cursor === null ? 0 : Number(body.variables.cursor);
+				const end = Math.min(start + 200, overCapLocations.length);
+				return jsonResponse({
+					data: {
+						entitiesByPrefix: entityPage(
+							overCapLocations.slice(start, end),
+							end < overCapLocations.length ? String(end) : null
+						)
+					}
+				});
+			}
+			return jsonResponse({
+				data: {
+					pathSearch: pathSearchResult(
+						hub.id,
+						hubTargets.slice(0, MAX_NEIGHBORS_PER_PLACE).map((target) => ({
+							from: hub.id,
+							to: target,
+							predicate: 'location.relation.connects-to'
+						})),
+						true
+					)
+				}
+			});
+		});
+		await expect(
+			createWorldProjectionAdapter(config, overCapFetcher).projectWorld(
+				issueProjectionPrincipal(config)
+			)
+		).rejects.toMatchObject({ code: 'projection_capacity_exceeded' });
 	});
 
 	it.each(['request', 'body'] as const)(

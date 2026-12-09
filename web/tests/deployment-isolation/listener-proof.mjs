@@ -5,7 +5,7 @@ import os from 'node:os';
 const nonce = process.env.SEMMACHINA_ISOLATION_NONCE;
 const CANARY = `Isolation Canary ${nonce}`;
 const QUERY =
-	'query SemMachinaLocations($prefix: String!, $limit: Int!, $cursor: String) { entitiesByPrefix(prefix: $prefix, limit: $limit, cursor: $cursor) { entities { id triples { subject predicate object datatype } } next_cursor } }';
+	'query SemMachinaLocations($prefix: String!, $limit: Int!, $cursor: String) { entitiesByPrefix(prefix: $prefix, limit: $limit, cursor: $cursor) { entities { id triples { subject predicate object } } next_cursor } }';
 
 function connect(host) {
 	return new Promise((resolve, reject) => {

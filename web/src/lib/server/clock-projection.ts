@@ -5,7 +5,7 @@ import {
 	type ClockConfig,
 	type DeploymentScope
 } from './deployment-config';
-import type { ClockProjection } from './world-projection';
+import { validateDeclaredTripleObject, type ClockProjection } from './world-projection';
 
 export type ClockProjectionError =
 	'clock_missing' | 'clock_ambiguous' | 'clock_malformed' | 'clock_out_of_scope';
@@ -37,19 +37,6 @@ function entityIdFailure(
 	return undefined;
 }
 
-function validateMetadata(triple: JsonRecord): boolean {
-	if ('source' in triple && typeof triple.source !== 'string') return false;
-	if ('timestamp' in triple && typeof triple.timestamp !== 'string') return false;
-	if ('context' in triple && typeof triple.context !== 'string') return false;
-	return !(
-		'confidence' in triple &&
-		(typeof triple.confidence !== 'number' ||
-			!Number.isFinite(triple.confidence) ||
-			triple.confidence < 0 ||
-			triple.confidence > 1)
-	);
-}
-
 export function projectClockFact(
 	config: ClockConfig,
 	scope: DeploymentScope,
@@ -74,49 +61,36 @@ export function projectClockFact(
 	if (returnedIdFailure !== undefined) return returnedIdFailure;
 	if (entity.id !== config.entityId) return failure('clock_out_of_scope');
 
-	const matches: Array<{ readonly object: unknown; readonly datatype: unknown }> = [];
+	const matches: unknown[] = [];
 	for (const rawTriple of entity.triples) {
 		const triple = record(rawTriple);
-		if (triple === undefined) return failure('clock_malformed');
+		if (
+			triple === undefined ||
+			Object.keys(triple).length !== 3 ||
+			!Object.hasOwn(triple, 'subject') ||
+			!Object.hasOwn(triple, 'predicate') ||
+			!Object.hasOwn(triple, 'object')
+		) {
+			return failure('clock_malformed');
+		}
 		const subjectFailure = entityIdFailure(triple.subject, scope);
 		if (subjectFailure !== undefined) return subjectFailure;
 		if (triple.subject !== entity.id) return failure('clock_malformed');
 		if (typeof triple.predicate !== 'string' || !isCanonicalPredicate(triple.predicate)) {
 			return failure('clock_malformed');
 		}
-		if (triple.datatype !== undefined && typeof triple.datatype !== 'string') {
-			return failure('clock_malformed');
-		}
-
-		if (triple.datatype === '@id') {
-			const objectFailure = entityIdFailure(triple.object, scope);
-			if (objectFailure !== undefined) return objectFailure;
-		} else if (triple.datatype === 'xsd:string') {
-			if (typeof triple.object !== 'string') return failure('clock_malformed');
-		} else if (triple.datatype === undefined || triple.datatype === '') {
-			if (
-				typeof triple.object !== 'boolean' &&
-				(typeof triple.object !== 'number' || !Number.isFinite(triple.object))
-			) {
-				return failure('clock_malformed');
-			}
-		} else {
-			return failure('clock_malformed');
-		}
-		if (!validateMetadata(triple)) return failure('clock_malformed');
+		const verdict = validateDeclaredTripleObject(triple.predicate, triple.object, scope);
+		if (verdict === 'out_of_scope') return failure('clock_out_of_scope');
+		if (verdict === 'malformed') return failure('clock_malformed');
 		if (triple.predicate === config.predicate) {
-			matches.push({ object: triple.object, datatype: triple.datatype });
+			matches.push(triple.object);
 		}
 	}
 
 	if (matches.length === 0) return failure('clock_missing');
 	if (matches.length > 1) return failure('clock_ambiguous');
-	const match = matches[0];
-	if (
-		(match.datatype !== undefined && match.datatype !== '') ||
-		typeof match.object !== 'number' ||
-		!Number.isFinite(match.object)
-	) {
+	const value = matches[0];
+	if (typeof value !== 'number' || !Number.isFinite(value)) {
 		return failure('clock_malformed');
 	}
 
@@ -125,7 +99,7 @@ export function projectClockFact(
 		value: Object.freeze({
 			state: 'configured',
 			label: config.label,
-			value: match.object,
+			value,
 			unit: config.unit
 		})
 	});

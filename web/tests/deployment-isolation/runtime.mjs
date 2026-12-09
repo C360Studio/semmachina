@@ -54,22 +54,26 @@ const graph = http.createServer(async (request, response) => {
 								{
 									subject: CANARY_ID,
 									predicate: 'world.entity.kind',
-									object: 'location',
-									datatype: 'xsd:string'
+									object: 'location'
 								},
 								{
 									subject: CANARY_ID,
 									predicate: 'world.entity.name',
-									object: canaryLabel,
-									datatype: 'xsd:string'
+									object: canaryLabel
 								}
 							]
 						}
 					]
 				}
 			};
-		} else if (query.includes('relationships')) {
-			data = { relationships: [] };
+		} else if (query.includes('pathSearch')) {
+			data = {
+				pathSearch: {
+					entities: [{ id: CANARY_ID, depth: 0 }],
+					paths: [[]],
+					truncated: false
+				}
+			};
 		} else {
 			response.writeHead(400, { 'content-length': '0' });
 			response.end();
