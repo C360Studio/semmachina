@@ -57,9 +57,9 @@ request publication, response processing, and resolution commit.
 
 ## Migration Plan
 
-1. Wire `SemEngine` write-seam protected predicates (historical `#818`), `pkg/projection` conditional reconcile (historical `#851`), and `SemMachina` persona-layer durable dispatch fencing (historical `#807`) after proposal approval.
-2. Add failing domain and integration tests against each enforcement and fencing boundary.
-3. Implement the smallest SemMachina wiring at the existing component boundary.
+1. Obtain proposal approval for the write-seam, conditional-reconcile, and persona-layer durable dispatch fencing boundaries.
+2. Add and observe failing domain and integration tests (`RED`, matching Tasks 1.2, 2.2, and 3.2) against each enforcement, revision, and crash-fencing boundary on the unmodified implementation.
+3. Implement the smallest `SemMachina` wiring once at each boundary (`SemEngine` write-seam protected predicates, `pkg/projection` conditional reconcile, and `SemMachina` persona-layer durable dispatch fencing) and verify all tests pass.
 4. Run architecture, code, security, race, deterministic E2E, lint, build, and strict spec gates.
 
 ## Open Questions

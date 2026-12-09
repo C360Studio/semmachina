@@ -21,5 +21,8 @@
 - [x] 5.1 Replace retired `natsclient.NewSharedTestClient` / `natsclient.TestClient` references in `docs/guides/testing.md` (`lines 30, 97, 108, 119, 145`) with the compiled `testinfra.StartNATSContainer(ctx)`, `natsclient.NewClient`, `testinfra.RunTests`, and `scripts/check-test-tiers.sh:140` guard pattern, and audit all Go symbols, metrics, scripts, and Taskfile targets across all modified docs.
 - [x] 5.2 Align `openspec/project.md:175` and `openspec/changes/mystery-companion-hardening/{proposal,design,tasks}.md` to reflect the completed `SemEngine v0.1.0-alpha.15` cutover and `SemMachina` wiring/persona-layer ownership while keeping `Approved-by:` empty and all `OPEN-Q`/`BLOCKED` holds in force.
 
-## 6. Archive OpenSpec Change
-- [ ] 6.1 After approving review record, archive `openspec/changes/semengine-docs-cutover-runbook/` to `openspec/changes/archive/<date>-semengine-docs-cutover-runbook/` in one docs-only commit with all tasks checked.
+## 6. Round-2 Review Fixes (`#24#issuecomment-7557183580`)
+- [x] 6.1 Restore RED-before-implementation ordering in `openspec/changes/mystery-companion-hardening/design.md` (`Migration Plan`) to match Tasks `1.2`, `2.2`, and `3.2`, and update `openspec/changes/mystery-companion-hardening/README.md:3` to reflect `SemMachina` persona-layer durable companion-dispatch hardening.
+
+## 7. Archive OpenSpec Change
+- [ ] 7.1 After approving review record, archive `openspec/changes/semengine-docs-cutover-runbook/` to `openspec/changes/archive/<date>-semengine-docs-cutover-runbook/` in one docs-only commit with all tasks checked.
