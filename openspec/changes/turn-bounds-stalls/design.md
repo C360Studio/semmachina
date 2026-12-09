@@ -4,90 +4,81 @@
 
 Verified in this session at `6fce17b` and `semengine@v0.1.0-alpha.15` in `GOMODCACHE`:
 
-- `semengine@v0.1.0-alpha.15/natsclient/stream.go:37-38,889-890`: `StreamConsumerConfig.MaxDeliver == 0` leaves `consumerCfg.MaxDeliver` unset (unlimited redeliveries).
+- `semengine@v0.1.0-alpha.15/natsclient/stream.go:37-38,797,889-891`: `StreamConsumerConfig.MaxDeliver == 0` leaves `consumerCfg.MaxDeliver` unset (unlimited); `ConsumeInternalStreamWithConfig` calls `stream.CreateOrUpdateConsumer`, which updates `MaxDeliver` on an existing durable when rebound.
 - `internal/stage/loopfailure.go:284-294` and `internal/ledger/stream.go:120-130`: both set `MaxDeliver: 0`; unit tests `internal/stage/loopfailure_test.go:365` and `internal/ledger/stream_test.go:115` assert `0`.
-- `semengine@v0.1.0-alpha.15/processor/rule/definition.go:77-85` and `deadline.go:29-66`: native `deadline` (`1s`–`720h`) + `on_deadline` rules are backed by `RULE_DEADLINES` (`AllowMsgSchedules: true`, `MaxMsgsPerSubject: 1`); leaving the condition cancels the timer, and `on_deadline` fires once per entry.
-- `internal/rulepack/pack.go:122-124` forbids `Deadline` inside `turn-sequencing.json`; `internal/rulepack/config.go:28-91` composes `Definitions()` + `CaseLifecycleDefinitions()` and declares `TURN_STAGES` output ports (`StageSubjectFilter = "semmachina.turn.>"`, `internal/rulepack/subjects.go:31`).
-- `internal/boot/engine.go:833-865` and `internal/resume/reconcile.go:64,345-392`: `Reconciler` runs only during boot (`StepResume`), bounded by `const MaxAttempts = 2`.
-- `openspec/specs/mystery-case/spec.md:58-63,93-97`: explicitly requires "A wrong accusation SHALL remain in `accusation`, and a correct accusation SHALL enter terminal `denouement`." `internal/rulepack/caseflow.go:23-28`, `internal/caseflow/caseflow.go:48-54`, and `internal/accusation/consumer.go:123-139` implement this and already permit subsequent accusations while in `accusation`.
-- `internal/persona/failure.go:107-222` and `internal/stage/loopfailure.go:439-481`: `LoopID`, `Iterations`, and `spec.MaxIterations` (`internal/persona/spec.go:89-97`) are formatted into prose behind `turn.failure.ref`, not projected as graph triples.
-- `internal/vocabulary/predicates.go:26-131`, `internal/turn/recorder.go:325-348,681-738`, `internal/payload/turnstate.go:41-213`, `internal/payload/turnresume.go:89-155`, `internal/projectioncontract/contracts.go:85-96`: no `turn.time.*`, `turn.loop.*`, or `turn.resume.cap` predicates exist; `phase-state` already supports optional predicates (`TurnFailureRef`).
+- `semengine@v0.1.0-alpha.15/processor/rule/definition.go:77-85`, `deadline.go:29-66`, and `natsclient/delivery_settlement.go:118-124`: native `deadline` (`1s`–`720h`) + `on_deadline` rules fire once per condition entry via `RULE_DEADLINES`; `DelayedDeliveryRetry` schedules `NakWithDelay` on semantic retry (`internal/graphio/durable.go:15,185-199`).
+- `internal/rulepack/pack.go:122-124`, `config.go:28-91`, `subjects.go:25-61`: `turn-sequencing.json` forbids `Deadline`; `ProcessorConfig()` composes additional rule sets and declares `TURN_STAGES` output ports (`StageSubjectFilter = "semmachina.turn.>"`).
+- `internal/boot/engine.go:833-865` and `internal/resume/reconcile.go:64,345-474`: `Reconciler` runs only at boot (`StepResume`), bounded by `const MaxAttempts = 2`.
+- `openspec/specs/mystery-case/spec.md:58-63,93-97`, `internal/rulepack/caseflow.go:23-28`, `internal/caseflow/caseflow.go:48-54`, `internal/accusation/consumer.go:123-139`: wrong accusations stay in `accusation` with no partial disclosure and permit subsequent accusations until a correct one enters `denouement`.
+- `internal/persona/failure.go:107-262`, `internal/persona/spec.go:89-97`, `internal/stage/loopfailure.go:439-481`: `LoopID`, `Iterations`, and role budget `Spec.MaxIterations` are formatted only into prose behind `turn.failure.ref`.
+- `internal/vocabulary/predicates.go:26-131`, `internal/turn/recorder.go:325-348,681-738`, `internal/payload/{turnstate,turnresume}.go`, `internal/projectioncontract/contracts.go:85-96`: no `turn.time.*`, `turn.loop.*`, or `turn.resume.cap` predicates exist; `TurnBirthContract` and `phase-state` are distinct groups, so `phase-state` reconciles preserve birth predicates.
 
 ## Goals / Non-Goals
 
-- **Goals:** Bound redeliveries on `LoopFailureWatcher` and `campaign-ledger`; detect and reconcile stalled turns while running via `SemEngine` `deadline` + `on_deadline` with zero idle traffic; clarify wrong-accusation caseflow; project turn timing, failing loop identity/count/cap, and resume cap onto `ENTITY_STATES` through `projectioncontract`.
-- **Non-Goals:** Upstream `SemEngine` changes; changing `MaxDeliver` on intake/stage consumers; world-authored cap overrides; per-success-stage loop history arrays on the turn entity.
+- **Goals:** Cap `MaxDeliver` at `10` on `LoopFailureWatcher` and `campaign-ledger` (including rebound durables); detect and revisit stalled turns while running via `SemEngine` `deadline`/`on_deadline` + delayed redelivery with zero global idle sweep; document and regression-test wrong-accusation retention; project turn timing, failing loop facts (including `0` iterations and detail-store failures), and resume cap onto `ENTITY_STATES`.
+- **Non-Goals:** Upstream `SemEngine` changes; changing `MaxDeliver` on other consumers; exported test-only config options; world-authored cap overrides; child loop entities or successful-loop history.
 
 ## Decisions
 
 ### D1. Finite `MaxDeliver` on `LoopFailureWatcher` and `campaign-ledger`
-- **Option A (Recommended):** Set `DefaultMaxDeliver = 10` on `LoopFailureWatcher.ConsumerConfig()` (`internal/stage/loopfailure.go:291`) and `ledger.ConsumerConfig()` (`internal/ledger/stream.go:127`), with option overrides for tests, and update `loopfailure_test.go:365` and `stream_test.go:115`.
-  - *Cost:* ~25 LOC + unit/integration test updates.
+- **Option A (Ruled / Recommended):** Set `MaxDeliver` to `10` total deliveries (`DefaultMaxDeliver = 10`) on `LoopFailureWatcher.ConsumerConfig()` (`internal/stage/loopfailure.go:291`) and `ledger.ConsumerConfig()` (`internal/ledger/stream.go:127`), including existing durables when rebound (`CreateOrUpdateConsumer`). No test-only configuration options; exercise production configs in real-NATS tests using prompt negative acknowledgements.
+  - *Cost:* ~15 LOC + unit/integration test updates.
   - *Blast radius:* `internal/stage/loopfailure.go`, `internal/ledger/stream.go`, tests.
-  - *Forecloses:* Infinite broker retries past ~5 minutes (`10 * 30s`); if a loop-failure delivery exhausts `MaxDeliver`, live stall recovery (D2) still ends/rescues the turn.
-- **Option B:** Keep `MaxDeliver: 0` and rely solely on `TerminateDelivery` branches.
-  - *Cost:* 0 LOC.
-  - *Blast radius:* None.
-  - *Forecloses:* Broker-level cap on unclassified permanent failures (e.g., `roleOf` mismatch at `loopfailure.go:418` or corrupted turn state in ledger archival).
-- **Adopter seam:** Operators see a bounded redelivery ceiling (`10`) on both durables; doing nothing in callers inherits the new safe default.
+  - *Forecloses:* Unlimited retries; a prolonged transient failure can also exhaust the 10-delivery cap, and stall recovery cannot reconstruct a missing ledger entry.
+- **Option B:** Keep `MaxDeliver: 0` and rely solely on `TerminateDelivery`.
+  - *Cost:* 0 LOC. *Forecloses:* Broker-level cap on unclassified permanent failures (e.g., `roleOf` mismatch at `loopfailure.go:418`).
+- **Adopter seam:** Existing and fresh durables automatically converge to `MaxDeliver: 10` on bind with zero caller changes.
 
-### D2. Live stalled-turn detection mechanism
-- **Option A (Recommended):** Add operational per-phase `deadline` + `on_deadline` rules in `internal/rulepack` (keeping `turn-sequencing.json` pure phase hops per `pack.go:122`) for each non-terminal turn phase (`accepted`, `interpreting`, `adjudicating`, `resolving`, `applying`, `companion`, `narrating`), publishing `semmachina.turn.stalled` on `TURN_STAGES` (default deadline `5m`, exceeding `NarratorTimeout * NarratorMaxIterations`, configurable for tests). Bind a durable consumer in `internal/boot/engine.go` (after `StepResume` and `StepStages`) that calls `resume.Reconciler.ReconcileTurn(ctx, turnEntityID)` to inspect live `WorkQueues.Pending` and either leave queued work alone, re-trigger within `MaxAttempts`, or fail with `FailureTurnStranded`.
-  - *Cost:* ~140 LOC across `internal/rulepack`, `internal/resume`, `internal/boot`, plus real-NATS integration tests.
-  - *Blast radius:* `internal/rulepack/config.go`, `internal/rulepack/subjects.go`, `internal/resume/reconcile.go`, `internal/boot/engine.go`.
-  - *Forecloses:* Automatic second firing of `on_deadline` if a re-triggered turn stalls again in the *same* phase without leaving it (boot `Reconciler` still catches it; a future `cron` sweep can be added if needed).
-- **Option B:** Add a `SemEngine` `type: "cron"` rule publishing a periodic sweep trigger that runs full `Reconciler.Reconcile(ctx)`.
-  - *Cost:* ~100 LOC, but fires continuously even when no turns are active (violating reactive zero-idle-cost posture in `openspec/project.md:127-132`) and scans all turns every tick.
-  - *Forecloses:* Zero-idle-cost operational monitoring on reactive worlds.
-- **Adopter seam:** `rulepack.ProcessorConfig()` includes the deadline rules and `semmachina.turn.stalled` output port; `boot.Engine` wires the stall consumer automatically.
+### D2. Live stalled-turn detection and same-phase revisit
+- **Option A (Ruled / Recommended):** Use a `5m` operational per-phase `deadline` + `on_deadline` rule in `internal/rulepack` (one per non-terminal phase, outside `turn-sequencing.json`) publishing `semmachina.turn.stalled.<phase>` on `TURN_STAGES` (captured by `semmachina.turn.>`). Bind a durable stall consumer in `internal/boot/engine.go` (after `StepResume` and `StepStages`) using `DelayedDeliveryRetry` (`30s` default, `MaxDeliver: 0` so revisits continue until resolved) that calls `resume.Reconciler.ReconcileTurn(ctx, turnEntityID, expectedPhase)`:
+  - If the turn has left `expectedPhase` or is terminal (`complete`/`failed`), ack as a harmless stale-phase no-op.
+  - If `WorkQueues.Pending` fails, return a retryable error (never treat a failed queue read as absence of work).
+  - If work is queued for the turn, leave it alone (duplicate checks spend zero attempts and spawn zero tasks) and return a retryable error to revisit after delay.
+  - Otherwise reuse `Reconciler`'s existing attempt budget (`MaxAttempts`) and disposition: count artifact-present sightings, re-trigger mid-stage turns, or end with `FailureTurnStranded`. While the turn remains in `expectedPhase` (non-terminal), return a retryable error so delayed redelivery revisits it; once abandoned/terminal, ack. Keep timing overrides local to test fixtures.
+  - *Cost:* ~150 LOC across `internal/rulepack`, `internal/resume`, `internal/boot`, plus real-NATS integration tests.
+  - *Blast radius:* `internal/rulepack/{config,subjects}.go`, `internal/resume/reconcile.go`, `internal/boot/engine.go`.
+  - *Forecloses:* Global periodic scans across idle worlds.
+- **Option B:** Use a `type: "cron"` rule running full `Reconciler.Reconcile(ctx)` periodically.
+  - *Cost:* ~100 LOC. *Forecloses:* Zero-idle-cost reactive posture (`openspec/project.md:127-132`).
+- **Adopter seam:** `rulepack.ProcessorConfig()` adds the deadline rules and `semmachina.turn.stalled.*` output ports; `boot.Engine` wires the stall consumer automatically.
 
-### D3. Wrong-accusation caseflow edge
-- **Option A (Recommended):** Retain the existing `openspec/specs/mystery-case/spec.md:62-63,93-96` contract (wrong accusation stays in `accusation`; player may keep investigating or accuse again until a correct accusation enters `denouement`), document it explicitly in `internal/rulepack/caseflow.go` and `internal/caseflow/caseflow.go`, and add a regression test proving wrong-then-correct accusation progression.
-  - *Cost:* ~30 LOC (comments + test); zero spec or vocabulary churn.
-  - *Blast radius:* `internal/rulepack/caseflow.go`, `internal/caseflow/caseflow.go`, tests.
-  - *Forecloses:* Returning the case phase label to `investigation` after a wrong accusation.
-- **Option B:** Add `CaseEventAccusationIncorrect` and an `accusation -> investigation` edge in `internal/vocabulary/caseflow.go`, `internal/caseflow/caseflow.go`, `internal/rulepack/caseflow.go`, and `internal/accusation/consumer.go`, and amend `openspec/specs/mystery-case/spec.md`.
-  - *Cost:* ~80 LOC + spec amendment + lifecycle/accusation test updates.
-  - *Blast radius:* Vocabulary, caseflow lifecycle, rulepack, accusation consumer, mystery-case spec.
-  - *Forecloses:* Distinguishing "never accused" (`investigation`) from "accused wrongly, still open" (`accusation`) in phase-only queries.
-- **Adopter seam:** Callers and UI reading `case.lifecycle.phase` keep the documented 5-phase linear progression unless Option B is chosen.
+### D3. Wrong-accusation caseflow intent
+- **Option A (Ruled / Recommended):** Keep wrong accusations in `accusation` per `openspec/specs/mystery-case/spec.md:62-63,93-97`, document the reason beside the transition tables in `internal/rulepack/caseflow.go:23-28` and `internal/caseflow/caseflow.go:48-54`, and test two successive player accusations against the same case (wrong reveals no partial answer and stays in `accusation`; subsequent correct reaches `denouement`).
+  - *Cost:* ~30 LOC (comments + regression test). *Blast radius:* `internal/rulepack/caseflow.go`, `internal/caseflow/caseflow.go`, tests.
+  - *Forecloses:* Returning `case.lifecycle.phase` to `investigation` after a wrong accusation.
+- **Option B:** Add an `accusation -> investigation` edge and amend `mystery-case/spec.md`.
+  - *Cost:* ~80 LOC + spec change. *Forecloses:* Preserving the existing spec without churn.
+- **Adopter seam:** Existing `case.lifecycle.phase` readers remain unchanged.
 
 ### D4. Failing persona loop facts (`turn.loop.id`, `turn.loop.iterations`, `turn.loop.cap`)
-- **Option A (Recommended):** Declare `TurnLoopID` (`turn.loop.id`), `TurnLoopIterations` (`turn.loop.iterations`), and `TurnLoopCap` (`turn.loop.cap`) in `internal/vocabulary/predicates.go` (rule-matchable scalars), add them to `TurnStateContract`'s `phase-state` group (`internal/projectioncontract/contracts.go:88`) as optional fields on failed `TurnState` (`internal/payload/turnstate.go`), and populate them atomically in `Recorder.Fail` / `persona.RecordCapExhausted` / `persona.RecordLoopFailed` (`internal/persona/failure.go:107-222`).
-  - *Cost:* ~70 LOC; zero extra graph round-trips (lands atomically with `phase=failed` and `turn.failure.reason`).
+- **Option A (Ruled / Recommended):** Declare `TurnLoopID` (`turn.loop.id`), `TurnLoopIterations` (`turn.loop.iterations`), and `TurnLoopCap` (`turn.loop.cap`, recording the role's per-spawn iteration budget `Spec.MaxIterations`) in `internal/vocabulary/predicates.go` (rule-matchable scalars). Add them to `TurnStateContract`'s `phase-state` group (`internal/projectioncontract/contracts.go:88`) and as an optional `*TurnLoopFailure` struct on `TurnState` (`internal/payload/turnstate.go`, so `Iterations == 0` is explicitly projected rather than omitted). Carry them through `persona`'s shared `record` / `failWithoutDetail` path (`internal/persona/failure.go:195-262`) via `Recorder.FailLoop` so they land atomically in the `phase-state` write even when detail storage fails.
+  - *Cost:* ~75 LOC; zero extra graph round-trips.
   - *Blast radius:* `internal/vocabulary`, `internal/projectioncontract`, `internal/payload/turnstate.go`, `internal/turn/recorder.go`, `internal/persona/failure.go`.
-  - *Forecloses:* Recording per-stage loop IDs for successful multi-persona turns on the single-valued `turn.loop.*` predicates (intentional: a turn runs up to 4 personas, whereas at most 1 fails the turn).
-- **Option B:** Create a separate child entity per persona loop execution.
-  - *Cost:* High (new entity type, birth contract, GC/lifecycle); unrequested by #3.
-  - *Forecloses:* Reading failing loop facts directly from the turn entity in rules.
-- **Adopter seam:** `Recorder.Fail` keeps its signature (or adds `FailWithLoop` / optional metadata) so existing non-persona callers (`applier`, `resume`, `accusation`, `caseflow`, `knowledge`) need zero changes.
+  - *Forecloses:* Per-stage loop history on successful turns (unrequested).
+- **Option B:** Separate child entity per persona loop. *Cost:* High. *Forecloses:* Direct rule matching on the turn entity.
+- **Adopter seam:** Non-persona `Recorder.Fail` callers need zero changes; `persona.TurnFailer` routes through `Recorder.FailLoop`.
 
 ### D5. Turn timing (`turn.time.started`, `turn.time.ended`) and resume cap (`turn.resume.cap`)
-- **Option A (Recommended):** Declare `TurnTimeStarted` (`turn.time.started`, RFC3339Nano), `TurnTimeEnded` (`turn.time.ended`, RFC3339Nano), and `TurnResumeCap` (`turn.resume.cap`, int). Project `turn.time.started` in `TurnBirthContract` (`TurnState` on `accepted`), `turn.time.ended` in `phase-state` on terminal `complete`/`failed` transitions, and `turn.resume.cap` alongside `turn.resume.attempts` in `TurnResume` (`internal/payload/turnresume.go`, `internal/resume/reconcile.go:680-690`).
-  - *Cost:* ~65 LOC; zero extra graph writes.
+- **Option A (Ruled / Recommended):** Declare `TurnTimeStarted` (`turn.time.started`), `TurnTimeEnded` (`turn.time.ended`), and `TurnResumeCap` (`turn.resume.cap`). Project `turn.time.started` (RFC3339Nano from `r.now().UTC()`) in `TurnBirthContract` (`acceptedEntity`) so later `phase-state` writes preserve it; project `turn.time.ended` (RFC3339Nano from `r.now().UTC()`) in `phase-state` on the first terminal transition (`complete`/`failed`) so declined duplicates preserve the original end timestamp; project `turn.resume.cap` (`r.attempts`) alongside `turn.resume.attempts` in `TurnResume`.
+  - *Cost:* ~65 LOC; zero extra graph writes and no retrospective timestamp fabrication.
   - *Blast radius:* `internal/vocabulary`, `internal/projectioncontract`, `internal/payload/{turnstate,turnresume}.go`, `internal/turn/recorder.go`, `internal/resume/reconcile.go`.
-  - *Forecloses:* Nothing; `turn.time.*` follows `CampaignImportCompleted` RFC3339 precedent.
-- **Option B:** Leave timestamps on triple metadata (`Triple.Timestamp`) and keep `MaxAttempts` code-only.
-  - *Cost:* 0 LOC.
-  - *Blast radius:* None.
-  - *Forecloses:* Rule conditions and GraphQL projections reading turn start/end times or comparing `turn.resume.attempts` to `turn.resume.cap`.
-- **Adopter seam:** Existing `Recorder` and `Reconciler` callers automatically populate `turn.time.started`, `turn.time.ended`, and `turn.resume.cap`.
+  - *Forecloses:* Nothing; matches `CampaignImportCompleted` RFC3339 precedent.
+- **Option B:** Leave timestamps on triple metadata and keep `MaxAttempts` code-only. *Forecloses:* Rule/GraphQL access to turn start/end times and resume cap.
+- **Adopter seam:** `Recorder` and `Reconciler` callers automatically populate all three facts.
 
 ## Risks / Trade-offs
 
-- **Deadline false positives on slow live models:** Default per-phase deadline (`5m`) exceeds `NarratorTimeout * NarratorMaxIterations` (`4m`), and the stall consumer checks `WorkQueues.Pending` before acting so a legitimately queued/in-flight persona task is left alone.
-- **Existing tests asserting `MaxDeliver == 0`:** `loopfailure_test.go:365` and `stream_test.go:115` must be updated together with the new requirement.
-- **Existing `TurnState` / `TurnResume` unit tests:** Tests asserting exact triple counts on `TurnState.Triples` or `TurnResume.Triples` will be updated for the new predicates.
+- **Prolonged transient outages on D1:** Capping `LoopFailureWatcher` and `campaign-ledger` at 10 deliveries means prolonged broker/store outages can exhaust the cap; stall recovery protects waiting turns, but cannot reconstruct a missing ledger entry.
+- **Existing tests:** `loopfailure_test.go:365`, `stream_test.go:115`, and `TurnState`/`TurnResume` triple-count tests must be updated alongside the new requirements.
 
 ## Migration Plan
 
-1. Add vocabulary predicates, projection contract groups, and `TurnState`/`TurnResume` projections (D4, D5) with unit + `task mutate:check` tests.
-2. Bound `MaxDeliver` on `LoopFailureWatcher` and `campaign-ledger` (D1) with unit + integration tests.
-3. Add per-phase `deadline`/`on_deadline` operational rules and live stall consumer wired to `resume.Reconciler.ReconcileTurn` (D2) with real-NATS integration tests.
-4. Document and regression-test wrong-accusation caseflow (D3).
+1. Add vocabulary predicates, projection groups, and `TurnState`/`TurnResume` projections (D4, D5) with unit + `task mutate:check` tests.
+2. Cap `MaxDeliver: 10` on `LoopFailureWatcher` and `campaign-ledger` (D1) with unit + real-NATS rebind/prompt-Nak tests.
+3. Add per-phase `5m` deadline rules and delayed-redelivery stall consumer wired to `resume.Reconciler.ReconcileTurn` (D2) with real-NATS same-phase revisit and stale-delivery tests.
+4. Document wrong-accusation retention and add two-accusation regression test (D3).
 5. Run `task verify`, `task mutate:check`, and `task default`; archive after approving review record.
 
 ## Open Questions
 
-- **Q1 (Owner ruling on D3):** Confirm keeping wrong accusations in `accusation` with explicit code documentation and regression test (Option A, Recommended) vs adding a backward `accusation -> investigation` edge and amending `mystery-case/spec.md` (Option B).
-- **Q2 (Owner ruling on D1–D2, D4–D5):** Approving `proposal.md` accepts Option A (Recommended) for D1 (`DefaultMaxDeliver = 10`), D2 (per-phase `deadline` + `on_deadline` at `5m` default), D4 (`turn.loop.{id,iterations,cap}` on failed turns), and D5 (`turn.time.{started,ended}` + `turn.resume.cap`).
+- None. Q1 (D3 Option A) and Q2 (D1, D2, D4, D5 revisions) were ruled by the design-question judge at `38a3e53` (`PR #33#issuecomment-7564710871`) and incorporated above.

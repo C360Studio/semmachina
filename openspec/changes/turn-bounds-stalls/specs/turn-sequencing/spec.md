@@ -1,51 +1,61 @@
 ## ADDED Requirements
 
 ### Requirement: Loop-failure consumer bounds broker redeliveries
-The durable loop-failure consumer (`LoopFailureWatcher`) SHALL configure a positive `MaxDeliver`
-ceiling (default `10`) rather than unlimited redeliveries (`0`), so an unhandled permanent failure
-does not redeliver indefinitely on `AGENT`.
+The durable loop-failure consumer (`LoopFailureWatcher`) SHALL configure `MaxDeliver` to `10` total
+deliveries rather than unlimited redeliveries (`0`), including updating an existing durable when
+rebound, so an unhandled permanent failure does not redeliver indefinitely on `AGENT`.
 
-#### Scenario: Failing loop-failure delivery stops at MaxDeliver
-- **WHEN** a loop-failure delivery repeatedly returns a retryable error without being acknowledged
-- **THEN** JetStream stops redelivering after `MaxDeliver` attempts rather than looping forever
+#### Scenario: Failing loop-failure delivery stops at ten total deliveries
+- **WHEN** a loop-failure delivery (on a fresh or rebound pre-existing durable) repeatedly receives
+  a negative acknowledgement without being acknowledged
+- **THEN** JetStream stops redelivering after 10 total deliveries rather than looping forever
 
-### Requirement: Stalled turns are detected and reconciled while running
-Each non-terminal turn phase SHALL have an operational `SemEngine` wall-clock `deadline` +
-`on_deadline` rule that publishes `semmachina.turn.stalled` on `TURN_STAGES` when a turn remains in
-that phase past its configured deadline without leaving it. A durable stall consumer SHALL inspect
-live queued work for that turn and either leave queued work alone, re-trigger the parked stage
-within the turn's bounded resume budget, or end the turn with `turn-stranded`.
+### Requirement: Stalled turns are detected and revisited while running
+Each non-terminal turn phase SHALL have a `5m` operational `deadline` + `on_deadline` rule
+publishing `semmachina.turn.stalled.<phase>` on `TURN_STAGES`. A durable stall consumer SHALL check
+live queued work, reuse the reconciler's attempt budget and stranded-turn disposition, revisit via
+delayed redelivery while that same phase persists, and acknowledge once the turn leaves that phase
+or becomes terminal.
 
-#### Scenario: Turn stalled while process stays up is recovered without restart
-- **WHEN** a turn remains parked in a non-terminal phase past its stage deadline with no queued
-  stage trigger or persona task while the engine remains running
-- **THEN** the `on_deadline` rule publishes `semmachina.turn.stalled`, the stall consumer records
-  the next resume attempt and re-triggers the parked stage (or fails the turn with `turn-stranded`
-  once its resume budget is exhausted)
+#### Scenario: Turn stalled while process stays up is revisited and recovered or abandoned
+- **WHEN** a turn remains parked in a non-terminal phase past its stage deadline while the server
+  stays continuously up (whether waiting on queued work, counting a finished-stage artifact, or
+  re-stalling after a re-trigger)
+- **THEN** the `on_deadline` rule triggers the phase-scoped stall check, delayed redelivery
+  revisits the turn while that same phase persists, and the turn is re-triggered within its attempt
+  budget or ended with `turn-stranded` once exhausted
 
-#### Scenario: Turn with active queued work is not double-triggered by deadline
-- **WHEN** `semmachina.turn.stalled` fires for a turn that still has an unacknowledged stage
-  trigger or persona task queued
-- **THEN** the stall consumer leaves the turn alone without publishing a duplicate trigger
+#### Scenario: Queued work and duplicate stall checks spend no extra attempts
+- **WHEN** a stall check (or duplicate delivery of a check) observes queued stage or persona work
+  for the turn
+- **THEN** the stall consumer leaves the turn alone without spending an attempt or spawning an
+  extra task, and schedules a delayed revisit while that phase persists
+
+#### Scenario: Stale phase notification and queue read failure are handled safely
+- **WHEN** a stall check arrives for a phase the turn already left (including after turn
+  completion) or when reading live queues fails
+- **THEN** a stale phase notification is acknowledged as a harmless no-op, whereas a failed queue
+  read is retried and never treated as absence of work
 
 ### Requirement: Turn timing, failing persona loop, and cap facts are graph predicates
-The turn entity SHALL record `turn.time.started` (RFC3339Nano) at atomic creation and
-`turn.time.ended` (RFC3339Nano) on terminal transition (`complete` or `failed`). When a persona
-loop failure ends a turn, the turn entity SHALL record `turn.loop.id`, `turn.loop.iterations`, and
-`turn.loop.cap` as rule-matchable scalars alongside `turn.failure.reason`. When stranded-turn
-recovery records `turn.resume.attempts`, it SHALL also record `turn.resume.cap` with the active
-attempt budget.
+The turn entity SHALL project `turn.time.started` (RFC3339Nano) at birth and `turn.time.ended` on
+its first terminal transition (`complete` or `failed`), preserving both timestamps. Persona loop
+failures SHALL project `turn.loop.id`, `turn.loop.iterations` (including `0`), and `turn.loop.cap`
+(`Spec.MaxIterations`) in `phase-state`, even if detail storage fails. Resume attempts SHALL also
+project `turn.resume.cap`.
 
-#### Scenario: Turn birth and terminal transition stamp start and end times
-- **WHEN** a turn is accepted and later transitions to `complete` or `failed`
-- **THEN** `turn.time.started` is present from creation and `turn.time.ended` is present once
-  terminal, both as RFC3339Nano strings on the turn entity
+#### Scenario: Turn birth and first terminal transition preserve start and end timestamps
+- **WHEN** a turn is accepted, advances through phases, reaches `complete` or `failed`, and later
+  receives a duplicate terminal transition
+- **THEN** `turn.time.started` persists unchanged from birth and `turn.time.ended` persists
+  unchanged from the first terminal transition, both as RFC3339Nano strings
 
-#### Scenario: Persona loop failure projects loop identity, iterations, and cap
-- **WHEN** a persona loop exhausts its iteration budget or fails without exiting
+#### Scenario: Persona loop failure projects loop facts including zero iterations and detail loss
+- **WHEN** a persona loop ends without exiting (including with `0` observed iterations or when
+  detail storage refuses the write)
 - **THEN** `turn.loop.id`, `turn.loop.iterations`, and `turn.loop.cap` land on the turn entity as
-  rule-matchable predicates alongside `turn.failure.reason`
+  rule-matchable predicates in the same `phase-state` write alongside `turn.failure.reason`
 
 #### Scenario: Resume attempt recording stamps the active resume cap
 - **WHEN** stranded-turn recovery persists `turn.resume.attempts` on a turn
-- **THEN** `turn.resume.cap` is persisted alongside it with the reconciler's configured attempt cap
+- **THEN** `turn.resume.cap` is persisted in the same write with the reconciler's configured cap

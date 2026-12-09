@@ -6,11 +6,11 @@ Approved-by:
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- **Cap broker redeliveries on loop-failure and ledger consumers.** Triggered when a loop-failure or resolved-turn archival message repeatedly fails processing. Instead of retrying forever every thirty seconds, the broker stops redelivering after ten attempts so a permanently failing message cannot spin indefinitely, while live stall recovery still protects any waiting turn.
-- **Detect and recover stalled turns while the server stays running.** Triggered when an active turn remains in a non-terminal phase past its stage deadline without advancing. The rule engine fires a deadline trigger that checks for queued work and either re-triggers the stuck stage within the existing retry budget or ends the turn explicitly, preserving zero idle traffic when no turns are active.
-- **Keep a wrong accusation in the accusation phase and document the intent.** Triggered when a player submits an incorrect accusation in a mystery case. The case stays in the accusation phase so the player can keep investigating or submit another accusation until a correct one unlocks the denouement, matching the existing mystery specification rather than adding a backward transition.
-- **Record failing persona loop identity, iteration count, and cap on the turn entity.** Triggered when a persona loop exhausts its budget or fails without exiting. The turn entity stores the loop identity, iterations used, and active iteration cap as structured graph facts alongside the failure reason so rules and queries can read them directly without fetching the prose detail object.
-- **Record turn start time, end time, and resume cap as graph facts.** Triggered when a turn is accepted, resumed, or reaches a terminal phase. The turn entity stores its start timestamp at creation, its end timestamp at completion or failure, and its active resume attempt cap alongside recorded resume attempts so timing and bounds are queryable and rule-matchable.
+- **Cap broker redeliveries on loop-failure and ledger consumers.** Triggered when a loop-failure or resolved-turn archival message repeatedly fails processing. Both durables—including existing durables when rebound—are capped at ten total deliveries so permanently failing messages stop spinning, while noting that prolonged outages can also exhaust the cap and stall recovery cannot reconstruct a missing ledger entry.
+- **Detect and revisit stalled turns while the server stays running.** Triggered when a turn stays in a non-terminal phase past its five-minute deadline. A phase-scoped deadline check runs and revisits after a delay while that same phase persists, leaving queued work alone, treating stale phase notifications harmlessly, and reusing the existing attempt budget and stranded-turn ending with zero global idle sweep.
+- **Keep a wrong accusation in the accusation phase and document the intent.** Triggered when a player submits an incorrect accusation in a mystery case. The case stays in the accusation phase without revealing which part was wrong so the player can keep investigating or submit a corrected accusation until a correct one unlocks the denouement.
+- **Record failing persona loop identity, iteration count, and role cap on the turn entity.** Triggered when a persona loop exhausts its budget or fails without exiting. The turn stores the loop identity, observed iteration count including zero, and the role's per-spawn iteration budget in the same failure write, even if detail storage fails.
+- **Record turn start time, end time, and resume cap as graph facts.** Triggered when a turn is accepted, resumed, or reaches its first terminal phase. The turn preserves its creation timestamp across later phase writes, records its first terminal timestamp without overwriting it on duplicates, and stores the active resume cap alongside recorded resume attempts.
 
 ## Why
 
@@ -19,15 +19,15 @@ Issue #3 identifies five turn-observability and bounding gaps verified at `6fce1
 1. `internal/stage/loopfailure.go:291` and `internal/ledger/stream.go:127` set `MaxDeliver: 0` (unlimited in `semengine@v0.1.0-alpha.15/natsclient/stream.go:37,889-890`), so an unhandled permanent failure redelivers forever.
 2. `internal/boot/engine.go:833-865` runs `resume.Reconciler` only at boot; a turn that stalls while the process stays up is never noticed.
 3. `internal/rulepack/caseflow.go:23-28` has no edge out of `accusation` on an incorrect accusation without documenting why.
-4. `internal/persona/failure.go:107-222` stores persona `LoopID` and `Iterations` only inside prose behind `turn.failure.ref`, unreadable by rules.
+4. `internal/persona/failure.go:107-222` stores persona `LoopID`, `Iterations`, and `Spec.MaxIterations` only inside prose behind `turn.failure.ref`, unreadable by rules.
 5. `internal/vocabulary/predicates.go:26-131` declares no `turn.time.*` predicates, and persona/resume caps exist only as Go constants (`internal/persona/spec.go:89-97`, `internal/resume/reconcile.go:64`).
 
 ## What Changes
 
-- Set positive `DefaultMaxDeliver` (`10`) on `LoopFailureWatcher.ConsumerConfig()` and `ledger.ConsumerConfig()`, updating tests and specs.
-- Add per-phase `SemEngine` `deadline` + `on_deadline` operational rules in `internal/rulepack` publishing `semmachina.turn.stalled`, wired to a durable live stall consumer backed by `resume.Reconciler` single-turn reconciliation.
-- Document the intentional `accusation`-retention rule in `internal/rulepack/caseflow.go` and `internal/caseflow/caseflow.go` with a regression test (unless the owner chooses Option B in `design.md` D3).
-- Declare and project `turn.loop.id`, `turn.loop.iterations`, `turn.loop.cap`, `turn.time.started`, `turn.time.ended`, and `turn.resume.cap` in `internal/vocabulary`, `internal/projectioncontract`, `internal/payload`, `internal/turn`, `internal/persona`, and `internal/resume`.
+- Set `MaxDeliver: 10` on `LoopFailureWatcher.ConsumerConfig()` and `ledger.ConsumerConfig()` (updating existing durables on rebind via `CreateOrUpdateConsumer`) without adding test-only production options.
+- Add per-phase `5m` operational `deadline` + `on_deadline` rules in `internal/rulepack` publishing `semmachina.turn.stalled.<phase>`, wired to a durable stall consumer that revisits via delayed redelivery while the same phase persists and reuses `resume.Reconciler`'s queue check, attempt budget, and `turn-stranded` disposition.
+- Document the intentional `accusation`-retention rule beside the caseflow transitions (`internal/rulepack/caseflow.go`, `internal/caseflow/caseflow.go`) and test two successive player accusations against the same case.
+- Declare and project `turn.loop.id`, `turn.loop.iterations` (including `0`), `turn.loop.cap` (`Spec.MaxIterations`), `turn.time.started`, `turn.time.ended`, and `turn.resume.cap` in `internal/vocabulary`, `internal/projectioncontract`, `internal/payload`, `internal/turn`, `internal/persona`, and `internal/resume`.
 
 ## Track
 
@@ -35,6 +35,6 @@ Issue #3 identifies five turn-observability and bounding gaps verified at `6fce1
 
 ## Non-goals
 
-- Upstream `SemEngine` substrate changes (all required primitives—`MaxDeliver`, `deadline`/`on_deadline` on `RULE_DEADLINES`, `ModeReconcile`—already ship in `semengine@v0.1.0-alpha.15`; this change is 100% game-repo work).
+- Upstream `SemEngine` substrate changes (all required primitives—`MaxDeliver` via `CreateOrUpdateConsumer`, `deadline`/`on_deadline` on `RULE_DEADLINES`, `DelayedDeliveryRetry`, `ModeReconcile`—already ship in `semengine@v0.1.0-alpha.15`; this change is 100% game-repo work).
 - Changing `MaxDeliver` on player-action intake, stage runners, or other consumers outside the two consumers named in #3.
-- Allowing world packages to override engine persona iteration caps or resume budgets.
+- Allowing world packages to override engine persona iteration caps or resume budgets, or adding child entities / successful-loop history.
