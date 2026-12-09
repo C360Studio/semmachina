@@ -419,57 +419,73 @@ func (r *crossSourceRuleReconciler) Reconcile(ctx context.Context, req projectio
 		return projection.MutationReceipt{}, fmt.Errorf("rule reconcile %s/%s on %s returned no entity",
 			req.Contract, req.Group, req.EntityID)
 	}
-	if !ruleGroupMatches(receipt.Entity, preds, req.Desired, req.Metadata.Source) {
+	if !ruleGroupMatches(receipt.Entity, preds, req.Desired, req.Metadata) {
 		return projection.MutationReceipt{}, fmt.Errorf("rule reconcile %s/%s on %s did not converge to desired group",
 			req.Contract, req.Group, req.EntityID)
 	}
 	return receipt, nil
 }
 
-func ruleGroupMatches(entity *graph.EntityState, preds map[string]struct{}, desired []message.Triple, defaultSource string) bool {
+func ruleGroupMatches(
+	entity *graph.EntityState,
+	preds map[string]struct{},
+	desired []message.Triple,
+	metadata projection.MutationMetadata,
+) bool {
 	if entity == nil {
 		return false
 	}
-	type tripleKey struct {
-		subject   string
-		predicate string
-		object    string
-		source    string
-	}
-	actual := make(map[tripleKey]int)
+	actual := make([]message.Triple, 0, len(desired))
 	for _, triple := range entity.Triples {
 		if _, ok := preds[triple.Predicate]; !ok {
 			continue
 		}
-		actual[tripleKey{
-			subject:   triple.Subject,
-			predicate: triple.Predicate,
-			object:    fmt.Sprint(triple.Object),
-			source:    triple.Source,
-		}]++
+		actual = append(actual, triple)
 	}
-	want := make(map[tripleKey]int, len(desired))
-	for _, triple := range desired {
-		src := triple.Source
-		if src == "" {
-			src = defaultSource
+	want := make([]message.Triple, len(desired))
+	for i, triple := range desired {
+		if triple.Source == "" {
+			triple.Source = metadata.Source
 		}
-		want[tripleKey{
-			subject:   triple.Subject,
-			predicate: triple.Predicate,
-			object:    fmt.Sprint(triple.Object),
-			source:    src,
-		}]++
+		if triple.Context == "" {
+			triple.Context = metadata.RequestID
+		}
+		if triple.Timestamp.IsZero() {
+			triple.Timestamp = metadata.Timestamp
+		}
+		want[i] = triple
 	}
-	if len(actual) != len(want) {
+	return canonicalTriplesEqual(actual, want)
+}
+
+func canonicalTriplesEqual(resident, desired []message.Triple) bool {
+	if len(resident) == 0 && len(desired) == 0 {
+		return true
+	}
+	if len(resident) != len(desired) {
 		return false
 	}
-	for k, n := range want {
-		if actual[k] != n {
-			return false
+	encode := func(triples []message.Triple) ([]string, bool) {
+		out := make([]string, len(triples))
+		for i, tr := range triples {
+			normalized := tr
+			normalized.Timestamp = tr.Timestamp.UTC()
+			if tr.ExpiresAt != nil {
+				exp := tr.ExpiresAt.UTC()
+				normalized.ExpiresAt = &exp
+			}
+			raw, err := json.Marshal(normalized)
+			if err != nil {
+				return nil, false
+			}
+			out[i] = string(raw)
 		}
+		slices.Sort(out)
+		return out, true
 	}
-	return true
+	left, okL := encode(resident)
+	right, okR := encode(desired)
+	return okL && okR && slices.Equal(left, right)
 }
 
 func ensureOperatorPlatformIdentity(ctx context.Context, client *natsclient.Client, org, platformID string) error {

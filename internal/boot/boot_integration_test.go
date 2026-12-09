@@ -1242,7 +1242,7 @@ func TestBoot_AnActionThroughTheSocketBecomesATurn(t *testing.T) {
 	}
 }
 
-// spec: runtime-composition / Boot composition validates and activates barriers in order
+// spec: runtime-composition / Runtime ports, readiness, and storage resolution are exact
 func TestBoot_ExplicitNonDefaultPlatformImportsWorldAndAcceptsAction(t *testing.T) {
 	requireBroker(t)
 	isolated, err := startBroker()

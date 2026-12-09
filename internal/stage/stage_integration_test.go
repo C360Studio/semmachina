@@ -1174,7 +1174,7 @@ func (l *loop) requireRetired(t *testing.T, phase vocabulary.TurnPhase, sequence
 
 // The pack is data the rule processor accepts, and the registration pass is what
 // makes that true.
-// spec: turn-sequencing / Turn progression is driven by the rule engine
+// spec: turn-sequencing / Rule-chain sequencing with conditional roll
 func TestRulePack_LoadsIntoTheRealRuleProcessorAndRefusesAnUndeclaredPredicate(t *testing.T) {
 	harness := testinfra.Require(t)
 

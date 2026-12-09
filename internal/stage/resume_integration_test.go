@@ -594,7 +594,7 @@ func (w *parkedWorld) attemptsOn(t *testing.T, entityID string) []any {
 // The twenty seconds are not a guess at a race. The assertion is that NOTHING
 // happens, so the window has to be long enough that a rescue would have arrived;
 // the same world's first hops land in well under a second (awaitTriggers, above).
-// spec: turn-sequencing / Turn progression is driven by the rule engine
+// spec: turn-sequencing / Crash recovery resumes from recorded phase
 func TestBootstrapReplay_RescuesNoParkedTurn(t *testing.T) {
 	world := startParkedWorld(t)
 	interpreting := subjectForPhase(t, vocabulary.PhaseInterpreting)

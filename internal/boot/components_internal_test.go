@@ -300,6 +300,12 @@ func (f *fakeRuleMutationClient) Reconcile(_ context.Context, req projection.Rec
 		if desired.Source == "" {
 			desired.Source = req.Metadata.Source
 		}
+		if desired.Context == "" {
+			desired.Context = req.Metadata.RequestID
+		}
+		if desired.Timestamp.IsZero() {
+			desired.Timestamp = req.Metadata.Timestamp
+		}
 		kept = append(kept, desired)
 	}
 	f.entity.Triples = kept
@@ -307,7 +313,7 @@ func (f *fakeRuleMutationClient) Reconcile(_ context.Context, req projection.Rec
 	return projection.MutationReceipt{Entity: f.entity.Clone(), KVRevision: f.rev}, nil
 }
 
-// spec: world-loading / Authoring-compatible world rule writes bind to selected-pack projections
+// spec: world-loading / World rules may not author the turn loop, dispatch personas, or write engine state
 func TestCrossSourceRuleReconciler_MixedClearReadFailureAndInterleavedForeignWrite(t *testing.T) {
 	const (
 		entityID  = "c360.local.w1.world.character.rook"
@@ -425,6 +431,96 @@ func TestCrossSourceRuleReconciler_MixedClearReadFailureAndInterleavedForeignWri
 			Metadata: projection.MutationMetadata{Source: "rule-pack", Timestamp: now},
 		}); err == nil {
 			t.Fatal("accepted unconverged final receipt")
+		}
+	})
+
+	t.Run("matching nonempty receipt with defaulted metadata succeeds", func(t *testing.T) {
+		client := &fakeRuleMutationClient{
+			rev:    5,
+			entity: &graph.EntityState{ID: entityID},
+		}
+		rec := &crossSourceRuleReconciler{client: client, contracts: indexContractPredicates(contracts)}
+		receipt, err := rec.Reconcile(t.Context(), projection.ReconcileMutation{
+			Contract: contract, Group: group, EntityID: entityID,
+			Desired: []message.Triple{{
+				Subject: entityID, Predicate: predicate, Object: "true", Datatype: "xsd:string",
+			}},
+			Metadata: projection.MutationMetadata{Source: "rule-pack", RequestID: "req-1", Timestamp: now},
+		})
+		if err != nil {
+			t.Fatalf("matching receipt failed: %v", err)
+		}
+		if receipt.KVRevision != 6 {
+			t.Fatalf("KVRevision = %d, want 6", receipt.KVRevision)
+		}
+	})
+
+	t.Run("changed-type receipt is refused", func(t *testing.T) {
+		client := &fakeRuleMutationClient{
+			rev:    5,
+			entity: &graph.EntityState{ID: entityID},
+		}
+		client.onReconcile = func(_ projection.ReconcileMutation) (projection.MutationReceipt, error) {
+			return projection.MutationReceipt{
+				Entity: &graph.EntityState{
+					ID: entityID,
+					Triples: []message.Triple{{
+						Subject: entityID, Predicate: predicate, Object: true,
+						Source: "rule-pack", Context: "req-1", Timestamp: now,
+					}},
+				},
+				KVRevision: 6,
+			}, nil
+		}
+		rec := &crossSourceRuleReconciler{client: client, contracts: indexContractPredicates(contracts)}
+		if _, err := rec.Reconcile(t.Context(), projection.ReconcileMutation{
+			Contract: contract, Group: group, EntityID: entityID,
+			Desired: []message.Triple{{
+				Subject: entityID, Predicate: predicate, Object: "true",
+			}},
+			Metadata: projection.MutationMetadata{Source: "rule-pack", RequestID: "req-1", Timestamp: now},
+		}); err == nil {
+			t.Fatal("reported success for boolean true when the requested value was the string \"true\"")
+		}
+	})
+
+	t.Run("changed-metadata receipt is refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			datatype string
+			context  string
+		}{
+			{name: "datatype mismatch", datatype: "xsd:boolean", context: "req-1"},
+			{name: "context mismatch", datatype: "xsd:string", context: "req-other"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &fakeRuleMutationClient{
+					rev:    5,
+					entity: &graph.EntityState{ID: entityID},
+				}
+				client.onReconcile = func(_ projection.ReconcileMutation) (projection.MutationReceipt, error) {
+					return projection.MutationReceipt{
+						Entity: &graph.EntityState{
+							ID: entityID,
+							Triples: []message.Triple{{
+								Subject: entityID, Predicate: predicate, Object: "true",
+								Datatype: tc.datatype, Source: "rule-pack", Context: tc.context, Timestamp: now,
+							}},
+						},
+						KVRevision: 6,
+					}, nil
+				}
+				rec := &crossSourceRuleReconciler{client: client, contracts: indexContractPredicates(contracts)}
+				if _, err := rec.Reconcile(t.Context(), projection.ReconcileMutation{
+					Contract: contract, Group: group, EntityID: entityID,
+					Desired: []message.Triple{{
+						Subject: entityID, Predicate: predicate, Object: "true", Datatype: "xsd:string",
+					}},
+					Metadata: projection.MutationMetadata{Source: "rule-pack", RequestID: "req-1", Timestamp: now},
+				}); err == nil {
+					t.Fatalf("accepted receipt with %s", tc.name)
+				}
+			})
 		}
 	})
 }
