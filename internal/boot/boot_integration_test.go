@@ -1244,7 +1244,15 @@ func TestBoot_AnActionThroughTheSocketBecomesATurn(t *testing.T) {
 
 // spec: runtime-composition / Boot composition validates and activates barriers in order
 func TestBoot_ExplicitNonDefaultPlatformImportsWorldAndAcceptsAction(t *testing.T) {
+	requireBroker(t)
+	isolated, err := startBroker()
+	if err != nil {
+		t.Fatalf("start isolated bare broker for non-default platform: %v", err)
+	}
+	t.Cleanup(func() { _ = isolated.Terminate() })
+
 	cfg := bootConfig(t)
+	cfg.NATSURL = isolated.URL
 	cfg.Platform = "dep1"
 	engine := startEngine(t, cfg)
 
@@ -1253,7 +1261,10 @@ func TestBoot_ExplicitNonDefaultPlatformImportsWorldAndAcceptsAction(t *testing.
 		t.Fatalf("the engine refused the submission on platform %q: %+v", cfg.Platform, response.Refusal)
 	}
 
-	store := graphStore(t)
+	store, err := graphio.NewStore(isolated.Client)
+	if err != nil {
+		t.Fatalf("graphio.NewStore: %v", err)
+	}
 	identity := turn.Identity{Org: cfg.Org, Platform: cfg.Platform, WorldNS: cfg.WorldNS, Template: "starter"}
 	turnEntityID, err := identity.EntityID(response.TurnID)
 	if err != nil {
