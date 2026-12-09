@@ -71,8 +71,9 @@ const pollInterval = 250 * time.Millisecond
 //   - AGENT, carrying persona tasks on agent.task.* — because Spawner.Run
 //     acknowledges the stage trigger when it PUBLISHES the task, not when the
 //     persona finishes. The real work then sits unacknowledged on AGENT, where
-//     upstream redelivers it (AckWait 90s, MaxDeliver 2, a 60s heartbeat, acking
-//     only on completion). A pass that read only TURN_STAGES would see nothing
+//     persona.Runner consumes and redelivers it under persona.Runner.ConsumerConfig
+//     and heartbeat-backed delivery settlement, acking only on completion. A pass
+//     that read only TURN_STAGES would see nothing
 //     queued for a turn whose adjudication is scheduled for redelivery in this
 //     very process, re-trigger it with a fresh task id, and buy two to three
 //     billed adjudications for one turn — two of them racing to write
@@ -320,36 +321,30 @@ func (q *WorkQueues) consumerAckFloor(ctx context.Context, name, label string) (
 	return info.AckFloor.Stream, nil
 }
 
-// taskAckFloor returns the sequence the agentic loop has finished every persona
-// task below.
+// taskAckFloor returns the sequence the persona runner has finished every
+// persona task below.
 //
 // # Found by FILTER SUBJECT, not by name
 //
-// Upstream's consumer name is `agentic-loop-` plus an UNEXPORTED sanitisation of
-// the subject, plus an optional operator-configured suffix
-// (processor/agentic-loop/component.go). Reconstructing that would be a cross-repo
-// coupling on a string this engine cannot see and an operator can change, and its
-// failure mode is the worst available: a name nobody binds looks exactly like a
-// deployment with no agentic loop, so a drifted guess reports an empty
-// acknowledgement floor and confidently concludes nothing is in flight —
-// inverting the fact being asked for. semstreams#733 asks for the name.
+// persona.Runner defaults its durable consumer name to persona.RunnerConsumerName
+// but allows callers to configure a custom ConsumerName. Coupling recovery to one
+// hard-coded consumer name would drift whenever a deployment overrides it, and
+// a drifted name looks indistinguishable from an absent consumer.
 //
-// This does not need it. A consumer is identified by WHAT IT FILTERS, which is
-// upstream's declared port subject and an ordinary subject contract — the same
-// one this engine's spawner already publishes onto. That is immune to the
-// sanitisation, immune to the suffix, and immune to a rename.
+// Identifying the durable consumer by WHAT IT FILTERS (`persona.TaskSubjectFilter`,
+// the same subject contract the spawner publishes onto) stays immune to custom
+// consumer names and renames, and captures every durable runner bound on AGENT.
 //
 // # An absent consumer REFUSES rather than reading as empty
 //
-// Nothing bound to agent.task.* means no persona can ever run: upstream's
-// consumers default to DeliverPolicy "new", so a task published while none exists
-// is not replayed later — it is simply never delivered. That is a deployment
-// where the turn loop cannot work at all, which is the same condition
-// stage.LoopFailureWatcher.Start already refuses to boot into. Answering "nothing
-// queued" here would be the silent inverse of the fact, and would re-trigger every
-// turn whose persona is mid-flight.
+// persona.Runner binds with DeliverPolicy "all" (DeliverAllPolicy), so retained
+// tasks published before the consumer binds are still eligible for delivery once
+// a runner attaches. Without a durable consumer on agent.task.*, however, this
+// pass has no acknowledgment floor to distinguish already-completed historical
+// tasks from pending ones. Answering "nothing queued" would risk re-triggering
+// turns whose retained persona tasks are still pending into a second billed spawn.
 //
-// The refusal is GLOBAL rather than per-turn on purpose: the condition is a
+// The refusal is GLOBAL rather than per-turn on purpose: the missing durable is a
 // property of the deployment, not of any turn, so reporting it once and declining
 // to act beats repeating it per turn while still acting on the rest.
 //

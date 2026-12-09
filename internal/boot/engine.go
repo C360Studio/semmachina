@@ -686,10 +686,11 @@ func (e *Engine) ensureActionStream(ctx context.Context) error {
 //
 // Starting e.agenticManager first ensures the prose artifact store is active
 // before the runner binds its durable `agent.task.*` consumer on AGENT.
-// Terminal tools were already registered all-or-nothing into e.tools during
-// component construction (e.registerAgenticTools); persona.Runner resolves
-// model endpoints from e.cfg.Models and dispatches terminal tools directly
-// against e.tools with engine-injected turn identity.
+// Terminal tools were already registered into e.tools during component
+// construction (e.registerAgenticTools), and boot propagates any registration
+// error before starting the runner; persona.Runner resolves model endpoints
+// from e.cfg.Models and dispatches terminal tools directly against e.tools
+// with engine-injected turn identity.
 func (e *Engine) startAgenticLoop(ctx context.Context) error {
 	if err := e.startManager(ctx, "agentic", e.agenticManager); err != nil {
 		return err
