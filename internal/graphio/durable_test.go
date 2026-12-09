@@ -448,3 +448,107 @@ func TestBindHeartbeatLane_KeepsRunningOnOrdinaryRetryAndIsolatesSiblings(t *tes
 			reboundCalls.Load(), reboundMsg.ackCount.Load(), handleA2.stopCount.Load())
 	}
 }
+
+// spec: runtime-composition / Durable consumers stop on lost delivery ownership
+func TestDurableConsumer_StaleStartDoesNotStopOrOverwriteReplacementHandle(t *testing.T) {
+	ctx := t.Context()
+	cfg := natsclient.StreamConsumerConfig{
+		StreamName:   "TEST_STREAM",
+		ConsumerName: "overlap-consumer",
+		AckWait:      2 * time.Second,
+	}
+
+	handleA := &fakeStopHandle{}
+	handleB := &fakeStopHandle{}
+	aBound := make(chan struct{})
+	releaseA := make(chan struct{})
+	var cbB func(context.Context, jetstream.Msg)
+	var bindCalls atomic.Int32
+
+	d := NewDurableConsumer(nil)
+	d.bindLane = func(_ context.Context, _ natsclient.StreamConsumerConfig, policy natsclient.HeartbeatDeliveryPolicy) (durableStopper, error) {
+		switch bindCalls.Add(1) {
+		case 1:
+			// Simulate Start A losing ownership during startup, stopping its handle,
+			// releasing its durable claim, and pausing right before publishing its handle.
+			h, err := bindHeartbeatLane(
+				ctx,
+				cfg.StreamName,
+				cfg.ConsumerName,
+				slog.New(&recordHandler{}),
+				func(bindCtx context.Context, cb func(context.Context, jetstream.Msg)) (*fakeStopHandle, error) {
+					cb(bindCtx, &fakeJSMsg{data: []byte("a-lost"), metadataErr: errors.New("lost metadata")})
+					return handleA, nil
+				},
+				func(msgCtx context.Context, msg jetstream.Msg) natsclient.DeliveryResult {
+					return natsclient.ConsumeDeliveryWithHeartbeat(msgCtx, msg, policy)
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			close(aBound)
+			<-releaseA
+			return h, nil
+		case 2:
+			return bindHeartbeatLane(
+				ctx,
+				cfg.StreamName,
+				cfg.ConsumerName,
+				slog.New(&recordHandler{}),
+				func(_ context.Context, cb func(context.Context, jetstream.Msg)) (*fakeStopHandle, error) {
+					cbB = cb
+					return handleB, nil
+				},
+				func(msgCtx context.Context, msg jetstream.Msg) natsclient.DeliveryResult {
+					return natsclient.ConsumeDeliveryWithHeartbeat(msgCtx, msg, policy)
+				},
+			)
+		default:
+			return nil, errors.New("unexpected bind call")
+		}
+	}
+
+	var bProcessed atomic.Int32
+	aDone := make(chan error, 1)
+	go func() {
+		aDone <- d.ConsumeDurable(ctx, cfg, 200*time.Millisecond, func(context.Context, []byte) error {
+			return nil
+		})
+	}()
+	<-aBound
+
+	// Start B acquires the released durable and publishes its live handle while A is paused.
+	if err := d.ConsumeDurable(ctx, cfg, 200*time.Millisecond, func(context.Context, []byte) error {
+		bProcessed.Add(1)
+		return nil
+	}); err != nil {
+		t.Fatalf("Start B ConsumeDurable: %v", err)
+	}
+
+	// Resume stale Start A; it must neither stop B nor overwrite B in d.handles.
+	close(releaseA)
+	if err := <-aDone; err != nil {
+		t.Fatalf("Start A ConsumeDurable: %v", err)
+	}
+
+	if handleB.stopCount.Load() != 0 {
+		t.Fatalf("stale Start A stopped replacement handle B (%d times), want 0", handleB.stopCount.Load())
+	}
+	if handleA.stopCount.Load() == 0 {
+		t.Fatal("stale Start A handle was never stopped")
+	}
+
+	msg := &fakeJSMsg{data: []byte("after-a-resumed"), metadata: &jetstream.MsgMetadata{NumDelivered: 1}}
+	cbB(ctx, msg)
+	if bProcessed.Load() != 1 || msg.ackCount.Load() != 1 {
+		t.Fatalf("replacement B did not process delivery after stale A resumed: processed=%d ack=%d",
+			bProcessed.Load(), msg.ackCount.Load())
+	}
+
+	// Stopping the consumer must stop handle B, proving B (not A) remained installed.
+	d.StopConsumer(cfg.StreamName, cfg.ConsumerName)
+	if handleB.stopCount.Load() != 1 {
+		t.Fatalf("StopConsumer stop count on handle B = %d, want 1", handleB.stopCount.Load())
+	}
+}

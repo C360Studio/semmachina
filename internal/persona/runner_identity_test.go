@@ -249,3 +249,66 @@ func TestRunner_ValidateTaskBoundary_RejectsMissingOrMalformedRoleIdentityWithZe
 		})
 	}
 }
+
+type fakeRunnerStopHandle struct {
+	stopCount atomic.Int32
+}
+
+func (h *fakeRunnerStopHandle) Stop() {
+	h.stopCount.Add(1)
+}
+
+// spec: runtime-composition / Durable consumers stop on lost delivery ownership
+func TestRunner_StaleStartDoesNotStopOrOverwriteReplacementHandle(t *testing.T) {
+	chat := &countingChatClient{}
+	runner := newIdentityGuardTestRunner(t, chat)
+
+	handleA := &fakeRunnerStopHandle{}
+	handleB := &fakeRunnerStopHandle{}
+	aBound := make(chan struct{})
+	releaseA := make(chan struct{})
+	var bindCalls atomic.Int32
+
+	runner.bindConsumer = func(_ context.Context, _ natsclient.StreamConsumerConfig, _ natsclient.HeartbeatDeliveryPolicy) (interface{ Stop() }, error) {
+		switch bindCalls.Add(1) {
+		case 1:
+			// Simulate Start A losing ownership and pausing before handle publication.
+			handleA.Stop()
+			close(aBound)
+			<-releaseA
+			return handleA, nil
+		case 2:
+			return handleB, nil
+		default:
+			return nil, errors.New("unexpected bind call")
+		}
+	}
+
+	aDone := make(chan error, 1)
+	go func() {
+		aDone <- runner.Start(t.Context())
+	}()
+	<-aBound
+
+	if err := runner.Start(t.Context()); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+
+	close(releaseA)
+	if err := <-aDone; err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+
+	if handleB.stopCount.Load() != 0 {
+		t.Fatalf("stale Start A stopped replacement handle B (%d times), want 0", handleB.stopCount.Load())
+	}
+	if handleA.stopCount.Load() == 0 {
+		t.Fatal("stale Start A handle was never stopped")
+	}
+
+	// Stopping the runner must stop handle B, proving B remained installed.
+	runner.Stop()
+	if handleB.stopCount.Load() != 1 {
+		t.Fatalf("Runner.Stop stop count on handle B = %d, want 1", handleB.stopCount.Load())
+	}
+}

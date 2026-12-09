@@ -129,10 +129,12 @@ type Runner struct {
 	logger        *slog.Logger
 	now           func() time.Time
 	newClient     func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error)
+	bindConsumer  func(context.Context, natsclient.StreamConsumerConfig, natsclient.HeartbeatDeliveryPolicy) (interface{ Stop() }, error)
 
-	mu      sync.Mutex
-	handle  interface{ Stop() }
-	pending map[string]*pendingSlot
+	mu       sync.Mutex
+	startGen uint64
+	handle   interface{ Stop() }
+	pending  map[string]*pendingSlot
 }
 
 // NewRunner validates cfg and constructs an idle Runner.
@@ -223,8 +225,10 @@ func (r *Runner) ConsumerConfig() natsclient.StreamConsumerConfig {
 // Start binds the durable agent.task.* consumer on AGENT and begins serving
 // persona tasks.
 func (r *Runner) Start(ctx context.Context) error {
-	if _, err := r.client.GetStream(ctx, TaskStream); err != nil {
-		return fmt.Errorf("persona runner: open %s stream: %w", TaskStream, err)
+	if r.bindConsumer == nil {
+		if _, err := r.client.GetStream(ctx, TaskStream); err != nil {
+			return fmt.Errorf("persona runner: open %s stream: %w", TaskStream, err)
+		}
 	}
 	cfg := r.ConsumerConfig()
 	retry, err := natsclient.DelayedDeliveryRetry(r.retryDelay)
@@ -245,22 +249,41 @@ func (r *Runner) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("persona runner: validate consumer policy: %w", err)
 	}
-	handle, err := graphio.BindHeartbeatConsumer(ctx, r.client, cfg, policy, r.logger)
+	r.mu.Lock()
+	r.startGen++
+	gen := r.startGen
+	r.mu.Unlock()
+
+	var handle interface{ Stop() }
+	if r.bindConsumer != nil {
+		handle, err = r.bindConsumer(ctx, cfg, policy)
+	} else {
+		handle, err = graphio.BindHeartbeatConsumer(ctx, r.client, cfg, policy, r.logger)
+	}
 	if err != nil {
 		return fmt.Errorf("persona runner: bind consumer %s: %w", r.consumerName, err)
 	}
 	r.mu.Lock()
-	if r.handle != nil {
-		r.handle.Stop()
+	if r.startGen != gen {
+		r.mu.Unlock()
+		if handle != nil {
+			handle.Stop()
+		}
+		return nil
 	}
+	prev := r.handle
 	r.handle = handle
 	r.mu.Unlock()
+	if prev != nil {
+		prev.Stop()
+	}
 	return nil
 }
 
 // Stop releases the runner's durable consumer subscription.
 func (r *Runner) Stop() {
 	r.mu.Lock()
+	r.startGen++
 	handle := r.handle
 	r.handle = nil
 	r.mu.Unlock()

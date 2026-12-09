@@ -150,17 +150,21 @@ func BindHeartbeatConsumer(
 // ConsumeInternalStreamWithConfig and ConsumeDeliveryWithHeartbeat.
 // shortcut: remove in #7 when turn/ledger/egress/caseflow/stage consume directly via ConsumeStreamWithConfig
 type DurableConsumer struct {
-	client  *natsclient.Client
-	mu      sync.Mutex
-	handles map[string]durableStopper
+	client      *natsclient.Client
+	bindLane    func(context.Context, natsclient.StreamConsumerConfig, natsclient.HeartbeatDeliveryPolicy) (durableStopper, error)
+	mu          sync.Mutex
+	nextGen     uint64
+	generations map[string]uint64
+	handles     map[string]durableStopper
 }
 
 // NewDurableConsumer wraps a SemEngine NATS client for durable heartbeat-fenced
 // stream consumption.
 func NewDurableConsumer(client *natsclient.Client) *DurableConsumer {
 	return &DurableConsumer{
-		client:  client,
-		handles: make(map[string]durableStopper),
+		client:      client,
+		generations: make(map[string]uint64),
+		handles:     make(map[string]durableStopper),
 	}
 }
 
@@ -172,7 +176,7 @@ func (d *DurableConsumer) ConsumeDurable(
 	heartbeat time.Duration,
 	handler func(context.Context, []byte) error,
 ) error {
-	if d == nil || d.client == nil {
+	if d == nil || (d.client == nil && d.bindLane == nil) {
 		return errors.New("durable consumer requires a NATS client")
 	}
 	if handler == nil {
@@ -196,17 +200,42 @@ func (d *DurableConsumer) ConsumeDurable(
 	if err != nil {
 		return fmt.Errorf("validate durable consumer policy %q: %w", cfg.ConsumerName, err)
 	}
-	handle, err := BindHeartbeatConsumer(ctx, d.client, cfg, policy, slog.Default())
+	key := cfg.StreamName + "/" + cfg.ConsumerName
+	d.mu.Lock()
+	d.nextGen++
+	gen := d.nextGen
+	if d.generations == nil {
+		d.generations = make(map[string]uint64)
+	}
+	d.generations[key] = gen
+	d.mu.Unlock()
+
+	var handle durableStopper
+	if d.bindLane != nil {
+		handle, err = d.bindLane(ctx, cfg, policy)
+	} else {
+		handle, err = BindHeartbeatConsumer(ctx, d.client, cfg, policy, slog.Default())
+	}
 	if err != nil {
 		return err
 	}
-	key := cfg.StreamName + "/" + cfg.ConsumerName
 	d.mu.Lock()
-	if prev := d.handles[key]; prev != nil {
-		prev.Stop()
+	if d.generations[key] != gen {
+		d.mu.Unlock()
+		if handle != nil {
+			handle.Stop()
+		}
+		return nil
+	}
+	prev := d.handles[key]
+	if d.handles == nil {
+		d.handles = make(map[string]durableStopper)
 	}
 	d.handles[key] = handle
 	d.mu.Unlock()
+	if prev != nil {
+		prev.Stop()
+	}
 	return nil
 }
 
@@ -217,6 +246,11 @@ func (d *DurableConsumer) StopConsumer(streamName, consumerName string) {
 	}
 	key := streamName + "/" + consumerName
 	d.mu.Lock()
+	d.nextGen++
+	if d.generations == nil {
+		d.generations = make(map[string]uint64)
+	}
+	d.generations[key] = d.nextGen
 	handle := d.handles[key]
 	delete(d.handles, key)
 	d.mu.Unlock()
@@ -231,6 +265,10 @@ func (d *DurableConsumer) StopAllConsumers() {
 		return
 	}
 	d.mu.Lock()
+	d.nextGen++
+	for key := range d.generations {
+		d.generations[key] = d.nextGen
+	}
 	handles := d.handles
 	d.handles = make(map[string]durableStopper)
 	d.mu.Unlock()
