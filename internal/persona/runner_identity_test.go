@@ -312,3 +312,51 @@ func TestRunner_StaleStartDoesNotStopOrOverwriteReplacementHandle(t *testing.T) 
 		t.Fatalf("Runner.Stop stop count on handle B = %d, want 1", handleB.stopCount.Load())
 	}
 }
+
+// spec: runtime-composition / Durable consumers stop on lost delivery ownership
+func TestRunner_FailedCompetingStartLeavesHealthyConsumerRunning(t *testing.T) {
+	chat := &countingChatClient{}
+	runner := newIdentityGuardTestRunner(t, chat)
+
+	handleA := &fakeRunnerStopHandle{}
+	aBound := make(chan struct{})
+	releaseA := make(chan struct{})
+	var bindCalls atomic.Int32
+	dupErr := errors.New("consumer already active")
+
+	runner.bindConsumer = func(_ context.Context, _ natsclient.StreamConsumerConfig, _ natsclient.HeartbeatDeliveryPolicy) (interface{ Stop() }, error) {
+		switch bindCalls.Add(1) {
+		case 1:
+			close(aBound)
+			<-releaseA
+			return handleA, nil
+		case 2:
+			return nil, dupErr
+		default:
+			return nil, errors.New("unexpected bind call")
+		}
+	}
+
+	aDone := make(chan error, 1)
+	go func() {
+		aDone <- runner.Start(t.Context())
+	}()
+	<-aBound
+
+	if err := runner.Start(t.Context()); !errors.Is(err, dupErr) {
+		t.Fatalf("Start B err = %v, want %v", err, dupErr)
+	}
+
+	close(releaseA)
+	if err := <-aDone; err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	if handleA.stopCount.Load() != 0 {
+		t.Fatalf("failed competing bind stopped sole healthy handle %d times, want 0", handleA.stopCount.Load())
+	}
+
+	runner.Stop()
+	if handleA.stopCount.Load() != 1 {
+		t.Fatalf("Runner.Stop stop count on handle A = %d, want 1", handleA.stopCount.Load())
+	}
+}

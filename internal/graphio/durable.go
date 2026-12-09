@@ -150,21 +150,22 @@ func BindHeartbeatConsumer(
 // ConsumeInternalStreamWithConfig and ConsumeDeliveryWithHeartbeat.
 // shortcut: remove in #7 when turn/ledger/egress/caseflow/stage consume directly via ConsumeStreamWithConfig
 type DurableConsumer struct {
-	client      *natsclient.Client
-	bindLane    func(context.Context, natsclient.StreamConsumerConfig, natsclient.HeartbeatDeliveryPolicy) (durableStopper, error)
-	mu          sync.Mutex
-	nextGen     uint64
-	generations map[string]uint64
-	handles     map[string]durableStopper
+	client       *natsclient.Client
+	bindLane     func(context.Context, natsclient.StreamConsumerConfig, natsclient.HeartbeatDeliveryPolicy) (durableStopper, error)
+	mu           sync.Mutex
+	nextGen      uint64
+	stopAllGen   uint64
+	publishedGen map[string]uint64
+	handles      map[string]durableStopper
 }
 
 // NewDurableConsumer wraps a SemEngine NATS client for durable heartbeat-fenced
 // stream consumption.
 func NewDurableConsumer(client *natsclient.Client) *DurableConsumer {
 	return &DurableConsumer{
-		client:      client,
-		generations: make(map[string]uint64),
-		handles:     make(map[string]durableStopper),
+		client:       client,
+		publishedGen: make(map[string]uint64),
+		handles:      make(map[string]durableStopper),
 	}
 }
 
@@ -204,10 +205,6 @@ func (d *DurableConsumer) ConsumeDurable(
 	d.mu.Lock()
 	d.nextGen++
 	gen := d.nextGen
-	if d.generations == nil {
-		d.generations = make(map[string]uint64)
-	}
-	d.generations[key] = gen
 	d.mu.Unlock()
 
 	var handle durableStopper
@@ -220,13 +217,17 @@ func (d *DurableConsumer) ConsumeDurable(
 		return err
 	}
 	d.mu.Lock()
-	if d.generations[key] != gen {
+	if gen <= d.stopAllGen || gen <= d.publishedGen[key] {
 		d.mu.Unlock()
 		if handle != nil {
 			handle.Stop()
 		}
 		return nil
 	}
+	if d.publishedGen == nil {
+		d.publishedGen = make(map[string]uint64)
+	}
+	d.publishedGen[key] = gen
 	prev := d.handles[key]
 	if d.handles == nil {
 		d.handles = make(map[string]durableStopper)
@@ -247,10 +248,10 @@ func (d *DurableConsumer) StopConsumer(streamName, consumerName string) {
 	key := streamName + "/" + consumerName
 	d.mu.Lock()
 	d.nextGen++
-	if d.generations == nil {
-		d.generations = make(map[string]uint64)
+	if d.publishedGen == nil {
+		d.publishedGen = make(map[string]uint64)
 	}
-	d.generations[key] = d.nextGen
+	d.publishedGen[key] = d.nextGen
 	handle := d.handles[key]
 	delete(d.handles, key)
 	d.mu.Unlock()
@@ -266,9 +267,7 @@ func (d *DurableConsumer) StopAllConsumers() {
 	}
 	d.mu.Lock()
 	d.nextGen++
-	for key := range d.generations {
-		d.generations[key] = d.nextGen
-	}
+	d.stopAllGen = d.nextGen
 	handles := d.handles
 	d.handles = make(map[string]durableStopper)
 	d.mu.Unlock()

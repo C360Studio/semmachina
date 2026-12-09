@@ -552,3 +552,88 @@ func TestDurableConsumer_StaleStartDoesNotStopOrOverwriteReplacementHandle(t *te
 		t.Fatalf("StopConsumer stop count on handle B = %d, want 1", handleB.stopCount.Load())
 	}
 }
+
+// spec: runtime-composition / Durable consumers stop on lost delivery ownership
+func TestDurableConsumer_FailedCompetingStartLeavesHealthyConsumerRunning(t *testing.T) {
+	ctx := t.Context()
+	cfg := natsclient.StreamConsumerConfig{
+		StreamName:   "TEST_STREAM",
+		ConsumerName: "failed-competing-consumer",
+		AckWait:      2 * time.Second,
+	}
+
+	handleA := &fakeStopHandle{}
+	aBound := make(chan struct{})
+	releaseA := make(chan struct{})
+	var cbA func(context.Context, jetstream.Msg)
+	var bindCalls atomic.Int32
+	dupErr := errors.New("consumer already active")
+
+	d := NewDurableConsumer(nil)
+	d.bindLane = func(_ context.Context, _ natsclient.StreamConsumerConfig, policy natsclient.HeartbeatDeliveryPolicy) (durableStopper, error) {
+		switch bindCalls.Add(1) {
+		case 1:
+			h, err := bindHeartbeatLane(
+				ctx,
+				cfg.StreamName,
+				cfg.ConsumerName,
+				slog.New(&recordHandler{}),
+				func(_ context.Context, cb func(context.Context, jetstream.Msg)) (*fakeStopHandle, error) {
+					cbA = cb
+					return handleA, nil
+				},
+				func(msgCtx context.Context, msg jetstream.Msg) natsclient.DeliveryResult {
+					return natsclient.ConsumeDeliveryWithHeartbeat(msgCtx, msg, policy)
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			close(aBound)
+			<-releaseA
+			return h, nil
+		case 2:
+			return nil, dupErr
+		default:
+			return nil, errors.New("unexpected bind call")
+		}
+	}
+
+	var aProcessed atomic.Int32
+	aDone := make(chan error, 1)
+	go func() {
+		aDone <- d.ConsumeDurable(ctx, cfg, 200*time.Millisecond, func(context.Context, []byte) error {
+			aProcessed.Add(1)
+			return nil
+		})
+	}()
+	<-aBound
+
+	// Start B fails while Start A holds the durable claim and pauses before publication.
+	if err := d.ConsumeDurable(ctx, cfg, 200*time.Millisecond, func(context.Context, []byte) error {
+		return nil
+	}); !errors.Is(err, dupErr) {
+		t.Fatalf("Start B ConsumeDurable err = %v, want %v", err, dupErr)
+	}
+
+	// Start A resumes and must install its healthy handle without stopping it.
+	close(releaseA)
+	if err := <-aDone; err != nil {
+		t.Fatalf("Start A ConsumeDurable: %v", err)
+	}
+	if handleA.stopCount.Load() != 0 {
+		t.Fatalf("failed competing bind stopped sole healthy handle %d times, want 0", handleA.stopCount.Load())
+	}
+
+	msg := &fakeJSMsg{data: []byte("still-healthy"), metadata: &jetstream.MsgMetadata{NumDelivered: 1}}
+	cbA(ctx, msg)
+	if aProcessed.Load() != 1 || msg.ackCount.Load() != 1 {
+		t.Fatalf("healthy Start A did not process delivery after failed B: processed=%d ack=%d",
+			aProcessed.Load(), msg.ackCount.Load())
+	}
+
+	d.StopConsumer(cfg.StreamName, cfg.ConsumerName)
+	if handleA.stopCount.Load() != 1 {
+		t.Fatalf("StopConsumer stop count on handle A = %d, want 1", handleA.stopCount.Load())
+	}
+}

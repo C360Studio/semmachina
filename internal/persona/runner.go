@@ -131,10 +131,11 @@ type Runner struct {
 	newClient     func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error)
 	bindConsumer  func(context.Context, natsclient.StreamConsumerConfig, natsclient.HeartbeatDeliveryPolicy) (interface{ Stop() }, error)
 
-	mu       sync.Mutex
-	startGen uint64
-	handle   interface{ Stop() }
-	pending  map[string]*pendingSlot
+	mu           sync.Mutex
+	nextStartGen uint64
+	publishedGen uint64
+	handle       interface{ Stop() }
+	pending      map[string]*pendingSlot
 }
 
 // NewRunner validates cfg and constructs an idle Runner.
@@ -250,8 +251,8 @@ func (r *Runner) Start(ctx context.Context) error {
 		return fmt.Errorf("persona runner: validate consumer policy: %w", err)
 	}
 	r.mu.Lock()
-	r.startGen++
-	gen := r.startGen
+	r.nextStartGen++
+	gen := r.nextStartGen
 	r.mu.Unlock()
 
 	var handle interface{ Stop() }
@@ -264,13 +265,14 @@ func (r *Runner) Start(ctx context.Context) error {
 		return fmt.Errorf("persona runner: bind consumer %s: %w", r.consumerName, err)
 	}
 	r.mu.Lock()
-	if r.startGen != gen {
+	if gen <= r.publishedGen {
 		r.mu.Unlock()
 		if handle != nil {
 			handle.Stop()
 		}
 		return nil
 	}
+	r.publishedGen = gen
 	prev := r.handle
 	r.handle = handle
 	r.mu.Unlock()
@@ -283,7 +285,8 @@ func (r *Runner) Start(ctx context.Context) error {
 // Stop releases the runner's durable consumer subscription.
 func (r *Runner) Stop() {
 	r.mu.Lock()
-	r.startGen++
+	r.nextStartGen++
+	r.publishedGen = r.nextStartGen
 	handle := r.handle
 	r.handle = nil
 	r.mu.Unlock()
