@@ -4,7 +4,9 @@ import type { SessionState } from './session-machine';
 import {
 	createInMemoryLockManager,
 	createSessionController,
-	type LockManagerLike
+	createStorageLockManager,
+	type LockManagerLike,
+	type StorageLike
 } from './session-controller';
 import type { WebSocketLike } from './player-socket';
 
@@ -730,5 +732,186 @@ describe('session controller', () => {
 			)
 		).rejects.toMatchObject({ name: 'AbortError' });
 		expect(ran).toBe(false);
+	});
+
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
+	it('coordinates shared logout and exclusive login across two independent storage-lock realms without navigator.locks', async () => {
+		const SECOND_SESSION_CSRF = 'y'.repeat(43);
+		const backing = new Map<string, string>();
+		const listenersA = new Set<() => void>();
+		const listenersB = new Set<() => void>();
+		const makeTarget = (listeners: Set<() => void>) => ({
+			addEventListener(type: string, listener: () => void) {
+				if (type === 'storage') listeners.add(listener);
+			},
+			removeEventListener(type: string, listener: () => void) {
+				if (type === 'storage') listeners.delete(listener);
+			}
+		});
+		const notifyOther = (other: Set<() => void>) => {
+			for (const listener of [...other]) listener();
+		};
+		const makeStorage = (otherListeners: Set<() => void>): StorageLike => ({
+			get length() {
+				return backing.size;
+			},
+			key(index: number) {
+				return [...backing.keys()][index] ?? null;
+			},
+			getItem(key: string) {
+				return backing.get(key) ?? null;
+			},
+			setItem(key: string, value: string) {
+				backing.set(key, value);
+				notifyOther(otherListeners);
+			},
+			removeItem(key: string) {
+				backing.delete(key);
+				notifyOther(otherListeners);
+			}
+		});
+
+		// Two completely separate lock manager instances with zero shared in-memory state.
+		const realmALocks = createStorageLockManager(makeStorage(listenersB), makeTarget(listenersA));
+		const realmBLocks = createStorageLockManager(makeStorage(listenersA), makeTarget(listenersB));
+
+		let resolveLogoutA!: (value: Response) => void;
+		const sequence: string[] = [];
+		const fetchA = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) {
+				sequence.push('A:preauth');
+				return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			}
+			if (url.endsWith('/login')) {
+				sequence.push('A:login');
+				return Promise.resolve(response(200, { csrf: SESSION_CSRF }));
+			}
+			sequence.push('A:logout:start');
+			return new Promise<Response>((resolve) => {
+				resolveLogoutA = (value) => {
+					sequence.push('A:logout:settled');
+					resolve(value);
+				};
+			});
+		});
+		const fetchB = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) {
+				sequence.push('B:preauth');
+				return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			}
+			sequence.push('B:login');
+			return Promise.resolve(response(200, { csrf: SECOND_SESSION_CSRF }));
+		});
+
+		const tabA = setup(fetchA as unknown as typeof fetch, { locks: realmALocks });
+		const tabB = setup(fetchB as unknown as typeof fetch, { locks: realmBLocks });
+
+		tabA.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret-a' });
+		await vi.waitFor(() => expect(tabA.controller.getState().tag).toBe('connecting'));
+		tabA.controller.dispatch({ type: 'LogoutRequested' });
+		expect(tabA.controller.getState().tag).toBe('signed_out');
+
+		// Storage lease holds no secrets or CSRF values.
+		const snapshotDuringLogout = JSON.stringify([...backing.entries()]);
+		expect(snapshotDuringLogout).not.toContain('secret-a');
+		expect(snapshotDuringLogout).not.toContain(SESSION_CSRF);
+		expect(snapshotDuringLogout).not.toContain(PREAUTH_CSRF);
+
+		tabB.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret-b' });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(sequence).toEqual(['A:preauth', 'A:login', 'A:logout:start']);
+
+		resolveLogoutA(new Response(null, { status: 204 }));
+		await vi.waitFor(() =>
+			expect(tabB.controller.getState()).toMatchObject({
+				tag: 'connecting',
+				sessionCsrf: SECOND_SESSION_CSRF
+			})
+		);
+		expect(sequence).toEqual([
+			'A:preauth',
+			'A:login',
+			'A:logout:start',
+			'A:logout:settled',
+			'B:preauth',
+			'B:login'
+		]);
+		expect(backing.size).toBe(0);
+	});
+
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
+	it('delivers or revokes every minted session when destroy occurs on either side of exclusive lock callback completion', async () => {
+		// Side 1: destroy() BEFORE login settles (inside callback before continuation resumes) -> MUST revoke via logout.
+		let resolveLoginBeforeDestroy!: (value: Response) => void;
+		const beforeDestroyLogouts: string[] = [];
+		const beforeDestroyFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			if (url.endsWith('/login')) {
+				return new Promise<Response>((resolve) => {
+					resolveLoginBeforeDestroy = resolve;
+				});
+			}
+			beforeDestroyLogouts.push((init?.headers as Record<string, string>)['x-csrf-token']);
+			return Promise.resolve(new Response(null, { status: 204 }));
+		});
+		const beforeSide = setup(beforeDestroyFetch as unknown as typeof fetch);
+		const beforeStates: string[] = [];
+		beforeSide.controller.subscribe((state) => beforeStates.push(state.tag));
+		beforeSide.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret' });
+		await vi.waitFor(() => expect(beforeDestroyFetch).toHaveBeenCalledTimes(2));
+		beforeSide.controller.destroy();
+		resolveLoginBeforeDestroy(response(200, { csrf: SESSION_CSRF }));
+		await vi.waitFor(() => expect(beforeDestroyLogouts).toEqual([SESSION_CSRF]));
+		expect(beforeStates).toEqual(['signed_out', 'authenticating']);
+		expect(beforeSide.sockets).toHaveLength(0);
+
+		// Side 2: destroy() AFTER exclusive lock callback completes while outer lock promise is still settling -> MUST already be delivered (never silently dropped).
+		let signalCallbackCompleted!: () => void;
+		const callbackCompleted = new Promise<void>((resolve) => {
+			signalCallbackCompleted = resolve;
+		});
+		let releaseOuterLock!: () => void;
+		const outerLockRelease = new Promise<void>((resolve) => {
+			releaseOuterLock = resolve;
+		});
+		const controlledLocks: LockManagerLike = {
+			async request(_name, _options, callback) {
+				const result = await callback();
+				signalCallbackCompleted();
+				await outerLockRelease;
+				return result;
+			}
+		};
+		const afterDestroyLogouts: string[] = [];
+		const afterDestroyFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			if (url.endsWith('/login')) return Promise.resolve(response(200, { csrf: SESSION_CSRF }));
+			afterDestroyLogouts.push((init?.headers as Record<string, string>)['x-csrf-token']);
+			return Promise.resolve(new Response(null, { status: 204 }));
+		});
+		const afterSide = setup(afterDestroyFetch as unknown as typeof fetch, {
+			locks: controlledLocks
+		});
+		const afterStates: string[] = [];
+		afterSide.controller.subscribe((state) => afterStates.push(state.tag));
+		afterSide.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret' });
+		await callbackCompleted;
+
+		// Session MUST already have been delivered inside the callback before the outer lock settles.
+		expect(afterStates).toEqual(['signed_out', 'authenticating', 'connecting']);
+		expect(afterSide.sockets).toHaveLength(1);
+
+		afterSide.controller.destroy();
+		expect(afterSide.sockets[0].close).toHaveBeenCalledOnce();
+		releaseOuterLock();
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(afterStates).toEqual(['signed_out', 'authenticating', 'connecting']);
+		expect(afterDestroyLogouts).toEqual([]);
 	});
 });

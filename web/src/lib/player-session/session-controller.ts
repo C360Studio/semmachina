@@ -32,6 +32,205 @@ export interface SessionControllerDependencies {
 }
 
 const SESSION_COOKIE_LOCK_NAME = 'semmachina:session-cookie';
+const STORAGE_LOCK_PREFIX = 'semmachina:lock:';
+const STORAGE_LEASE_TTL_MS = 30_000;
+const STORAGE_HEARTBEAT_MS = 10_000;
+const STORAGE_POLL_MS = 20;
+
+export interface StorageLike {
+	readonly length: number;
+	key(index: number): string | null;
+	getItem(key: string): string | null;
+	setItem(key: string, value: string): void;
+	removeItem(key: string): void;
+}
+
+interface StorageEventTargetLike {
+	addEventListener?(type: string, listener: () => void): void;
+	removeEventListener?(type: string, listener: () => void): void;
+}
+
+let storageLockSequence = 0;
+
+function nextStorageLockId(): string {
+	storageLockSequence += 1;
+	const random =
+		typeof globalThis.crypto?.randomUUID === 'function'
+			? globalThis.crypto.randomUUID()
+			: Math.random().toString(36).slice(2);
+	return `${Date.now().toString(36).padStart(10, '0')}-${storageLockSequence.toString(36).padStart(6, '0')}-${random}`;
+}
+
+function readLiveStorageLeases(
+	storage: StorageLike,
+	prefix: string,
+	now: number
+): Array<{ readonly key: string; readonly mode: SessionCookieLockMode; readonly id: string }> {
+	const keys: string[] = [];
+	for (let index = 0; index < storage.length; index += 1) {
+		const key = storage.key(index);
+		if (key !== null && key.startsWith(prefix)) keys.push(key);
+	}
+	const live: Array<{
+		readonly key: string;
+		readonly mode: SessionCookieLockMode;
+		readonly id: string;
+	}> = [];
+	for (const key of keys) {
+		const raw = storage.getItem(key);
+		const expiresAt = raw === null ? Number.NaN : Number(raw);
+		if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+			try {
+				storage.removeItem(key);
+			} catch {
+				// Best-effort sweep of expired lease keys.
+			}
+			continue;
+		}
+		const suffix = key.slice(prefix.length);
+		const separator = suffix.indexOf(':');
+		if (separator === -1) continue;
+		const mode = suffix.slice(0, separator);
+		const id = suffix.slice(separator + 1);
+		if (mode === 'shared' || mode === 'exclusive') {
+			live.push({ key, mode, id });
+		}
+	}
+	return live;
+}
+
+function waitForStorageChange(
+	eventTarget: StorageEventTargetLike | undefined,
+	signal: AbortSignal | undefined,
+	pollMs: number
+): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortError());
+	return new Promise<void>((resolve, reject) => {
+		const cleanup = () => {
+			clearTimeout(timer);
+			eventTarget?.removeEventListener?.('storage', onWake);
+			signal?.removeEventListener('abort', onAbort);
+		};
+		const onWake = () => {
+			cleanup();
+			resolve();
+		};
+		const onAbort = () => {
+			cleanup();
+			reject(abortError());
+		};
+		const timer = setTimeout(onWake, pollMs);
+		eventTarget?.addEventListener?.('storage', onWake);
+		signal?.addEventListener('abort', onAbort, { once: true });
+	});
+}
+
+export function createStorageLockManager(
+	storage: StorageLike,
+	eventTarget?: StorageEventTargetLike,
+	options?: {
+		readonly now?: () => number;
+		readonly leaseTtlMs?: number;
+		readonly pollMs?: number;
+	}
+): LockManagerLike {
+	const realmLocks = createInMemoryLockManager();
+	const now = options?.now ?? Date.now;
+	const leaseTtlMs = options?.leaseTtlMs ?? STORAGE_LEASE_TTL_MS;
+	const pollMs = options?.pollMs ?? STORAGE_POLL_MS;
+	const heartbeatMs = Math.max(10, Math.min(STORAGE_HEARTBEAT_MS, Math.floor(leaseTtlMs / 3)));
+
+	return {
+		request<T>(
+			name: string,
+			lockOptions: { readonly mode: SessionCookieLockMode; readonly signal?: AbortSignal },
+			callback: () => Promise<T>
+		): Promise<T> {
+			if (lockOptions.signal?.aborted) return Promise.reject(abortError());
+			return realmLocks.request(name, lockOptions, async () => {
+				if (lockOptions.signal?.aborted) throw abortError();
+				const prefix = `${STORAGE_LOCK_PREFIX}${name}:`;
+				const id = nextStorageLockId();
+				const ownKey = `${prefix}${lockOptions.mode}:${id}`;
+
+				const hasConflict = (includeOwnTieBreak: boolean): boolean => {
+					const leases = readLiveStorageLeases(storage, prefix, now());
+					for (const lease of leases) {
+						if (lease.key === ownKey) continue;
+						if (lockOptions.mode === 'shared') {
+							if (lease.mode === 'exclusive') return true;
+						} else if (lease.mode === 'shared') {
+							return true;
+						} else if (!includeOwnTieBreak || lease.id < id) {
+							return true;
+						}
+					}
+					return false;
+				};
+
+				for (;;) {
+					if (lockOptions.signal?.aborted) throw abortError();
+					if (hasConflict(false)) {
+						await waitForStorageChange(eventTarget, lockOptions.signal, pollMs);
+						continue;
+					}
+					storage.setItem(ownKey, String(now() + leaseTtlMs));
+					if (hasConflict(true)) {
+						storage.removeItem(ownKey);
+						await waitForStorageChange(eventTarget, lockOptions.signal, pollMs);
+						continue;
+					}
+					break;
+				}
+
+				const releaseOwnKey = () => {
+					try {
+						storage.removeItem(ownKey);
+					} catch {
+						// Best-effort cleanup on unload/release.
+					}
+				};
+				eventTarget?.addEventListener?.('pagehide', releaseOwnKey);
+				const heartbeat = setInterval(() => {
+					try {
+						storage.setItem(ownKey, String(now() + leaseTtlMs));
+					} catch {
+						// Ignore storage refresh errors while request completes.
+					}
+				}, heartbeatMs);
+				try {
+					return await callback();
+				} finally {
+					clearInterval(heartbeat);
+					eventTarget?.removeEventListener?.('pagehide', releaseOwnKey);
+					releaseOwnKey();
+				}
+			});
+		}
+	};
+}
+
+function usableLocalStorage(): StorageLike | undefined {
+	try {
+		const storage = globalThis.localStorage;
+		if (
+			storage === undefined ||
+			typeof storage.getItem !== 'function' ||
+			typeof storage.setItem !== 'function' ||
+			typeof storage.removeItem !== 'function' ||
+			typeof storage.key !== 'function' ||
+			typeof storage.length !== 'number'
+		) {
+			return undefined;
+		}
+		const probe = `${STORAGE_LOCK_PREFIX}probe`;
+		storage.setItem(probe, '1');
+		storage.removeItem(probe);
+		return storage;
+	} catch {
+		return undefined;
+	}
+}
 
 function abortError(): Error {
 	const error = new Error('aborted');
@@ -140,7 +339,11 @@ function resolveCookieLocks(origin: string, injected?: LockManagerLike): LockMan
 	}
 	let fallback = fallbackLocksByOrigin.get(origin);
 	if (fallback === undefined) {
-		fallback = createInMemoryLockManager();
+		const storage = usableLocalStorage();
+		fallback =
+			storage === undefined
+				? createInMemoryLockManager()
+				: createStorageLockManager(storage, globalThis as unknown as StorageEventTargetLike);
 		fallbackLocksByOrigin.set(origin, fallback);
 	}
 	return fallback;
@@ -270,33 +473,33 @@ export function createSessionController(
 			redirect: 'error',
 			signal: controller.signal
 		};
+		let settled = false;
 		try {
-			const sessionCsrf = await withCookieLock(
+			await withCookieLock(
 				'exclusive',
 				async () => {
 					if (destroyed || controller.signal.aborted) throw abortError();
 					const preauth = await exactCsrf(
 						await dependencies.fetch(endpoint('/api/auth/preauth'), common)
 					);
-					const csrf = await exactCsrf(
+					const sessionCsrf = await exactCsrf(
 						await dependencies.fetch(endpoint('/api/auth/login'), {
 							...common,
 							headers: { 'content-type': 'application/json' },
 							body: JSON.stringify({ credential, csrf: preauth })
 						})
 					);
+					settled = true;
 					if (destroyed) {
-						await sendLogout(csrf);
-						return undefined;
+						await sendLogout(sessionCsrf);
+						return;
 					}
-					return csrf;
+					dispatch({ type: 'Authenticated', authenticationGeneration, sessionCsrf });
 				},
 				controller.signal
 			);
-			if (sessionCsrf === undefined || destroyed) return;
-			dispatch({ type: 'Authenticated', authenticationGeneration, sessionCsrf });
 		} catch (error) {
-			if (!isAbort(error)) dispatch(authenticationRefused(authenticationGeneration));
+			if (!settled && !isAbort(error)) dispatch(authenticationRefused(authenticationGeneration));
 		} finally {
 			if (authentications.get(authenticationGeneration) === controller) {
 				authentications.delete(authenticationGeneration);
