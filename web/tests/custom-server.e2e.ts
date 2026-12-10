@@ -501,4 +501,80 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		expect(await afterLogout.json()).toEqual({ error: { code: 'unauthorized' } });
 		assertBrowserBoundary();
 	});
+
+	test('7.5 delayed logout 204 does not expire the subsequent re-login session cookie', async ({
+		page,
+		request
+	}) => {
+		await resetFixture(request);
+		const assertBrowserBoundary = auditBrowserBoundary(page);
+		await enterWorld(page, '/');
+
+		const retainedSessionACookie = await retainedSessionCookie(page);
+		let signalLogoutHeld!: () => void;
+		const logoutHeld = new Promise<void>((resolve) => {
+			signalLogoutHeld = resolve;
+		});
+		let releaseLogout!: () => void;
+		const allowLogoutDelivery = new Promise<void>((resolve) => {
+			releaseLogout = resolve;
+		});
+		let loginCountAfterLogout = 0;
+		page.on('request', (intercepted) => {
+			if (new URL(intercepted.url()).pathname === '/api/auth/login') {
+				loginCountAfterLogout += 1;
+			}
+		});
+
+		await page.route('**/api/auth/logout', async (route) => {
+			// Let the real server revoke Session A and mint the real 204 Set-Cookie: Max-Age=0,
+			// then hold delivery to the browser until after Session B's sign-in is submitted.
+			const upstreamResponse = await route.fetch();
+			expect(upstreamResponse.status()).toBe(204);
+			signalLogoutHeld();
+			await allowLogoutDelivery;
+			await route.fulfill({ response: upstreamResponse });
+		});
+
+		try {
+			await page.getByRole('button', { name: 'Sign out' }).click();
+			await logoutHeld;
+			await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
+
+			// Submit second sign-in while Session A's 204 logout response is still held.
+			loginCountAfterLogout = 0;
+			await page.getByLabel('World passphrase').fill(credential);
+			const relogin = page.waitForResponse((response) =>
+				response.url().endsWith('/api/auth/login')
+			);
+			const reworld = page.waitForResponse((response) => response.url().endsWith('/api/world'));
+			await page.getByRole('button', { name: 'Enter world' }).click();
+			await expect(page.getByRole('button', { name: 'Enter world' })).toBeDisabled();
+			await page.waitForTimeout(100);
+			expect(loginCountAfterLogout).toBe(0);
+
+			// Release Session A's 204 so it settles before Session B's login sets its cookie.
+			releaseLogout();
+			expect((await relogin).status()).toBe(200);
+			expect((await reworld).status()).toBe(200);
+			await expect(page.getByRole('region', { name: 'World topology' })).toBeVisible();
+			await expect(page.getByRole('textbox', { name: 'What do you do?' })).toBeEnabled();
+
+			// Verify Session A's cookie was revoked on the server while Session B's cookie works.
+			const sessionAWorld = await request.get(`${baseURL}/api/world`, {
+				headers: { ...proxyHeaders, cookie: retainedSessionACookie }
+			});
+			expect(sessionAWorld.status()).toBe(401);
+			const sessionBCookie = await retainedSessionCookie(page);
+			expect(sessionBCookie).not.toBe(retainedSessionACookie);
+			const sessionBWorld = await request.get(`${baseURL}/api/world`, {
+				headers: { ...proxyHeaders, cookie: sessionBCookie }
+			});
+			expect(sessionBWorld.status()).toBe(200);
+		} finally {
+			releaseLogout();
+			await page.unroute('**/api/auth/logout');
+		}
+		assertBrowserBoundary();
+	});
 });

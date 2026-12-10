@@ -60,8 +60,34 @@ export function createSessionController(
 	const queuedEvents: SessionEvent[] = [];
 	const subscribers = new Set<(state: SessionState) => void>();
 	const authentications = new Map<number, AbortController>();
+	const pendingLogouts = new Set<Promise<void>>();
 	const base = new URL(dependencies.origin);
 	const endpoint = (path: string) => new URL(path, base.origin).toString();
+
+	const abortError = (): Error => {
+		const error = new Error('aborted');
+		error.name = 'AbortError';
+		return error;
+	};
+
+	const waitForPendingLogouts = async (signal: AbortSignal): Promise<void> => {
+		while (pendingLogouts.size > 0) {
+			if (destroyed || signal.aborted) throw abortError();
+			const snapshot = [...pendingLogouts];
+			await new Promise<void>((resolve, reject) => {
+				const onAbort = () => {
+					signal.removeEventListener('abort', onAbort);
+					reject(abortError());
+				};
+				signal.addEventListener('abort', onAbort, { once: true });
+				void Promise.all(snapshot).then(() => {
+					signal.removeEventListener('abort', onAbort);
+					resolve();
+				});
+			});
+		}
+		if (destroyed || signal.aborted) throw abortError();
+	};
 
 	const dispatch = (event: SessionEvent): void => {
 		if (destroyed) return;
@@ -108,9 +134,11 @@ export function createSessionController(
 			signal: controller.signal
 		};
 		try {
+			if (pendingLogouts.size > 0) await waitForPendingLogouts(controller.signal);
 			const preauth = await exactCsrf(
 				await dependencies.fetch(endpoint('/api/auth/preauth'), common)
 			);
+			if (pendingLogouts.size > 0) await waitForPendingLogouts(controller.signal);
 			const sessionCsrf = await exactCsrf(
 				await dependencies.fetch(endpoint('/api/auth/login'), {
 					...common,
@@ -119,7 +147,7 @@ export function createSessionController(
 				})
 			);
 			if (destroyed) {
-				await logout(sessionCsrf);
+				await trackLogout(sessionCsrf);
 				return;
 			}
 			dispatch({ type: 'Authenticated', authenticationGeneration, sessionCsrf });
@@ -146,6 +174,14 @@ export function createSessionController(
 		}
 	};
 
+	const trackLogout = (sessionCsrf: string): Promise<void> => {
+		const task = logout(sessionCsrf).finally(() => {
+			pendingLogouts.delete(task);
+		});
+		pendingLogouts.add(task);
+		return task;
+	};
+
 	function execute(effect: SessionEffect): void {
 		try {
 			switch (effect.type) {
@@ -165,7 +201,7 @@ export function createSessionController(
 					playerSocket.close(effect.connectionGeneration);
 					return;
 				case 'Logout':
-					void logout(effect.sessionCsrf);
+					void trackLogout(effect.sessionCsrf);
 					return;
 				case 'SendSubmit':
 				case 'SendRetrieveLatest':

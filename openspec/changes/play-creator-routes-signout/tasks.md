@@ -20,3 +20,7 @@
 
 - [x] 5.1 Run `task verify` and `task smoke:surface:preflight` in the worktree with zero skips and verify clean browser authority boundaries.
 - [ ] 5.2 Archive `openspec/changes/play-creator-routes-signout` to `openspec/changes/archive/<date>-play-creator-routes-signout/` in one docs-only commit after the approving review record and before arming auto-merge.
+
+## 6. Round-1 Review Fixes
+
+- [x] 6.1 Order `authenticate()` in `web/src/lib/player-session/session-controller.ts` so `POST /api/auth/preauth` and `POST /api/auth/login` wait for all in-flight `POST /api/auth/logout` requests to settle (success, error, multiple concurrent logouts, and logouts enqueued during preauth) while preserving immediate `signed_out` teardown and clean abort on `destroy()` or `CancelAuthentication`. Acceptance: unit tests in `web/src/lib/player-session/session-controller.test.ts` (all 4 ordering/failure/multi-logout/abort cases with `// spec:` citations), Playwright test `7.5` in `web/tests/custom-server.e2e.ts` (holding real `204` logout delivery across re-login and confirming `/api/world` returns `200` for Session B and `401` for Session A), non-destructive `cp` + `shasum -a 256` mutation check (`verdict: detection`), `task verify`, `task smoke:surface:isolation`, and `task smoke:surface:preflight` all pass.
