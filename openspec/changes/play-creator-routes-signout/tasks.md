@@ -1,7 +1,6 @@
 ## 1. Approval
 
 - [ ] 1.1 Approve `proposal.md`, `design.md`, and `specs/player-session-surface/spec.md` at the current `spec:queue` digest.
-  Hold: OPEN-Q proposal awaits owner approval
 
 ## 2. Shared Session Surface & Sign-Out Teardown (D2, D3)
 
