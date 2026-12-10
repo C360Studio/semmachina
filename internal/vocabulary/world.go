@@ -145,6 +145,7 @@ var worldFactSubjectKinds = map[Predicate][]EntityKind{
 	CompanionBondCharacter:          {EntityKindCompanionBond},
 	CompanionBondPolicy:             {EntityKindCompanionBond},
 	CompanionBondHintLevel:          {EntityKindCompanionBond},
+	CompanionBondHintResetRevision:  {EntityKindCompanionBond},
 }
 
 // referenceObjectKinds records which entity kinds may be the OBJECT of each

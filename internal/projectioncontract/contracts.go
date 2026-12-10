@@ -102,7 +102,7 @@ func Contracts() []projection.Contract {
 			group("current-turn", vocabulary.PlayerTurnCurrent), group("resolved-turn", vocabulary.PlayerTurnResolved),
 		}},
 		{Name: CompanionBondContract, MessageType: worldType, EntityPattern: "*.*.*." + vocabulary.DomainCompanion + ".companion-bond.*",
-			Groups: []projection.PredicateGroup{group("hint", vocabulary.CompanionBondHintLevel)}},
+			Groups: []projection.PredicateGroup{group("hint", vocabulary.CompanionBondHintLevel, vocabulary.CompanionBondHintResetRevision)}},
 		{Name: CaseLifecycleContract, MessageType: worldType, EntityPattern: "*.*.*." + vocabulary.DomainMystery + ".case.*",
 			Groups: []projection.PredicateGroup{group("lifecycle-receipt", vocabulary.CaseLifecycleEventID, vocabulary.CaseLifecycleEventKindPredicate, vocabulary.CaseLifecycleFromPhase, vocabulary.CaseLifecycleToPhase)}},
 		{Name: EffectTargetContract, MessageType: worldType, EntityPattern: "*.*.*.*.*.*",

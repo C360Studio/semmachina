@@ -277,3 +277,74 @@ func assertNoCompanionDecisionReference(t *testing.T, live *liveCompanion) {
 		t.Fatalf("untriggered turn received %d companion decision references: %+v", got, turnState.Triples)
 	}
 }
+
+// spec: companion-support / Hint ladder is deterministic and bounded
+func TestIntegration_RevisionFencedCompanionHintResetAndWatermarkPersistence(t *testing.T) {
+	live := prepareLiveCompanion(t)
+	ctx := t.Context()
+
+	// Climb nudge -> connect -> next-step through real SemEngine graph-ingest ReconcileAt.
+	for _, want := range []vocabulary.HintLevel{vocabulary.HintLevelNudge, vocabulary.HintLevelConnect} {
+		err := live.authority.WithBondTransaction(ctx, live.ids.bond, live.ids.player, live.ids.companion,
+			func(tx *companion.LadderTransaction) error {
+				if tx.Bond().HintLevel != want {
+					t.Fatalf("bond level = %s, want %s", tx.Bond().HintLevel, want)
+				}
+				_, advErr := tx.AdvanceHint(ctx, want)
+				return advErr
+			})
+		if err != nil {
+			t.Fatalf("AdvanceHint(%s): %v", want, err)
+		}
+	}
+	bond, err := live.authority.ValidateBond(ctx, live.ids.bond, live.ids.player, live.ids.companion)
+	if err != nil || bond.HintLevel != vocabulary.HintLevelNextStep {
+		t.Fatalf("bond after climb = %+v err=%v, want next-step", bond, err)
+	}
+
+	// Reset on a new runtime grant revision (rev=101) -> nudge + watermark 101.
+	reset, err := live.authority.ResetHintForKnowledge(ctx, live.ids.companion, 101)
+	if err != nil || !reset {
+		t.Fatalf("ResetHintForKnowledge(101) = (%t, %v), want (true, nil)", reset, err)
+	}
+	bond, err = live.authority.ValidateBond(ctx, live.ids.bond, live.ids.player, live.ids.companion)
+	if err != nil || bond.HintLevel != vocabulary.HintLevelNudge || bond.HintResetRevision != 101 {
+		t.Fatalf("bond after reset(101) = %+v err=%v", bond, err)
+	}
+
+	// Advance nudge -> connect and confirm real graph-ingest preserved watermark 101.
+	err = live.authority.WithBondTransaction(ctx, live.ids.bond, live.ids.player, live.ids.companion,
+		func(tx *companion.LadderTransaction) error {
+			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		})
+	if err != nil {
+		t.Fatalf("AdvanceHint after reset: %v", err)
+	}
+	bond, err = live.authority.ValidateBond(ctx, live.ids.bond, live.ids.player, live.ids.companion)
+	if err != nil || bond.HintLevel != vocabulary.HintLevelConnect || bond.HintResetRevision != 101 {
+		t.Fatalf("bond after advance = %+v err=%v, want connect + watermark 101", bond, err)
+	}
+
+	// Duplicate (101) and stale (55) must not reset.
+	for _, rev := range []uint64{101, 55} {
+		reset, err = live.authority.ResetHintForKnowledge(ctx, live.ids.companion, rev)
+		if err != nil || reset {
+			t.Fatalf("ResetHintForKnowledge(%d) = (%t, %v), want (false, nil)", rev, reset, err)
+		}
+	}
+	bond, err = live.authority.ValidateBond(ctx, live.ids.bond, live.ids.player, live.ids.companion)
+	if err != nil || bond.HintLevel != vocabulary.HintLevelConnect || bond.HintResetRevision != 101 {
+		t.Fatalf("bond after duplicate/stale = %+v err=%v", bond, err)
+	}
+
+	// Newer runtime grant (202) resets back to nudge and advances watermark to 202.
+	reset, err = live.authority.ResetHintForKnowledge(ctx, live.ids.companion, 202)
+	if err != nil || !reset {
+		t.Fatalf("ResetHintForKnowledge(202) = (%t, %v), want (true, nil)", reset, err)
+	}
+	bond, err = live.authority.ValidateBond(ctx, live.ids.bond, live.ids.player, live.ids.companion)
+	if err != nil || bond.HintLevel != vocabulary.HintLevelNudge || bond.HintResetRevision != 202 {
+		t.Fatalf("bond after reset(202) = %+v err=%v", bond, err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,17 +32,27 @@ type Graph interface {
 	EntitiesByPredicateValue(context.Context, string, string, int) ([]string, error)
 }
 
-type graphWriter interface {
-	Reconcile(context.Context, projectioncontract.Target, string, []message.Triple) (*graph.EntityState, error)
+type exactGraphReader interface {
+	GetEntityExact(context.Context, string) (*graph.EntityState, uint64, error)
 }
 
-var _ Graph = (*graphio.Store)(nil)
+type exactGraphWriter interface {
+	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, error)
+}
+
+var (
+	_ Graph            = (*graphio.Store)(nil)
+	_ exactGraphReader = (*graphio.Store)(nil)
+	_ exactGraphWriter = (*graphio.Store)(nil)
+)
 
 // Bond is the verified structural relationship used by every authorization path.
 type Bond struct {
 	ID, PlayerID, CharacterID string
 	Policy                    vocabulary.CompanionPolicy
 	HintLevel                 vocabulary.HintLevel
+	Revision                  uint64
+	HintResetRevision         uint64
 }
 
 // LadderTransaction is the single process-local critical section for one
@@ -130,6 +141,29 @@ func (a *Authority) ActiveBondForPlayer(ctx context.Context, playerID string) (*
 	}
 }
 
+func (a *Authority) readBondState(ctx context.Context, bondID string) (*graph.EntityState, uint64, error) {
+	var (
+		state *graph.EntityState
+		rev   uint64
+		err   error
+	)
+	if exact, ok := a.graph.(exactGraphReader); ok {
+		state, rev, err = exact.GetEntityExact(ctx, bondID)
+	} else {
+		state, err = a.graph.GetEntity(ctx, bondID)
+	}
+	if err != nil {
+		if errors.Is(err, graphio.ErrEntityNotFound) {
+			return nil, 0, integrity("bond %s is missing", bondID)
+		}
+		return nil, 0, fmt.Errorf("read companion bond %s: %w", bondID, err)
+	}
+	if state == nil {
+		return nil, 0, integrity("bond %s is missing", bondID)
+	}
+	return state, rev, nil
+}
+
 // ValidateBond re-reads and verifies the complete bond and its referents.
 func (a *Authority) ValidateBond(
 	ctx context.Context, bondID, expectedPlayerID, expectedCompanionID string,
@@ -137,15 +171,9 @@ func (a *Authority) ValidateBond(
 	if err := requireKindID("bond_id", bondID, vocabulary.EntityKindCompanionBond); err != nil {
 		return nil, integrity("%v", err)
 	}
-	state, err := a.graph.GetEntity(ctx, bondID)
+	state, rev, err := a.readBondState(ctx, bondID)
 	if err != nil {
-		if errors.Is(err, graphio.ErrEntityNotFound) {
-			return nil, integrity("bond %s is missing", bondID)
-		}
-		return nil, fmt.Errorf("read companion bond %s: %w", bondID, err)
-	}
-	if state == nil {
-		return nil, integrity("bond %s is missing", bondID)
+		return nil, err
 	}
 	expectedTemplate, err := a.campaignTemplateID(ctx, bondID)
 	if err != nil {
@@ -177,6 +205,10 @@ func (a *Authority) ValidateBond(
 	hint, err := vocabulary.ParseHintLevel(hintText)
 	if err != nil {
 		return nil, integrity("bond %s hint level: %v", bondID, err)
+	}
+	resetRevision, err := optionalExactUint64(state, vocabulary.CompanionBondHintResetRevision)
+	if err != nil {
+		return nil, err
 	}
 	if expectedPlayerID != "" && playerID != expectedPlayerID {
 		return nil, integrity("bond %s names player %s, want %s", bondID, playerID, expectedPlayerID)
@@ -241,7 +273,25 @@ func (a *Authority) ValidateBond(
 	if bondID != expectedID {
 		return nil, integrity("bond id %s does not match deterministic identity %s", bondID, expectedID)
 	}
-	return &Bond{ID: bondID, PlayerID: playerID, CharacterID: companionID, Policy: policy, HintLevel: hint}, nil
+	return &Bond{
+		ID: bondID, PlayerID: playerID, CharacterID: companionID,
+		Policy: policy, HintLevel: hint, Revision: rev, HintResetRevision: resetRevision,
+	}, nil
+}
+
+func bondHintTriples(bondID string, level vocabulary.HintLevel, resetRevision uint64, at time.Time) []message.Triple {
+	triples := []message.Triple{{
+		Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(level),
+		Source: "companion-hint-ladder", Timestamp: at, Confidence: 1, Context: bondID,
+	}}
+	if resetRevision > 0 {
+		triples = append(triples, message.Triple{
+			Subject: bondID, Predicate: vocabulary.CompanionBondHintResetRevision.String(),
+			Object: strconv.FormatUint(resetRevision, 10),
+			Source: "companion-hint-ladder", Timestamp: at, Confidence: 1, Context: bondID,
+		})
+	}
+	return triples
 }
 
 func (a *Authority) advanceHintLocked(
@@ -258,18 +308,36 @@ func (a *Authority) advanceHintLocked(
 	if next == emitted {
 		return bond, nil
 	}
-	writer, ok := a.graph.(graphWriter)
+	writer, ok := a.graph.(exactGraphWriter)
 	if !ok {
 		return nil, errors.New("companion authority graph is read-only; hint level cannot advance")
 	}
-	_, err = writer.Reconcile(ctx, projectioncontract.CompanionBondHint, bond.ID, []message.Triple{{
-		Subject: bond.ID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(next),
-		Source: "companion-hint-ladder", Timestamp: time.Now().UTC(), Confidence: 1, Context: bond.ID,
-	}})
+	attempt := 0
+	err = graphio.RetryRevisionConflict(ctx, func() error {
+		if attempt > 0 {
+			fresh, readErr := a.ValidateBond(ctx, bond.ID, bond.PlayerID, bond.CharacterID)
+			if readErr != nil {
+				return readErr
+			}
+			if fresh.HintLevel != emitted {
+				return integrity("bond %s hint level changed to %s while committing decision at %s",
+					bond.ID, fresh.HintLevel, emitted)
+			}
+			*bond = *fresh
+		}
+		attempt++
+		if bond.Revision == 0 {
+			return integrity("bond %s lacks an authoritative revision for conditional hint advance", bond.ID)
+		}
+		_, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+			bondHintTriples(bond.ID, next, bond.HintResetRevision, time.Now().UTC()))
+		return writeErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("advance companion hint level: %w", err)
 	}
 	bond.HintLevel = next
+	bond.Revision++
 	return bond, nil
 }
 
@@ -289,19 +357,96 @@ func (a *Authority) resetHintLocked(ctx context.Context, bond *Bond) (*Bond, err
 	if bond.HintLevel == vocabulary.HintLevelNudge {
 		return bond, nil
 	}
-	writer, ok := a.graph.(graphWriter)
+	writer, ok := a.graph.(exactGraphWriter)
 	if !ok {
 		return nil, errors.New("companion authority graph is read-only; hint level cannot reset")
 	}
-	_, err := writer.Reconcile(ctx, projectioncontract.CompanionBondHint, bond.ID, []message.Triple{{
-		Subject: bond.ID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(vocabulary.HintLevelNudge),
-		Source: "companion-hint-ladder", Timestamp: time.Now().UTC(), Confidence: 1, Context: bond.ID,
-	}})
+	attempt := 0
+	err := graphio.RetryRevisionConflict(ctx, func() error {
+		if attempt > 0 {
+			fresh, readErr := a.ValidateBond(ctx, bond.ID, bond.PlayerID, bond.CharacterID)
+			if readErr != nil {
+				return readErr
+			}
+			*bond = *fresh
+			if bond.HintLevel == vocabulary.HintLevelNudge {
+				return nil
+			}
+		}
+		attempt++
+		if bond.Revision == 0 {
+			return integrity("bond %s lacks an authoritative revision for conditional hint reset", bond.ID)
+		}
+		_, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+			bondHintTriples(bond.ID, vocabulary.HintLevelNudge, bond.HintResetRevision, time.Now().UTC()))
+		return writeErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("reset companion hint level: %w", err)
 	}
 	bond.HintLevel = vocabulary.HintLevelNudge
+	bond.Revision++
 	return bond, nil
+}
+
+// ResetHintForKnowledge conditionally resets a bonded companion's hint ladder to
+// nudge and records knowledgeRev as the monotonic watermark whenever
+// knowledgeRev exceeds the stored watermark (even if already at nudge).
+// Unbonded actors and duplicate or stale knowledge revisions are safe no-ops.
+func (a *Authority) ResetHintForKnowledge(ctx context.Context, companionID string, knowledgeRev uint64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := requireKindID("companion", companionID, vocabulary.EntityKindCharacter); err != nil {
+		return false, err
+	}
+	if knowledgeRev == 0 {
+		return false, errors.New("companion hint reset requires a positive knowledge revision")
+	}
+	bonds, err := a.query(ctx, vocabulary.CompanionBondCharacter, companionID, 2)
+	if err != nil {
+		return false, err
+	}
+	if len(bonds) == 0 {
+		return false, nil
+	}
+	if len(bonds) > 1 {
+		return false, integrity("companion %s is bonded to %d players", companionID, len(bonds))
+	}
+	bondID := bonds[0]
+	writer, ok := a.graph.(exactGraphWriter)
+	if !ok {
+		return false, errors.New("companion authority graph is read-only; hint level cannot reset")
+	}
+
+	lock := lockForBond(bondID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	resetApplied := false
+	err = graphio.RetryRevisionConflict(ctx, func() error {
+		bond, readErr := a.ValidateBond(ctx, bondID, "", companionID)
+		if readErr != nil {
+			return readErr
+		}
+		if knowledgeRev <= bond.HintResetRevision {
+			resetApplied = false
+			return nil
+		}
+		if bond.Revision == 0 {
+			return integrity("bond %s lacks an authoritative revision for conditional hint reset", bond.ID)
+		}
+		if _, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+			bondHintTriples(bond.ID, vocabulary.HintLevelNudge, knowledgeRev, time.Now().UTC())); writeErr != nil {
+			return writeErr
+		}
+		resetApplied = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("reset companion hint for knowledge revision %d: %w", knowledgeRev, err)
+	}
+	return resetApplied, nil
 }
 
 // Authorized implements knowledge.ShareAuthorizer. The evidence parameter is
@@ -490,6 +635,32 @@ func exactString(state *graph.EntityState, predicate vocabulary.Predicate) (stri
 		return "", integrity("entity %s carries %d values for %s, want exactly one", state.ID, len(values), predicate)
 	}
 	return values[0], nil
+}
+
+func optionalExactUint64(state *graph.EntityState, predicate vocabulary.Predicate) (uint64, error) {
+	var values []string
+	for _, triple := range state.Triples {
+		if triple.Predicate != predicate.String() {
+			continue
+		}
+		value, ok := triple.Object.(string)
+		if !ok || strings.TrimSpace(value) == "" {
+			return 0, integrity("entity %s has non-string or empty %s", state.ID, predicate)
+		}
+		values = append(values, value)
+	}
+	switch len(values) {
+	case 0:
+		return 0, nil
+	case 1:
+		parsed, err := strconv.ParseUint(values[0], 10, 64)
+		if err != nil {
+			return 0, integrity("entity %s has invalid %s %q: %v", state.ID, predicate, values[0], err)
+		}
+		return parsed, nil
+	default:
+		return 0, integrity("entity %s carries %d values for %s, want at most one", state.ID, len(values), predicate)
+	}
 }
 
 func requireKindID(field, value string, want vocabulary.EntityKind) error {

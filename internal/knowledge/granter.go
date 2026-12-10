@@ -44,19 +44,50 @@ type ArtifactStore interface {
 	PutKnowledgeReceipt(context.Context, string, *content.KnowledgeReceipt) (content.Ref, error)
 }
 
+// CompanionHintResetter conditionally resets a bonded companion's hint ladder
+// when a newly committed runtime knowledge grant exceeds the bond's watermark.
+type CompanionHintResetter interface {
+	ResetHintForKnowledge(ctx context.Context, companionID string, knowledgeRev uint64) (bool, error)
+}
+
+type exactEntityGetter interface {
+	GetEntityExact(context.Context, string) (*graph.EntityState, uint64, error)
+}
+
+type seedKnowledgeQueryer interface {
+	EntitiesByPredicateValue(context.Context, string, string, int) ([]string, error)
+	GetEntities(context.Context, []string) (graphio.BatchResult, error)
+}
+
+// GranterOption configures a Granter.
+type GranterOption func(*Granter)
+
+// WithCompanionHintResetter wires synchronous revision-fenced companion hint
+// resets before turn.knowledge.ref is published.
+func WithCompanionHintResetter(resetter CompanionHintResetter) GranterOption {
+	return func(g *Granter) { g.resetter = resetter }
+}
+
 // Granter commits an already fully-read authorization snapshot.
 type Granter struct {
-	graph GraphStore
-	store ArtifactStore
-	now   func() time.Time
+	graph    GraphStore
+	store    ArtifactStore
+	resetter CompanionHintResetter
+	now      func() time.Time
 }
 
 // NewGranter builds the deterministic component.
-func NewGranter(graphStore GraphStore, artifacts ArtifactStore) (*Granter, error) {
+func NewGranter(graphStore GraphStore, artifacts ArtifactStore, opts ...GranterOption) (*Granter, error) {
 	if graphStore == nil || artifacts == nil {
 		return nil, errors.New("knowledge granter requires graph and artifact stores")
 	}
-	return &Granter{graph: graphStore, store: artifacts, now: time.Now}, nil
+	g := &Granter{graph: graphStore, store: artifacts, now: time.Now}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(g)
+		}
+	}
+	return g, nil
 }
 
 // Grant authorizes the complete batch before beginning the ordered commit.
@@ -144,14 +175,17 @@ func (g *Granter) commit(
 	}
 
 	at := g.now().UTC()
-	for _, d := range derivedEntries {
+	grantRevisions := make([]uint64, len(derivedEntries))
+	for i, d := range derivedEntries {
 		wanted := entity(d.knowledgeID, knowledgeEntityType, at,
 			fact(d.knowledgeID, vocabulary.WorldEntityKind, string(vocabulary.EntityKindKnowledge), at),
 			fact(d.knowledgeID, vocabulary.KnowledgeActorHolder, d.entry.RecipientID, at),
 			fact(d.knowledgeID, vocabulary.KnowledgeEvidenceRef, d.entry.EvidenceID, at))
-		if err := g.createOrVerify(ctx, wanted); err != nil {
+		rev, err := g.createOrVerify(ctx, wanted)
+		if err != nil {
 			return content.Ref{}, fmt.Errorf("commit knowledge grant: %w", err)
 		}
+		grantRevisions[i] = rev
 	}
 	for _, d := range derivedEntries {
 		triples := []message.Triple{
@@ -165,8 +199,22 @@ func (g *Granter) commit(
 				fact(d.revelationID, vocabulary.RevelationSourceActor, d.entry.Testimony.SourceActorID, at),
 				fact(d.revelationID, vocabulary.RevelationTestimonyRef, testimonyRefs[d.revelationID].String(), at))
 		}
-		if err := g.createOrVerify(ctx, entity(d.revelationID, revelationEntityType, at, triples...)); err != nil {
+		if _, err := g.createOrVerify(ctx, entity(d.revelationID, revelationEntityType, at, triples...)); err != nil {
 			return content.Ref{}, fmt.Errorf("commit revelation receipt: %w", err)
+		}
+	}
+
+	if g.resetter != nil && len(derivedEntries) > 0 {
+		grants := make([]committedGrant, len(derivedEntries))
+		for i, d := range derivedEntries {
+			grants[i] = committedGrant{
+				recipientID: d.entry.RecipientID,
+				evidenceID:  d.entry.EvidenceID,
+				revision:    grantRevisions[i],
+			}
+		}
+		if err := g.resetCompanionHints(ctx, grants); err != nil {
+			return content.Ref{}, fmt.Errorf("reset companion hints: %w", err)
 		}
 	}
 
@@ -192,7 +240,94 @@ func (g *Granter) commit(
 	return ref, nil
 }
 
-func (g *Granter) createOrVerify(ctx context.Context, wanted *graph.EntityState) error {
+type committedGrant struct {
+	recipientID string
+	evidenceID  string
+	revision    uint64
+}
+
+func (g *Granter) resetCompanionHints(ctx context.Context, grants []committedGrant) error {
+	seededByActor := make(map[string]map[string]bool)
+	maxRevByActor := make(map[string]uint64)
+	for _, grant := range grants {
+		seeded, ok := seededByActor[grant.recipientID]
+		if !ok {
+			var err error
+			seeded, err = g.authoredSeedEvidence(ctx, grant.recipientID)
+			if err != nil {
+				return err
+			}
+			seededByActor[grant.recipientID] = seeded
+		}
+		if seeded[grant.evidenceID] {
+			continue
+		}
+		if grant.revision == 0 {
+			return fmt.Errorf("knowledge grant for %s (%s) lacks an authoritative revision", grant.recipientID, grant.evidenceID)
+		}
+		if grant.revision > maxRevByActor[grant.recipientID] {
+			maxRevByActor[grant.recipientID] = grant.revision
+		}
+	}
+	actors := make([]string, 0, len(maxRevByActor))
+	for actor := range maxRevByActor {
+		actors = append(actors, actor)
+	}
+	slices.Sort(actors)
+	for _, actor := range actors {
+		if _, err := g.resetter.ResetHintForKnowledge(ctx, actor, maxRevByActor[actor]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *Granter) authoredSeedEvidence(ctx context.Context, recipientID string) (map[string]bool, error) {
+	queryer, ok := g.graph.(seedKnowledgeQueryer)
+	if !ok {
+		return nil, errors.New("knowledge granter graph cannot inspect authored seed knowledge")
+	}
+	ids, err := queryer.EntitiesByPredicateValue(ctx, vocabulary.KnowledgeActorHolder.String(), recipientID, 256)
+	if err != nil {
+		return nil, fmt.Errorf("query seed knowledge for %s: %w", recipientID, err)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	batch, err := queryer.GetEntities(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("hydrate seed knowledge for %s: %w", recipientID, err)
+	}
+	if len(batch.Missing) != 0 {
+		return nil, fmt.Errorf("seed knowledge hydration for %s missing %d records", recipientID, len(batch.Missing))
+	}
+	worldSchema := (&payload.WorldEntity{}).Schema()
+	seeded := make(map[string]bool)
+	for i := range batch.Entities {
+		rec := &batch.Entities[i]
+		if !rec.MessageType.Equal(worldSchema) {
+			continue
+		}
+		var kind, holder, ev string
+		for _, triple := range rec.Triples {
+			val, _ := triple.Object.(string)
+			switch triple.Predicate {
+			case vocabulary.WorldEntityKind.String():
+				kind = val
+			case vocabulary.KnowledgeActorHolder.String():
+				holder = val
+			case vocabulary.KnowledgeEvidenceRef.String():
+				ev = val
+			}
+		}
+		if kind == string(vocabulary.EntityKindKnowledge) && holder == recipientID && ev != "" {
+			seeded[ev] = true
+		}
+	}
+	return seeded, nil
+}
+
+func (g *Granter) createOrVerify(ctx context.Context, wanted *graph.EntityState) (uint64, error) {
 	contract := projectioncontract.KnowledgeBirthContract
 	if wanted.MessageType.Equal(revelationEntityType) {
 		contract = projectioncontract.RevelationBirthContract
@@ -200,18 +335,33 @@ func (g *Granter) createOrVerify(ctx context.Context, wanted *graph.EntityState)
 	result, err := g.graph.CreateEntity(ctx, contract, wanted)
 	if err == nil {
 		if result.Entity == nil {
-			return fmt.Errorf("create entity %s returned no read-back", wanted.ID)
+			return 0, fmt.Errorf("create entity %s returned no read-back", wanted.ID)
 		}
-		return exactEntitySemantics(result.Entity, wanted)
+		if err := exactEntitySemantics(result.Entity, wanted); err != nil {
+			return 0, err
+		}
+		return result.Revision, nil
 	}
 	if !errors.Is(err, graphio.ErrEntityExists) {
-		return err
+		return 0, err
 	}
-	resident, readErr := g.graph.GetEntity(ctx, wanted.ID)
+	var (
+		resident *graph.EntityState
+		rev      uint64
+		readErr  error
+	)
+	if exact, ok := g.graph.(exactEntityGetter); ok {
+		resident, rev, readErr = exact.GetEntityExact(ctx, wanted.ID)
+	} else {
+		resident, readErr = g.graph.GetEntity(ctx, wanted.ID)
+	}
 	if readErr != nil {
-		return fmt.Errorf("verify existing entity %s: %w", wanted.ID, readErr)
+		return 0, fmt.Errorf("verify existing entity %s: %w", wanted.ID, readErr)
 	}
-	return exactEntitySemantics(resident, wanted)
+	if err := exactEntitySemantics(resident, wanted); err != nil {
+		return 0, err
+	}
+	return rev, nil
 }
 
 func exactEntitySemantics(got, want *graph.EntityState) error {

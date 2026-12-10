@@ -45,14 +45,18 @@ type companionGraph struct {
 	failMergeAt int
 }
 
-func (g *companionGraph) GetEntity(_ context.Context, id string) (*graph.EntityState, error) {
+func (g *companionGraph) GetEntityExact(_ context.Context, id string) (*graph.EntityState, uint64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	state := g.states[id]
 	if state == nil {
-		return nil, graphio.ErrEntityNotFound
+		return nil, 0, graphio.ErrEntityNotFound
 	}
-	return state.Clone(), nil
+	return state.Clone(), 1, nil
+}
+func (g *companionGraph) GetEntity(ctx context.Context, id string) (*graph.EntityState, error) {
+	state, _, err := g.GetEntityExact(ctx, id)
+	return state, err
 }
 func (g *companionGraph) GetEntities(_ context.Context, ids []string) (graphio.BatchResult, error) {
 	g.mu.Lock()
@@ -84,6 +88,12 @@ func (g *companionGraph) EntitiesByPredicateValue(_ context.Context, predicate, 
 	}
 	return ids, nil
 }
+func (g *companionGraph) ReconcileAt(
+	ctx context.Context, target projectioncontract.Target, id string, _ uint64, triples []message.Triple,
+) (*graph.EntityState, error) {
+	return g.Reconcile(ctx, target, id, triples)
+}
+
 func (g *companionGraph) Reconcile(_ context.Context, target projectioncontract.Target, id string, triples []message.Triple) (*graph.EntityState, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

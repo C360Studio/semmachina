@@ -421,3 +421,68 @@ func TestClient_DecodesUsageIndependentlyOfChoices(t *testing.T) {
 		})
 	}
 }
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestClient_SingleAttemptNoRedirect_Blocks307And308POSTReplayWhileDefaultPreservesBehavior(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var totalPOSTs, primaryPOSTs, redirectedPOSTs atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					totalPOSTs.Add(1)
+				}
+				switch r.URL.Path {
+				case "/v1/chat/completions":
+					primaryPOSTs.Add(1)
+					w.Header().Set("Location", "/redirected/chat/completions")
+					w.WriteHeader(status)
+				case "/redirected/chat/completions":
+					redirectedPOSTs.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"id":"redir-ok","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			baseClient, err := modelwire.NewClient(
+				&model.ResolvedEndpoint{URL: srv.URL + "/v1", Model: "m"},
+				nil,
+				modelwire.WithRetryBaseDelay(time.Millisecond),
+			)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			// Single-attempt no-redirect client must receive exactly one POST across both routes.
+			strictClient := baseClient.SingleAttemptNoRedirect()
+			_, err = strictClient.ChatCompletion(t.Context(), modelwire.ChatCompletionRequest{
+				Messages: []modelwire.Message{modelwire.TextMessage("user", "hi")},
+			})
+			var httpErr *modelwire.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode != status {
+				t.Fatalf("strictClient err = %v, want *HTTPError(%d)", err, status)
+			}
+			if totalPOSTs.Load() != 1 || primaryPOSTs.Load() != 1 || redirectedPOSTs.Load() != 0 {
+				t.Fatalf("strictClient POST counts = total:%d primary:%d redirected:%d, want 1/1/0",
+					totalPOSTs.Load(), primaryPOSTs.Load(), redirectedPOSTs.Load())
+			}
+
+			// Ordinary client preserves default redirect-following behavior.
+			totalPOSTs.Store(0)
+			primaryPOSTs.Store(0)
+			redirectedPOSTs.Store(0)
+			resp, err := baseClient.ChatCompletion(t.Context(), modelwire.ChatCompletionRequest{
+				Messages: []modelwire.Message{modelwire.TextMessage("user", "hi")},
+			})
+			if err != nil || resp == nil || resp.ID != "redir-ok" {
+				t.Fatalf("baseClient resp=%+v err=%v, want redir-ok", resp, err)
+			}
+			if totalPOSTs.Load() != 2 || primaryPOSTs.Load() != 1 || redirectedPOSTs.Load() != 1 {
+				t.Fatalf("baseClient POST counts = total:%d primary:%d redirected:%d, want 2/1/1",
+					totalPOSTs.Load(), primaryPOSTs.Load(), redirectedPOSTs.Load())
+			}
+		})
+	}
+}

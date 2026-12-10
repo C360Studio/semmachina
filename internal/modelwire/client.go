@@ -103,6 +103,14 @@ func WithRetryBaseDelay(d time.Duration) ClientOption {
 	}
 }
 
+// WithDisableRedirects disables HTTP redirect following on this client so a
+// 307/308 response never replays a POST body to a second route.
+func WithDisableRedirects() ClientOption {
+	return func(c *Client) {
+		c.disableRedirects = true
+	}
+}
+
 // AttemptRecord captures the outcome of one physical HTTP completion attempt.
 type AttemptRecord struct {
 	Attempt   int
@@ -114,11 +122,12 @@ type AttemptRecord struct {
 // Client invokes an OpenAI-compatible /chat/completions endpoint using
 // SemEngine's model.NewHTTPClient transport tuning.
 type Client struct {
-	endpoint   *model.ResolvedEndpoint
-	cfg        *model.EndpointConfig
-	httpClient *http.Client
-	maxRetries int
-	retryBase  time.Duration
+	endpoint         *model.ResolvedEndpoint
+	cfg              *model.EndpointConfig
+	httpClient       *http.Client
+	maxRetries       int
+	retryBase        time.Duration
+	disableRedirects bool
 }
 
 // NewClient builds a Client from a resolved SemEngine endpoint and its config.
@@ -136,7 +145,33 @@ func NewClient(resolved *model.ResolvedEndpoint, cfg *model.EndpointConfig, opts
 	for _, opt := range opts {
 		opt(c)
 	}
+	if c.disableRedirects {
+		cloned := *c.httpClient
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		c.httpClient = &cloned
+	}
 	return c, nil
+}
+
+// SingleAttemptNoRedirect returns a shallow copy of c with application retries
+// and HTTP redirect following disabled while leaving c untouched for other callers.
+func (c *Client) SingleAttemptNoRedirect() *Client {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.maxRetries = 0
+	cp.disableRedirects = true
+	if c.httpClient != nil {
+		hc := *c.httpClient
+		hc.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		cp.httpClient = &hc
+	}
+	return &cp
 }
 
 // ChatCompletion sends req to /chat/completions, retrying only transient

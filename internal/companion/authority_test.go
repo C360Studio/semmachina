@@ -10,6 +10,7 @@ import (
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/projection"
 
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -27,19 +28,38 @@ const (
 )
 
 type authorityGraph struct {
-	mu     sync.Mutex
-	states map[string]*graph.EntityState
+	mu              sync.Mutex
+	states          map[string]*graph.EntityState
+	revisions       map[string]uint64
+	reconcileLog    []uint64
+	beforeReconcile func(id string, expectedRev uint64)
 }
 
-func (g *authorityGraph) GetEntity(_ context.Context, id string) (*graph.EntityState, error) {
+func (g *authorityGraph) revOfLocked(id string) uint64 {
+	if g.revisions == nil {
+		g.revisions = map[string]uint64{}
+	}
+	if g.revisions[id] == 0 {
+		g.revisions[id] = 1
+	}
+	return g.revisions[id]
+}
+
+func (g *authorityGraph) GetEntityExact(_ context.Context, id string) (*graph.EntityState, uint64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	state := g.states[id]
 	if state == nil {
-		return nil, graphio.ErrEntityNotFound
+		return nil, 0, graphio.ErrEntityNotFound
 	}
-	return state.Clone(), nil
+	return state.Clone(), g.revOfLocked(id), nil
 }
+
+func (g *authorityGraph) GetEntity(ctx context.Context, id string) (*graph.EntityState, error) {
+	state, _, err := g.GetEntityExact(ctx, id)
+	return state, err
+}
+
 func (g *authorityGraph) EntitiesByPredicateValue(_ context.Context, predicate, value string, limit int) ([]string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -57,7 +77,13 @@ func (g *authorityGraph) EntitiesByPredicateValue(_ context.Context, predicate, 
 	}
 	return ids, nil
 }
-func (g *authorityGraph) Reconcile(_ context.Context, target projectioncontract.Target, id string, triples []message.Triple) (*graph.EntityState, error) {
+
+func (g *authorityGraph) ReconcileAt(
+	_ context.Context, target projectioncontract.Target, id string, expectedRevision uint64, triples []message.Triple,
+) (*graph.EntityState, error) {
+	if hook := g.beforeReconcile; hook != nil {
+		hook(id, expectedRevision)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if target != projectioncontract.CompanionBondHint {
@@ -67,16 +93,41 @@ func (g *authorityGraph) Reconcile(_ context.Context, target projectioncontract.
 	if state == nil {
 		return nil, graphio.ErrEntityNotFound
 	}
-	for _, incoming := range triples {
-		kept := state.Triples[:0]
-		for _, resident := range state.Triples {
-			if resident.Predicate != incoming.Predicate {
-				kept = append(kept, resident)
-			}
+	currentRev := g.revOfLocked(id)
+	g.reconcileLog = append(g.reconcileLog, expectedRevision)
+	if expectedRevision != 0 && expectedRevision != currentRev {
+		return nil, &projection.MutationError{
+			Operation: projection.MutationOperationReconcile,
+			Kind:      projection.MutationRevisionConflict,
+			Code:      graph.ErrorCodeRevisionMismatch,
+			Commit:    projection.CommitNotCommitted,
+			Detail:    map[string]any{"expected_revision": expectedRevision, "current_revision": currentRev},
+			Err:       fmt.Errorf("revision mismatch: expected %d, current %d", expectedRevision, currentRev),
 		}
-		state.Triples = append(kept, incoming)
 	}
+	allowed := map[string]bool{}
+	for _, pred := range projectioncontract.Predicates(target) {
+		allowed[pred] = true
+	}
+	kept := make([]message.Triple, 0, len(state.Triples)+len(triples))
+	for _, resident := range state.Triples {
+		if !allowed[resident.Predicate] {
+			kept = append(kept, resident)
+		}
+	}
+	for _, incoming := range triples {
+		if !allowed[incoming.Predicate] {
+			return nil, fmt.Errorf("predicate %q outside target %+v", incoming.Predicate, target)
+		}
+		kept = append(kept, incoming)
+	}
+	state.Triples = kept
+	g.revisions[id] = currentRev + 1
 	return state.Clone(), nil
+}
+
+func (g *authorityGraph) Reconcile(ctx context.Context, target projectioncontract.Target, id string, triples []message.Triple) (*graph.EntityState, error) {
+	return g.ReconcileAt(ctx, target, id, 0, triples)
 }
 
 func state(id string, kind vocabulary.EntityKind, facts ...message.Triple) *graph.EntityState {

@@ -399,11 +399,12 @@ const (
 	RevelationSourceActor  Predicate = "revelation.source.actor"
 	RevelationTestimonyRef Predicate = "revelation.testimony.ref"
 
-	CompanionCandidatePolicy Predicate = "companion.candidate.policy"
-	CompanionBondPlayer      Predicate = "companion.bond.player"
-	CompanionBondCharacter   Predicate = "companion.bond.character"
-	CompanionBondPolicy      Predicate = "companion.bond.policy"
-	CompanionBondHintLevel   Predicate = "companion.bond.hint-level"
+	CompanionCandidatePolicy       Predicate = "companion.candidate.policy"
+	CompanionBondPlayer            Predicate = "companion.bond.player"
+	CompanionBondCharacter         Predicate = "companion.bond.character"
+	CompanionBondPolicy            Predicate = "companion.bond.policy"
+	CompanionBondHintLevel         Predicate = "companion.bond.hint-level"
+	CompanionBondHintResetRevision Predicate = "companion.bond.hint-reset-revision"
 )
 
 // allPredicates is the authoritative list. A predicate constant missing from
@@ -506,6 +507,7 @@ var allPredicates = []Predicate{
 	CompanionBondCharacter,
 	CompanionBondPolicy,
 	CompanionBondHintLevel,
+	CompanionBondHintResetRevision,
 }
 
 // AllPredicates returns every predicate identity the engine writes.
