@@ -559,7 +559,7 @@ func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAn
 
 		// Confirm real ENTITY_STATES carries BOTH world-import and companion-hint-ladder hint-levels
 		// plus the committed grant watermark, and turn.knowledge.ref was NOT published yet.
-		midState, _, err := normalGraph.GetEntityExact(ctx, bondID)
+		midState, midRev, err := normalGraph.GetEntityExact(ctx, bondID)
 		if err != nil {
 			t.Fatalf("GetEntityExact mid-crash: %v", err)
 		}
@@ -570,6 +570,23 @@ func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAn
 		wmCount, _ := countPredicateTriples(midState, vocabulary.CompanionBondHintResetRevision)
 		if wmCount != 1 {
 			t.Fatalf("mid-crash watermark count = %d, want 1", wmCount)
+		}
+		// Ordinary ValidateBond on the interrupted reset must be strictly read-only
+		// (returns the post-retirement logical view, leaves KV revision unchanged) and
+		// wrong-caller checks must fail without mutating the graph.
+		readOnlyBond, err := normalAuthority.ValidateBond(ctx, bondID, playerID, companionID)
+		if err != nil || readOnlyBond.HintLevel != vocabulary.HintLevelNudge || readOnlyBond.HintResetRevision == 0 || readOnlyBond.Revision != midRev {
+			t.Fatalf("read-only ValidateBond mid-crash = %+v err=%v, want nudge + watermark at rev %d", readOnlyBond, err, midRev)
+		}
+		if _, err := normalAuthority.ValidateBond(ctx, bondID, "c360.dep1."+namespace+".world.player.wrong", companionID); !errors.Is(err, companion.ErrBondIntegrity) {
+			t.Fatalf("ValidateBond(wrong player) mid-crash = %v, want ErrBondIntegrity", err)
+		}
+		afterReadState, afterReadRev, err := normalGraph.GetEntityExact(ctx, bondID)
+		if err != nil || afterReadRev != midRev {
+			t.Fatalf("ValidateBond mutated authoritative revision: got %d want %d (err=%v)", afterReadRev, midRev, err)
+		}
+		if totalAfterRead, _ := countPredicateTriples(afterReadState, vocabulary.CompanionBondHintLevel); totalAfterRead != 2 {
+			t.Fatalf("ValidateBond mutated hint-level triples: got %d want 2", totalAfterRead)
 		}
 		turnMid, err := normalGraph.GetEntity(ctx, accepted.TurnEntityID)
 		if err != nil {
@@ -716,6 +733,55 @@ func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAn
 		}
 		if _, err := liveReset.authority.ValidateBond(ctx, liveReset.ids.bond, liveReset.ids.player, liveReset.ids.companion); !errors.Is(err, companion.ErrBondIntegrity) {
 			t.Fatalf("ValidateBond with rogue-source duplicate = %v, want ErrBondIntegrity", err)
+		}
+
+		// Impossible combination on an untouched imported bond (next-step + watermark 101
+		// alongside world-import nudge) must fail ValidateBond and mutating operations with
+		// ErrBondIntegrity and leave authoritative revision and world-import seed unchanged.
+		liveImpossible := prepareLiveCompanion(t)
+		_, impStartRev, err := liveImpossible.graph.GetEntityExact(ctx, liveImpossible.ids.bond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := baseMut.Reconcile(ctx, projection.ReconcileMutation{
+			Contract: projectioncontract.CompanionBondHint.Contract,
+			Group:    projectioncontract.CompanionBondHint.Group,
+			EntityID: liveImpossible.ids.bond, ExpectedRevision: impStartRev,
+			Desired: []message.Triple{
+				{
+					Subject: liveImpossible.ids.bond, Predicate: vocabulary.CompanionBondHintLevel.String(),
+					Object: string(vocabulary.HintLevelNextStep), Source: "companion-hint-ladder",
+					Timestamp: time.Now().UTC(), Confidence: 1, Context: liveImpossible.ids.bond,
+				},
+				{
+					Subject: liveImpossible.ids.bond, Predicate: vocabulary.CompanionBondHintResetRevision.String(),
+					Object: "101", Source: "companion-hint-ladder",
+					Timestamp: time.Now().UTC(), Confidence: 1, Context: liveImpossible.ids.bond,
+				},
+			},
+			Metadata: projection.MutationMetadata{Source: "companion-hint-ladder"},
+		}); err != nil {
+			t.Fatalf("inject impossible next-step+101 alongside world-import: %v", err)
+		}
+		_, impInjectedRev, err := liveImpossible.graph.GetEntityExact(ctx, liveImpossible.ids.bond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := liveImpossible.authority.ValidateBond(ctx, liveImpossible.ids.bond, liveImpossible.ids.player, liveImpossible.ids.companion); !errors.Is(err, companion.ErrBondIntegrity) {
+			t.Fatalf("ValidateBond(impossible next-step+101) = %v, want ErrBondIntegrity", err)
+		}
+		if _, err := liveImpossible.authority.ResetHintForKnowledge(ctx, liveImpossible.ids.companion, 101); !errors.Is(err, companion.ErrBondIntegrity) {
+			t.Fatalf("ResetHintForKnowledge(impossible next-step+101) = %v, want ErrBondIntegrity", err)
+		}
+		if _, err := liveImpossible.authority.ResetHint(ctx, liveImpossible.ids.bond); !errors.Is(err, companion.ErrBondIntegrity) {
+			t.Fatalf("ResetHint(impossible next-step+101) = %v, want ErrBondIntegrity", err)
+		}
+		impAfterState, impAfterRev, err := liveImpossible.graph.GetEntityExact(ctx, liveImpossible.ids.bond)
+		if err != nil || impAfterRev != impInjectedRev {
+			t.Fatalf("impossible combination mutated revision: got %d want %d (err=%v)", impAfterRev, impInjectedRev, err)
+		}
+		if totalImp, bySrcImp := countPredicateTriples(impAfterState, vocabulary.CompanionBondHintLevel); totalImp != 2 || bySrcImp[payload.WorldImportSource] != 1 {
+			t.Fatalf("impossible combination retired world-import seed: total=%d bySource=%v", totalImp, bySrcImp)
 		}
 	})
 }

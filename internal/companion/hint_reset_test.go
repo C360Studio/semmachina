@@ -271,6 +271,75 @@ func TestAuthority_InterruptedWorldImportTransitionRecovery(t *testing.T) {
 		}
 	})
 
+	t.Run("ValidateBond is strictly read-only on genuinely interrupted states and rejects wrong callers with zero writes", func(t *testing.T) {
+		now := time.Now().UTC()
+		const wrongPlayer = "c360.semmachina.world1.starter.player.other"
+		const wrongCompanion = "c360.semmachina.world1.starter.character.other"
+
+		for _, tc := range []struct {
+			name      string
+			level     vocabulary.HintLevel
+			watermark string
+			wantWM    uint64
+		}{
+			{name: "interrupted first advance (connect, no watermark)", level: vocabulary.HintLevelConnect},
+			{name: "interrupted first knowledge reset (nudge, watermark 101)", level: vocabulary.HintLevelNudge, watermark: "101", wantWM: 101},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				authority, g, bondID := validAuthority(t)
+				g.states[bondID].Triples = append(g.states[bondID].Triples, message.Triple{
+					Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(),
+					Object: string(tc.level), Source: hintLadderSource, Timestamp: now, Confidence: 1, Context: bondID,
+				})
+				if tc.watermark != "" {
+					g.states[bondID].Triples = append(g.states[bondID].Triples, message.Triple{
+						Subject: bondID, Predicate: vocabulary.CompanionBondHintResetRevision.String(),
+						Object: tc.watermark, Source: hintLadderSource, Timestamp: now, Confidence: 1, Context: bondID,
+					})
+				}
+				startRev := g.revOfLocked(bondID)
+
+				// Ordinary ValidateBond succeeds with the post-retirement logical view and performs ZERO writes.
+				bond, err := authority.ValidateBond(ctx, bondID, playerID, companionID)
+				if err != nil || bond.HintLevel != tc.level || bond.HintResetRevision != tc.wantWM || bond.Revision != startRev {
+					t.Fatalf("ValidateBond = %+v err=%v, want level=%s wm=%d rev=%d", bond, err, tc.level, tc.wantWM, startRev)
+				}
+				if len(g.reconcileLog) != 0 || g.revOfLocked(bondID) != startRev {
+					t.Fatalf("ValidateBond mutated graph: reconciles=%v rev=%d (want 0/%d)", g.reconcileLog, g.revOfLocked(bondID), startRev)
+				}
+
+				// Failed caller checks (wrong player / wrong companion) fail with ErrBondIntegrity and ZERO writes.
+				if _, err := authority.ValidateBond(ctx, bondID, wrongPlayer, companionID); !errors.Is(err, ErrBondIntegrity) {
+					t.Fatalf("ValidateBond(wrong player) = %v, want ErrBondIntegrity", err)
+				}
+				if err := authority.WithBondTransaction(ctx, bondID, wrongPlayer, companionID, func(*LadderTransaction) error {
+					t.Fatal("callback must not run on wrong player")
+					return nil
+				}); !errors.Is(err, ErrBondIntegrity) {
+					t.Fatalf("WithBondTransaction(wrong player) = %v, want ErrBondIntegrity", err)
+				}
+				if _, err := authority.ValidateBond(ctx, bondID, playerID, wrongCompanion); !errors.Is(err, ErrBondIntegrity) {
+					t.Fatalf("ValidateBond(wrong companion) = %v, want ErrBondIntegrity", err)
+				}
+				if len(g.reconcileLog) != 0 || g.revOfLocked(bondID) != startRev {
+					t.Fatalf("rejected caller checks mutated graph: reconciles=%v rev=%d (want 0/%d)", g.reconcileLog, g.revOfLocked(bondID), startRev)
+				}
+
+				// Failed bond referent check (missing companion referent) fails with ErrBondIntegrity and ZERO writes.
+				delete(g.states, companionID)
+				if _, err := authority.ValidateBond(ctx, bondID, playerID, companionID); !errors.Is(err, ErrBondIntegrity) {
+					t.Fatalf("ValidateBond(missing companion) = %v, want ErrBondIntegrity", err)
+				}
+				if _, err := authority.ResetHint(ctx, bondID); !errors.Is(err, ErrBondIntegrity) {
+					t.Fatalf("ResetHint(missing companion) = %v, want ErrBondIntegrity", err)
+				}
+				if len(g.reconcileLog) != 0 || g.revOfLocked(bondID) != startRev {
+					t.Fatalf("rejected referent checks mutated graph: reconciles=%v rev=%d (want 0/%d)", g.reconcileLog, g.revOfLocked(bondID), startRev)
+				}
+			})
+		}
+	})
+
 	t.Run("interrupted first transition recovers via explicit ResetHint", func(t *testing.T) {
 		authority, g, bondID := validAuthority(t)
 		now := time.Now().UTC()
@@ -283,14 +352,72 @@ func TestAuthority_InterruptedWorldImportTransitionRecovery(t *testing.T) {
 		if err != nil || bond.HintLevel != vocabulary.HintLevelNudge {
 			t.Fatalf("ResetHint after interrupted transition = %+v err=%v, want nudge", bond, err)
 		}
+		if len(g.reconcileLog) != 1 || g.reconcileLog[0] == 0 {
+			t.Fatalf("reconcileLog = %v, want 1 revision-fenced reconcile", g.reconcileLog)
+		}
+
+		// Explicit ResetHint on an interrupted first knowledge reset (nudge + watermark 101)
+		// also retires the dangling world-import seed while preserving watermark 101.
+		authority2, g2, bondID2 := validAuthority(t)
+		g2.states[bondID2].Triples = append(g2.states[bondID2].Triples,
+			message.Triple{
+				Subject: bondID2, Predicate: vocabulary.CompanionBondHintLevel.String(),
+				Object: string(vocabulary.HintLevelNudge), Source: hintLadderSource, Timestamp: now, Confidence: 1, Context: bondID2,
+			},
+			message.Triple{
+				Subject: bondID2, Predicate: vocabulary.CompanionBondHintResetRevision.String(),
+				Object: "101", Source: hintLadderSource, Timestamp: now, Confidence: 1, Context: bondID2,
+			},
+		)
+		bond2, err := authority2.ResetHint(ctx, bondID2)
+		if err != nil || bond2.HintLevel != vocabulary.HintLevelNudge || bond2.HintResetRevision != 101 {
+			t.Fatalf("ResetHint on interrupted reset = %+v err=%v, want nudge + watermark 101", bond2, err)
+		}
+		if len(g2.reconcileLog) != 1 || g2.reconcileLog[0] == 0 {
+			t.Fatalf("reconcileLog2 = %v, want 1 revision-fenced seed retirement", g2.reconcileLog)
+		}
 	})
 
-	t.Run("unrelated duplicate or malformed hint states still fail validation with zero writes", func(t *testing.T) {
+	t.Run("unrelated duplicate, impossible combinations, or malformed hint states fail with zero writes", func(t *testing.T) {
 		now := time.Now().UTC()
 		cases := []struct {
 			name   string
 			mutate func(bondID string, g *authorityGraph)
 		}{
+			{
+				name: "impossible next-step plus watermark 101 alongside world-import nudge",
+				mutate: func(bondID string, g *authorityGraph) {
+					g.states[bondID].Triples = append(g.states[bondID].Triples,
+						message.Triple{Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(vocabulary.HintLevelNextStep), Source: hintLadderSource, Timestamp: now},
+						message.Triple{Subject: bondID, Predicate: vocabulary.CompanionBondHintResetRevision.String(), Object: "101", Source: hintLadderSource, Timestamp: now},
+					)
+				},
+			},
+			{
+				name: "impossible connect plus watermark 101 alongside world-import nudge",
+				mutate: func(bondID string, g *authorityGraph) {
+					g.states[bondID].Triples = append(g.states[bondID].Triples,
+						message.Triple{Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(vocabulary.HintLevelConnect), Source: hintLadderSource, Timestamp: now},
+						message.Triple{Subject: bondID, Predicate: vocabulary.CompanionBondHintResetRevision.String(), Object: "101", Source: hintLadderSource, Timestamp: now},
+					)
+				},
+			},
+			{
+				name: "impossible next-step without watermark alongside world-import nudge",
+				mutate: func(bondID string, g *authorityGraph) {
+					g.states[bondID].Triples = append(g.states[bondID].Triples,
+						message.Triple{Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(vocabulary.HintLevelNextStep), Source: hintLadderSource, Timestamp: now},
+					)
+				},
+			},
+			{
+				name: "impossible nudge without watermark alongside world-import nudge",
+				mutate: func(bondID string, g *authorityGraph) {
+					g.states[bondID].Triples = append(g.states[bondID].Triples,
+						message.Triple{Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(vocabulary.HintLevelNudge), Source: hintLadderSource, Timestamp: now},
+					)
+				},
+			},
 			{
 				name: "two companion-hint-ladder levels",
 				mutate: func(bondID string, g *authorityGraph) {
@@ -352,11 +479,18 @@ func TestAuthority_InterruptedWorldImportTransitionRecovery(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				authority, g, bondID := validAuthority(t)
 				tc.mutate(bondID, g)
+				startRev := g.revOfLocked(bondID)
 				if _, err := authority.ValidateBond(ctx, bondID, playerID, companionID); !errors.Is(err, ErrBondIntegrity) {
 					t.Fatalf("ValidateBond err = %v, want ErrBondIntegrity", err)
 				}
-				if len(g.reconcileLog) != 0 {
-					t.Fatalf("reconcileLog = %v, want 0 writes on malformed state", g.reconcileLog)
+				if _, err := authority.ResetHintForKnowledge(ctx, companionID, 200); !errors.Is(err, ErrBondIntegrity) {
+					t.Fatalf("ResetHintForKnowledge err = %v, want ErrBondIntegrity", err)
+				}
+				if _, err := authority.ResetHint(ctx, bondID); !errors.Is(err, ErrBondIntegrity) {
+					t.Fatalf("ResetHint err = %v, want ErrBondIntegrity", err)
+				}
+				if len(g.reconcileLog) != 0 || g.revOfLocked(bondID) != startRev {
+					t.Fatalf("malformed state triggered writes: reconciles=%v rev=%d (want 0/%d)", g.reconcileLog, g.revOfLocked(bondID), startRev)
 				}
 			})
 		}
