@@ -215,7 +215,7 @@ func probeGraphQL(ctx context.Context, endpoint, worldPrefix, locationPrefix, lo
 		seenCursors[cursor] = true
 	}
 	if !found {
-		return errors.New("known Bellweather location is absent")
+		return errors.New("expected world location is absent")
 	}
 
 	var rawPathEnvelope json.RawMessage

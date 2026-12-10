@@ -9,6 +9,7 @@ import {
 	createSerializedDemoCloseSignalCheck,
 	DEMO_PRESENTER_MARKER,
 	DemoWorkerAuthorityError,
+	isValidWorldPrefix,
 	requireDemoSecretAbsent,
 	requireExactHTTPStatus,
 	runDemoWorkerAuthorityFixture
@@ -143,7 +144,7 @@ test('authenticates the headed demo and yields control to the presenter', async 
 	let stage: BootstrapStage = 'started';
 	await writeBootstrapDiagnostic('progress', stage);
 	try {
-		if (!/^c360\.[a-z0-9-]+\.[a-z0-9-]+$/.test(worldPrefix)) {
+		if (!isValidWorldPrefix(worldPrefix)) {
 			await writePreNavigationFailure('world_scope_invalid');
 			throw new Error('demo world scope is unavailable');
 		}
@@ -177,6 +178,7 @@ test('authenticates the headed demo and yields control to the presenter', async 
 				throw new Error('demo initial navigation failed');
 			}
 			requireExactHTTPStatus(documentResponse, 200, 'demo surface document');
+			expect(new URL(page.url()).pathname).toBe('/play');
 			stage = 'document_loaded';
 			await writeBootstrapDiagnostic('progress', stage);
 			const preauth = page.waitForResponse((response) =>

@@ -349,11 +349,13 @@ func diagnosticHandler(obs observer, worldPrefix, caseID string) http.Handler {
 func diagnosticHandlerWithTimeout(obs observer, worldPrefix, caseID string, timeout time.Duration) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
-		defer cancel()
-		if _, err := obs.casePhase(ctx, caseID); err != nil {
-			writeObservationError(w, err)
-			return
+		if caseID != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+			if _, err := obs.casePhase(ctx, caseID); err != nil {
+				writeObservationError(w, err)
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ready": true})
 	})
@@ -371,10 +373,14 @@ func diagnosticHandlerWithTimeout(obs observer, worldPrefix, caseID string, time
 			writeObservationError(w, err)
 			return
 		}
-		casePhase, err := obs.casePhase(ctx, caseID)
-		if err != nil {
-			writeObservationError(w, err)
-			return
+		var casePhase any
+		if caseID != "" {
+			phase, err := obs.casePhase(ctx, caseID)
+			if err != nil {
+				writeObservationError(w, err)
+				return
+			}
+			casePhase = phase
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"turn_id": turnID, "phase": observation.Phase,
