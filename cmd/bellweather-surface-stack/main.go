@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,7 +40,6 @@ import (
 const (
 	defaultConfigPath = "configs/instance.gemini35-flash-lite.bellweather.example.json"
 	defaultWorldPath  = "fixtures/worlds/bellweather-maze"
-	templateID        = "bellweather-maze"
 	natsImage         = "nats:2.15.3-alpine"
 )
 
@@ -49,12 +49,15 @@ type options struct {
 }
 
 type manifest struct {
-	Status             string `json:"status"`
-	PlayerWebSocketURL string `json:"player_websocket_url"`
-	GraphQLURL         string `json:"graphql_url"`
-	DiagnosticsURL     string `json:"diagnostics_url"`
-	WorldPrefix        string `json:"world_prefix"`
-	CampaignID         string `json:"campaign_id"`
+	Status              string `json:"status"`
+	PlayerWebSocketURL  string `json:"player_websocket_url"`
+	GraphQLURL          string `json:"graphql_url"`
+	DiagnosticsURL      string `json:"diagnostics_url"`
+	WorldPrefix         string `json:"world_prefix"`
+	WorldTemplate       string `json:"world_template"`
+	PlayerID            string `json:"player_id"`
+	ReadinessLocationID string `json:"readiness_location_id"`
+	CampaignID          string `json:"campaign_id"`
 }
 
 // httpRouteRegistrar matches SemEngine's single-method gateway registration
@@ -88,25 +91,25 @@ func main() {
 }
 
 func run(ctx context.Context, opts options) (runErr error) {
-	if err := requirePaidOptIn(os.Getenv); err != nil {
-		return err
-	}
 	if err := validateOptions(opts); err != nil {
 		return err
 	}
 
 	engineLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg, packageRoot, pkg, err := loadConfig(opts.configPath, opts.worldPath, engineLogger)
+	if err != nil {
+		return fmt.Errorf("load world binding: %w", err)
+	}
+	defer packageRoot.Close() //nolint:errcheck
+	if err := requirePaidOptIn(os.Getenv, requiredAPIKeyEnvVars(cfg)); err != nil {
+		return err
+	}
+
 	natsURL, stopNATS, err := startFreshNATS(ctx)
 	if err != nil {
 		return fmt.Errorf("start fresh NATS broker: %w", err)
 	}
 	defer stopNATS()
-
-	cfg, packageRoot, err := loadConfig(opts.configPath, opts.worldPath, engineLogger)
-	if err != nil {
-		return fmt.Errorf("load Bellweather binding: %w", err)
-	}
-	defer packageRoot.Close() //nolint:errcheck
 	cfg.NATSURL = natsURL
 	cfg.WorldNS = fmt.Sprintf("%s-%d", cfg.WorldNS, time.Now().UTC().UnixNano())
 	cfg.Socket.Addr = opts.playerAddr
@@ -151,10 +154,11 @@ func run(ctx context.Context, opts options) (runErr error) {
 	platform := resolvedPlatform(cfg.Platform)
 	worldPrefix := strings.Join([]string{cfg.Org, platform, cfg.WorldNS}, ".")
 	locationPrefix := worldPrefix + "." + vocabulary.DomainWorld + "." + string(vocabulary.EntityKindLocation)
-	locationID, err := vocabulary.ComposeEntityID(cfg.Org, platform, cfg.WorldNS,
-		vocabulary.DomainWorld, string(vocabulary.EntityKindLocation), "fete-green-place")
+	locationID, caseID, worldTemplate, err := resolveWorldSurfaceMetadata(
+		pkg, cfg.Org, platform, cfg.WorldNS, engine.SceneID(),
+	)
 	if err != nil {
-		return fmt.Errorf("compose readiness location: %w", err)
+		return fmt.Errorf("resolve world surface metadata: %w", err)
 	}
 	graphqlURL := "http://" + opts.graphAddr + "/graphql"
 	if err := awaitGraphQL(runtimeCtx, graphqlURL, worldPrefix, locationPrefix, locationID); err != nil {
@@ -164,11 +168,6 @@ func run(ctx context.Context, opts options) (runErr error) {
 	observer, err := newProductionObserver(surfaceClient, engine)
 	if err != nil {
 		return fmt.Errorf("open authoritative observer: %w", err)
-	}
-	caseID, err := vocabulary.ComposeEntityID(cfg.Org, platform, cfg.WorldNS,
-		vocabulary.DomainMystery, string(vocabulary.EntityKindCase), "bellweather-case")
-	if err != nil {
-		return fmt.Errorf("compose case identity: %w", err)
 	}
 	diagnosticListener, err := net.Listen("tcp", opts.diagnosticAddr)
 	if err != nil {
@@ -183,7 +182,10 @@ func run(ctx context.Context, opts options) (runErr error) {
 		}
 	}()
 
-	ready := buildReadyManifest(opts, cfg.Socket.Path, graphqlURL, worldPrefix, engine.CampaignID())
+	ready := buildReadyManifest(
+		opts, cfg.Socket.Path, graphqlURL, worldPrefix, worldTemplate,
+		engine.PlayerID(), locationID, engine.CampaignID(),
+	)
 	if err := json.NewEncoder(os.Stdout).Encode(ready); err != nil {
 		return fmt.Errorf("write ready manifest: %w", err)
 	}
@@ -233,15 +235,92 @@ func startFreshNATS(ctx context.Context) (string, func(), error) {
 	return fmt.Sprintf("nats://%s:%s", host, port.Port()), cleanup, nil
 }
 
-func buildReadyManifest(opts options, socketPath, graphqlURL, worldPrefix, campaignID string) manifest {
+func buildReadyManifest(
+	opts options,
+	socketPath, graphqlURL, worldPrefix, worldTemplate, playerID, readinessLocationID, campaignID string,
+) manifest {
 	return manifest{
-		Status:             "ready",
-		PlayerWebSocketURL: "ws://" + opts.playerAddr + socketPath,
-		GraphQLURL:         graphqlURL,
-		DiagnosticsURL:     "http://" + opts.diagnosticAddr,
-		WorldPrefix:        worldPrefix,
-		CampaignID:         campaignID,
+		Status:              "ready",
+		PlayerWebSocketURL:  "ws://" + opts.playerAddr + socketPath,
+		GraphQLURL:          graphqlURL,
+		DiagnosticsURL:      "http://" + opts.diagnosticAddr,
+		WorldPrefix:         worldPrefix,
+		WorldTemplate:       worldTemplate,
+		PlayerID:            playerID,
+		ReadinessLocationID: readinessLocationID,
+		CampaignID:          campaignID,
 	}
+}
+
+func resolveWorldSurfaceMetadata(
+	pkg *world.Package,
+	org, platform, worldNS, sceneID string,
+) (locationID, caseID, worldTemplate string, err error) {
+	if pkg == nil {
+		return "", "", "", errors.New("world package is nil")
+	}
+	lastDot := strings.LastIndex(sceneID, ".")
+	if lastDot < 0 || lastDot == len(sceneID)-1 {
+		return "", "", "", fmt.Errorf("invalid active scene entity ID %q", sceneID)
+	}
+	sceneLocalID := sceneID[lastDot+1:]
+	var locationLocalID string
+	for _, entity := range pkg.Entities {
+		if entity.Kind != vocabulary.EntityKindScene || entity.LocalID != sceneLocalID {
+			continue
+		}
+		for _, fact := range entity.Facts {
+			if fact.Predicate == vocabulary.SceneLocationCurrent && fact.LocalRef != "" {
+				locationLocalID = fact.LocalRef
+				break
+			}
+		}
+		break
+	}
+	if locationLocalID == "" {
+		return "", "", "", fmt.Errorf("active scene %q declares no %s location", sceneLocalID, vocabulary.SceneLocationCurrent)
+	}
+	locationID, err = vocabulary.ComposeEntityID(
+		org, platform, worldNS,
+		vocabulary.DomainWorld, string(vocabulary.EntityKindLocation), locationLocalID,
+	)
+	if err != nil {
+		return "", "", "", fmt.Errorf("compose readiness location: %w", err)
+	}
+	if pkg.Mystery != nil && pkg.Mystery.ID != "" {
+		caseID, err = vocabulary.ComposeEntityID(
+			org, platform, worldNS,
+			vocabulary.DomainMystery, string(vocabulary.EntityKindCase), pkg.Mystery.ID,
+		)
+		if err != nil {
+			return "", "", "", fmt.Errorf("compose case identity: %w", err)
+		}
+	}
+	return locationID, caseID, pkg.Manifest.ID, nil
+}
+
+func requiredAPIKeyEnvVars(cfg boot.Config) []string {
+	if cfg.Models == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(cfg.Models.Endpoints))
+	names := make([]string, 0, len(cfg.Models.Endpoints))
+	for _, endpoint := range cfg.Models.Endpoints {
+		if endpoint == nil {
+			continue
+		}
+		envName := strings.TrimSpace(endpoint.APIKeyEnv)
+		if envName == "" {
+			continue
+		}
+		if _, exists := seen[envName]; exists {
+			continue
+		}
+		seen[envName] = struct{}{}
+		names = append(names, envName)
+	}
+	slices.Sort(names)
+	return names
 }
 
 func validateOptions(opts options) error {
@@ -258,42 +337,49 @@ func validateOptions(opts options) error {
 	return nil
 }
 
-func requirePaidOptIn(getenv func(string) string) error {
+func requirePaidOptIn(getenv func(string) string, requiredKeyEnvs []string) error {
 	if getenv("SEMMACHINA_PAID_SMOKE") != "1" {
 		return errors.New("paid smoke is disabled; set SEMMACHINA_PAID_SMOKE=1 explicitly")
 	}
-	if strings.TrimSpace(getenv("GEMINI_API_KEY")) == "" {
-		return errors.New("GEMINI_API_KEY is empty")
+	for _, envName := range requiredKeyEnvs {
+		if strings.TrimSpace(getenv(envName)) == "" {
+			return fmt.Errorf("%s is empty", envName)
+		}
 	}
 	return nil
 }
 
-func loadConfig(configPath, worldPath string, logger *slog.Logger) (boot.Config, *world.PackageDirectory, error) {
+func loadConfig(configPath, worldPath string, logger *slog.Logger) (boot.Config, *world.PackageDirectory, *world.Package, error) {
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
-		return boot.Config{}, nil, fmt.Errorf("read instance file: %w", err)
+		return boot.Config{}, nil, nil, fmt.Errorf("read instance file: %w", err)
 	}
 	cfg, err := boot.LoadConfig(raw)
 	if err != nil {
-		return boot.Config{}, nil, err
+		return boot.Config{}, nil, nil, err
 	}
 	registry := sepayloadregistry.New()
 	if err := payload.RegisterAllPayloads(registry); err != nil {
-		return boot.Config{}, nil, err
+		return boot.Config{}, nil, nil, err
 	}
 	if err := vocabulary.RegisterPredicates(); err != nil {
-		return boot.Config{}, nil, err
+		return boot.Config{}, nil, nil, err
 	}
 	packageRoot, err := world.OpenPackageDirectory(worldPath)
 	if err != nil {
-		return boot.Config{}, nil, err
+		return boot.Config{}, nil, nil, err
 	}
 	if _, err := fs.Stat(packageRoot, world.ManifestFile); err != nil {
 		_ = packageRoot.Close()
-		return boot.Config{}, nil, err
+		return boot.Config{}, nil, nil, err
+	}
+	pkg, err := world.LoadPackage(packageRoot, world.LoadOptions{})
+	if err != nil {
+		_ = packageRoot.Close()
+		return boot.Config{}, nil, nil, err
 	}
 	cfg.Registry, cfg.World, cfg.Logger = registry, packageRoot, logger
-	return cfg, packageRoot, nil
+	return cfg, packageRoot, pkg, nil
 }
 
 func startReadSurface(ctx context.Context, client *natsclient.Client,

@@ -21,14 +21,17 @@ import (
 	graphgateway "github.com/c360studio/semengine/gateway/graph-gateway"
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/natsclient"
 	graphquery "github.com/c360studio/semengine/processor/graph-query"
 	"github.com/c360studio/semengine/service"
 	"github.com/c360studio/semengine/types"
 
+	"github.com/c360studio/semmachina/internal/boot"
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
+	"github.com/c360studio/semmachina/internal/world"
 )
 
 func TestValidateOptionsRequiresExplicitLoopbackPorts(t *testing.T) {
@@ -61,6 +64,7 @@ func TestSurfaceStackDefaultsToTheFlashLiteBellweatherInstance(t *testing.T) {
 	}
 }
 
+// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
 func TestRequirePaidOptInDoesNotEchoSecrets(t *testing.T) {
 	secret := "super-secret-key"
 	err := requirePaidOptIn(func(key string) string {
@@ -68,9 +72,165 @@ func TestRequirePaidOptInDoesNotEchoSecrets(t *testing.T) {
 			return "1"
 		}
 		return ""
-	})
+	}, []string{"GEMINI_API_KEY"})
 	if err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("requirePaidOptIn() = %v", err)
+	}
+}
+
+// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
+func TestRequiredAPIKeyEnvVarsAndPaidOptInHonorSelectedConfig(t *testing.T) {
+	customCfg := boot.Config{
+		Models: &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"primary":  {Provider: "openai", Model: "m1", APIKeyEnv: "CUSTOM_PROVIDER_KEY"},
+				"fallback": {Provider: "openai", Model: "m2", APIKeyEnv: "ALT_KEY"},
+				"dup":      {Provider: "openai", Model: "m3", APIKeyEnv: "CUSTOM_PROVIDER_KEY"},
+				"local":    {Provider: "openai", Model: "m4"},
+			},
+		},
+	}
+	gotKeys := requiredAPIKeyEnvVars(customCfg)
+	if len(gotKeys) != 2 || gotKeys[0] != "ALT_KEY" || gotKeys[1] != "CUSTOM_PROVIDER_KEY" {
+		t.Fatalf("requiredAPIKeyEnvVars() = %v, want [ALT_KEY CUSTOM_PROVIDER_KEY]", gotKeys)
+	}
+
+	// Succeeds with GEMINI_API_KEY absent when selected config's keys are provided.
+	envWithCustom := map[string]string{
+		"SEMMACHINA_PAID_SMOKE": "1",
+		"CUSTOM_PROVIDER_KEY":   "custom-secret",
+		"ALT_KEY":               "alt-secret",
+	}
+	if err := requirePaidOptIn(func(k string) string { return envWithCustom[k] }, gotKeys); err != nil {
+		t.Fatalf("requirePaidOptIn(custom keys, GEMINI_API_KEY absent) = %v", err)
+	}
+
+	// Fails when one of the selected config's keys is missing even if GEMINI_API_KEY is set.
+	envMissingAlt := map[string]string{
+		"SEMMACHINA_PAID_SMOKE": "1",
+		"GEMINI_API_KEY":        "unused-gemini-key",
+		"CUSTOM_PROVIDER_KEY":   "custom-secret",
+	}
+	if err := requirePaidOptIn(func(k string) string { return envMissingAlt[k] }, gotKeys); err == nil || !strings.Contains(err.Error(), "ALT_KEY") {
+		t.Fatalf("requirePaidOptIn(missing ALT_KEY) = %v, want ALT_KEY error", err)
+	}
+
+	// Local-only config with no api_key_env succeeds with SEMMACHINA_PAID_SMOKE=1 and zero provider keys.
+	localCfg := boot.Config{
+		Models: &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"local": {Provider: "openai", Model: "qwen"},
+			},
+		},
+	}
+	if keys := requiredAPIKeyEnvVars(localCfg); len(keys) != 0 {
+		t.Fatalf("requiredAPIKeyEnvVars(local) = %v, want empty", keys)
+	}
+	if err := requirePaidOptIn(func(k string) string {
+		if k == "SEMMACHINA_PAID_SMOKE" {
+			return "1"
+		}
+		return ""
+	}, nil); err != nil {
+		t.Fatalf("requirePaidOptIn(local no-key config) = %v", err)
+	}
+}
+
+// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
+func TestResolveWorldSurfaceMetadataDerivesLocationAndOptionalCase(t *testing.T) {
+	if err := vocabulary.RegisterPredicates(); err != nil {
+		t.Fatalf("register predicates: %v", err)
+	}
+	cases := []struct {
+		name           string
+		worldPath      string
+		org            string
+		platform       string
+		worldNS        string
+		sceneLocalID   string
+		wantLocationID string
+		wantCaseID     string
+		wantTemplate   string
+	}{
+		{
+			name:           "bellweather mystery package",
+			worldPath:      filepath.Join("..", "..", "fixtures", "worlds", "bellweather-maze"),
+			org:            "c360",
+			platform:       "local",
+			worldNS:        "bellweather-test",
+			sceneLocalID:   "fete-green",
+			wantLocationID: "c360.local.bellweather-test.world.location.fete-green-place",
+			wantCaseID:     "c360.local.bellweather-test.mystery.case.bellweather-case",
+			wantTemplate:   "bellweather-maze",
+		},
+		{
+			name:           "starter non-mystery package with non-c360 org",
+			worldPath:      filepath.Join("..", "..", "fixtures", "worlds", "starter"),
+			org:            "acme",
+			platform:       "local",
+			worldNS:        "starter-test",
+			sceneLocalID:   "gatehouse",
+			wantLocationID: "acme.local.starter-test.world.location.gatehouse-place",
+			wantCaseID:     "",
+			wantTemplate:   "starter",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := world.OpenPackageDirectory(tc.worldPath)
+			if err != nil {
+				t.Fatalf("open package %s: %v", tc.worldPath, err)
+			}
+			defer root.Close() //nolint:errcheck
+			pkg, err := world.LoadPackage(root, world.LoadOptions{})
+			if err != nil {
+				t.Fatalf("load package %s: %v", tc.worldPath, err)
+			}
+			sceneID := tc.org + "." + tc.platform + "." + tc.worldNS + ".world.scene." + tc.sceneLocalID
+			locID, caseID, tmpl, err := resolveWorldSurfaceMetadata(pkg, tc.org, tc.platform, tc.worldNS, sceneID)
+			if err != nil {
+				t.Fatalf("resolveWorldSurfaceMetadata() = %v", err)
+			}
+			if locID != tc.wantLocationID || caseID != tc.wantCaseID || tmpl != tc.wantTemplate {
+				t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)",
+					locID, caseID, tmpl, tc.wantLocationID, tc.wantCaseID, tc.wantTemplate)
+			}
+		})
+	}
+}
+
+// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
+func TestDiagnosticHandlerSkipsCaseCheckWhenCaseIDEmpty(t *testing.T) {
+	obs := &fakeObserver{caseErr: errCasePhaseInvariant}
+	h := diagnosticHandler(obs, "acme.local.starter", "")
+
+	readyRec := httptest.NewRecorder()
+	h.ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if readyRec.Code != http.StatusOK || strings.TrimSpace(readyRec.Body.String()) != `{"ready":true}` {
+		t.Fatalf("GET /ready = %d %q, want 200 {\"ready\":true}", readyRec.Code, readyRec.Body.String())
+	}
+	if obs.caseCalls != 0 {
+		t.Fatalf("GET /ready called casePhase %d times, want 0 when caseID is empty", obs.caseCalls)
+	}
+
+	turnRec := httptest.NewRecorder()
+	h.ServeHTTP(turnRec, httptest.NewRequest(http.MethodGet, "/turns/turn-42", nil))
+	if turnRec.Code != http.StatusOK {
+		t.Fatalf("GET /turns/turn-42 = %d %q", turnRec.Code, turnRec.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(turnRec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["phase"] != string(vocabulary.PhaseComplete) {
+		t.Fatalf("phase = %v, want complete", got["phase"])
+	}
+	val, present := got["case_phase"]
+	if !present || val != nil {
+		t.Fatalf("case_phase = %#v (present=%v), want explicit null", val, present)
+	}
+	if obs.turnCalls != 1 || obs.caseCalls != 0 {
+		t.Fatalf("observer calls = turn:%d case:%d, want 1/0", obs.turnCalls, obs.caseCalls)
 	}
 }
 
@@ -910,22 +1070,12 @@ func TestDiagnosticTurnMapsCasePhaseInvariantAfterOneTurnAndCaseRead(t *testing.
 }
 
 // spec: world-loading / Deterministic canonical entity ID derivation
+// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
 func TestReadyManifest_AcceptedByWebSurfaceContractRunner(t *testing.T) {
 	opts := options{
 		playerAddr:     "127.0.0.1:43101",
 		graphAddr:      "127.0.0.1:43102",
 		diagnosticAddr: "127.0.0.1:43103",
-	}
-	ready := buildReadyManifest(
-		opts,
-		"/play",
-		"http://127.0.0.1:43102/graphql",
-		"c360.local.bellweather-run-1",
-		"c360.local.bellweather-run-1.engine.campaign.main",
-	)
-	line, err := json.Marshal(ready)
-	if err != nil {
-		t.Fatalf("marshal manifest: %v", err)
 	}
 	contractPath, err := filepath.Abs(filepath.Join("..", "..", "web", "tests", "bellweather-surface-contract.mjs"))
 	if err != nil {
@@ -938,20 +1088,76 @@ const manifest = parseStackManifest(process.argv[2]);
 const env = buildWebServerEnvironment(manifest);
 process.stdout.write(JSON.stringify({ manifest, env }));
 `
-	cmd := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", script, contractPath, string(line))
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("web runner rejected Go-emitted manifest %s: %v\noutput: %s", line, err, out)
-	}
-	var parsed struct {
-		Env map[string]string `json:"env"`
-	}
-	if err := json.Unmarshal(out, &parsed); err != nil {
-		t.Fatalf("decode node output %s: %v", out, err)
-	}
-	if parsed.Env["SEMMACHINA_WORLD_PLATFORM"] != "local" ||
-		parsed.Env["SEMMACHINA_WORLD_NAMESPACE"] != "bellweather-run-1" ||
-		parsed.Env["SEMMACHINA_PLAYER_ID"] != "c360.local.bellweather-run-1.world.player.rowan" {
-		t.Fatalf("unexpected web server env from Go manifest: %+v", parsed.Env)
+	for _, tc := range []struct {
+		name              string
+		worldPrefix       string
+		worldTemplate     string
+		playerID          string
+		locationID        string
+		campaignID        string
+		wantOrg           string
+		wantPlatform      string
+		wantWorldNS       string
+		wantWorldTemplate string
+	}{
+		{
+			name:              "bellweather default",
+			worldPrefix:       "c360.local.bellweather-run-1",
+			worldTemplate:     "bellweather-maze",
+			playerID:          "c360.local.bellweather-run-1.world.player.rowan",
+			locationID:        "c360.local.bellweather-run-1.world.location.fete-green-place",
+			campaignID:        "c360.local.bellweather-run-1.engine.campaign.main",
+			wantOrg:           "c360",
+			wantPlatform:      "local",
+			wantWorldNS:       "bellweather-run-1",
+			wantWorldTemplate: "bellweather-maze",
+		},
+		{
+			name:              "starter with non-c360 organization",
+			worldPrefix:       "acme.staging.gatehouse-run-1",
+			worldTemplate:     "starter",
+			playerID:          "acme.staging.gatehouse-run-1.world.player.one",
+			locationID:        "acme.staging.gatehouse-run-1.world.location.gatehouse-place",
+			campaignID:        "acme.staging.gatehouse-run-1.engine.campaign.main",
+			wantOrg:           "acme",
+			wantPlatform:      "staging",
+			wantWorldNS:       "gatehouse-run-1",
+			wantWorldTemplate: "starter",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ready := buildReadyManifest(
+				opts,
+				"/play",
+				"http://127.0.0.1:43102/graphql",
+				tc.worldPrefix,
+				tc.worldTemplate,
+				tc.playerID,
+				tc.locationID,
+				tc.campaignID,
+			)
+			line, err := json.Marshal(ready)
+			if err != nil {
+				t.Fatalf("marshal manifest: %v", err)
+			}
+			cmd := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", script, contractPath, string(line))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("web runner rejected Go-emitted manifest %s: %v\noutput: %s", line, err, out)
+			}
+			var parsed struct {
+				Env map[string]string `json:"env"`
+			}
+			if err := json.Unmarshal(out, &parsed); err != nil {
+				t.Fatalf("decode node output %s: %v", out, err)
+			}
+			if parsed.Env["SEMMACHINA_WORLD_ORG"] != tc.wantOrg ||
+				parsed.Env["SEMMACHINA_WORLD_PLATFORM"] != tc.wantPlatform ||
+				parsed.Env["SEMMACHINA_WORLD_NAMESPACE"] != tc.wantWorldNS ||
+				parsed.Env["SEMMACHINA_WORLD_TEMPLATE"] != tc.wantWorldTemplate ||
+				parsed.Env["SEMMACHINA_PLAYER_ID"] != tc.playerID {
+				t.Fatalf("unexpected web server env from Go manifest: %+v", parsed.Env)
+			}
+		})
 	}
 }

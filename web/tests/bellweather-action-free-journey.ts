@@ -20,7 +20,18 @@ async function journeyStep(label: string, assertion: () => Promise<void>): Promi
 	}
 }
 
-export async function completeActionFreeJourney(page: Page, worldPrefix: string): Promise<void> {
+export async function completeActionFreeJourney(
+	page: Page,
+	worldPrefix: string,
+	options: {
+		readonly worldTemplate?: string;
+		readonly readinessLocationId?: string;
+	} = {}
+): Promise<void> {
+	const worldTemplate =
+		options.worldTemplate ?? process.env.REAL_SURFACE_WORLD_TEMPLATE ?? 'bellweather-maze';
+	const readinessLocationId =
+		options.readinessLocationId ?? process.env.REAL_SURFACE_READINESS_LOCATION_ID;
 	await journeyStep('unauthorized world status', async () => {
 		const response = await page.goto(`${browserOrigin}/api/world`);
 		requireExactHTTPStatus(response, 401, 'unauthorized world');
@@ -82,11 +93,22 @@ export async function completeActionFreeJourney(page: Page, worldPrefix: string)
 	emitSurfaceCheckpoint('action_controls_visible');
 
 	await journeyStep('schematic world', async () => {
-		await expect(page.getByText('Schematic mode — some positions are inferred.')).toBeVisible();
-		for (const [localID, label] of locationLabels) {
-			const node = page.locator(`[data-node-id="${worldPrefix}.world.location.${localID}"]`);
-			await expect(node).toHaveAttribute('data-position-kind', 'schematic');
-			await expect(node.locator('text')).toHaveText(label);
+		if (worldTemplate === 'bellweather-maze') {
+			await expect(page.getByText('Schematic mode — some positions are inferred.')).toBeVisible();
+			for (const [localID, label] of locationLabels) {
+				const node = page.locator(`[data-node-id="${worldPrefix}.world.location.${localID}"]`);
+				await expect(node).toHaveAttribute('data-position-kind', 'schematic');
+				await expect(node.locator('text')).toHaveText(label);
+			}
+		} else {
+			expect(
+				readinessLocationId !== undefined &&
+					readinessLocationId.startsWith(`${worldPrefix}.world.location.`),
+				'selected world readiness location ID is missing or out of scope'
+			).toBe(true);
+			const node = page.locator(`[data-node-id="${readinessLocationId}"]`);
+			await expect(node).toBeVisible();
+			await expect(node.locator('text')).not.toHaveText('');
 		}
 	});
 	emitSurfaceCheckpoint('schematic_world_visible');

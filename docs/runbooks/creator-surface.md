@@ -23,16 +23,30 @@ proxy, runs Playwright, and tears down every owned process group.
 
 ## Safe local startup
 
-Run the action-free real-stack preflight first:
+Check local prerequisites (Docker, Go 1.26+, Node/npm, `web/node_modules`, Playwright Chromium, and
+loopback ports `4173`, `4181`, `43101`–`43103`) with zero API key or spend:
+
+```sh
+task play -- --check
+```
+
+Run the action-free real-stack preflight next:
 
 ```sh
 task smoke:surface:preflight
 ```
 
 This path supplies no real provider key and submits no player action. It proves startup, denied
-unauthenticated projection, creator login, the same-origin WSS bridge, latest-result retrieval,
-the Bellweather schematic map, the explicit unconfigured clock state, and browser authority
-confinement. Passing preflight does not authorize the paid journey.
+unauthenticated projection, `/play` login, the same-origin WSS bridge, latest-result retrieval,
+the Bellweather schematic map, the explicit unconfigured clock state, explicit sign-out revocation,
+and browser authority confinement. Passing preflight does not authorize paid turns. To run the same
+action-free preflight against another world package (such as `fixtures/worlds/starter`), invoke
+`node web/tests/run-bellweather-surface.mjs --preflight --world <dir> --config <file>`.
+
+For guided interactive play, copy `.env.example` to gitignored `.env`, run `chmod 600 .env`, set the
+selected config's required provider key (`GEMINI_API_KEY` for Bellweather) without shell exports, and
+run `task play`. Guided play validates prerequisites, checks `.env` permissions, requires explicit
+per-session `yes` spend consent, opens `/play`, and tears down all child process groups on exit.
 
 For normal deployment or manual local integration, build and start the custom adapter-node server:
 

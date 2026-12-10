@@ -9,20 +9,29 @@ import { loadSurfaceConfig } from './surface-config';
 import {
 	assertTerminalAfterAuthoritativeCompletion,
 	buildBrowserTestEnvironment,
-	buildWebServerEnvironment,
 	buildGoEnvironment,
+	buildPreflightProviderKeys,
 	buildSurfaceEnvironment,
+	buildWebServerEnvironment,
+	checkSurfacePrerequisites,
+	classifyDiagnosticHTTPStatus,
 	cleanupOwnedProcessGroups,
 	controlledTerminationSignals,
 	coordinateControlledRun,
 	diagnosticObserverFailure,
 	emitSurfaceCheckpoint,
+	formatMissingCredentialsGuidance,
+	formatPrerequisiteReport,
+	inspectDotEnvPermissions,
 	isDefaultBrowserTest,
 	isRealBrowserTest,
+	isValidWorldPrefix,
 	monitorTurn,
 	parseDiagnosticSnapshot,
+	parseGoVersion,
+	parseInstanceSurfaceConfig,
 	parseStackManifest,
-	classifyDiagnosticHTTPStatus,
+	requestSpendConsent,
 	requireExactHTTPStatus,
 	requirePaidRunnerEnvironment,
 	requireProcessGroupSupport,
@@ -37,10 +46,10 @@ import {
 	surfaceServerCommandArguments,
 	terminateProcessGroup,
 	tlsProxyCommandArguments,
-	watchOwnedProcess,
+	useDetachedProcessGroup,
 	waitForDiagnosticReadiness,
 	waitForReadiness,
-	useDetachedProcessGroup
+	watchOwnedProcess
 } from '../../../tests/bellweather-surface-contract.mjs';
 import {
 	canonicalLatestRetrieveRequest,
@@ -56,6 +65,9 @@ const manifestLine = JSON.stringify({
 	graphql_url: 'http://127.0.0.1:43102/graphql',
 	diagnostics_url: 'http://127.0.0.1:43103',
 	world_prefix: 'c360.local.bellweather-run-1',
+	world_template: 'bellweather-maze',
+	player_id: 'c360.local.bellweather-run-1.world.player.rowan',
+	readiness_location_id: 'c360.local.bellweather-run-1.world.location.fete-green-place',
 	campaign_id: 'campaign-1'
 });
 
@@ -247,6 +259,7 @@ describe('real Bellweather surface runner contracts', () => {
 	});
 
 	// spec: world-loading / Deterministic canonical entity ID derivation
+	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
 	it('accepts only the exact loopback stack manifest and derives the surface scope', () => {
 		const manifest = parseStackManifest(manifestLine);
 		expect(buildSurfaceEnvironment(manifest)).toEqual({
@@ -255,6 +268,9 @@ describe('real Bellweather surface runner contracts', () => {
 			REAL_SURFACE_GRAPHQL_URL: 'http://127.0.0.1:43102/graphql',
 			REAL_SURFACE_PLAYER_ID: 'c360.local.bellweather-run-1.world.player.rowan',
 			REAL_SURFACE_PLAYER_WS_URL: 'ws://127.0.0.1:43101/play',
+			REAL_SURFACE_READINESS_LOCATION_ID:
+				'c360.local.bellweather-run-1.world.location.fete-green-place',
+			REAL_SURFACE_WORLD_ORG: 'c360',
 			REAL_SURFACE_WORLD_PLATFORM: 'local',
 			REAL_SURFACE_WORLD_NAMESPACE: 'bellweather-run-1',
 			REAL_SURFACE_WORLD_PREFIX: 'c360.local.bellweather-run-1',
@@ -262,17 +278,32 @@ describe('real Bellweather surface runner contracts', () => {
 		});
 	});
 
+	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
 	it.each([
 		['not JSON', 'not-json'],
 		['wrong player port', manifestLine.replace('43101', '43111')],
 		['wrong GraphQL path', manifestLine.replace('/graphql', '/query')],
 		['remote diagnostic', manifestLine.replace('127.0.0.1:43103', 'example.test')],
-		['malformed prefix', manifestLine.replace('c360.local.', 'other.')],
+		['malformed 2-part prefix', manifestLine.replaceAll('c360.local.', 'other.')],
 		[
 			'legacy 4-part prefix',
-			manifestLine.replace(
+			manifestLine.replaceAll(
 				'c360.local.bellweather-run-1',
 				'c360.local.bellweather-run-1.bellweather-maze'
+			)
+		],
+		[
+			'out-of-scope player_id',
+			manifestLine.replace(
+				'c360.local.bellweather-run-1.world.player.rowan',
+				'other.local.bellweather-run-1.world.player.rowan'
+			)
+		],
+		[
+			'out-of-scope readiness_location_id',
+			manifestLine.replace(
+				'c360.local.bellweather-run-1.world.location.fete-green-place',
+				'other.local.bellweather-run-1.world.location.fete-green-place'
 			)
 		],
 		['empty campaign', manifestLine.replace('campaign-1', '')],
@@ -281,24 +312,51 @@ describe('real Bellweather surface runner contracts', () => {
 		expect(() => parseStackManifest(line)).toThrow();
 	});
 
-	it('passes the paid credential only to Go and strips paid/provider state from Playwright', () => {
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('passes only the selected config keys to Go and strips every selected key from non-stack children', () => {
 		const parent = {
 			PATH: '/bin',
 			GEMINI_API_KEY: 'gemini-secret',
+			CUSTOM_PROVIDER_KEY: 'custom-secret',
 			SEMMACHINA_PAID_SMOKE: '1',
 			UNRELATED: 'kept'
 		};
-		expect(buildGoEnvironment(parent, 'gemini-secret')).toMatchObject({
+		const goDefault = buildGoEnvironment(parent, { GEMINI_API_KEY: 'gemini-secret' }, [
+			'GEMINI_API_KEY'
+		]);
+		expect(goDefault).toMatchObject({
 			GEMINI_API_KEY: 'gemini-secret',
 			SEMMACHINA_PAID_SMOKE: '1'
 		});
-		const browser = sanitizeBrowserEnvironment(parent);
+		const goCustom = buildGoEnvironment(parent, { CUSTOM_PROVIDER_KEY: 'custom-secret' }, [
+			'CUSTOM_PROVIDER_KEY'
+		]);
+		expect(goCustom).toMatchObject({
+			CUSTOM_PROVIDER_KEY: 'custom-secret',
+			SEMMACHINA_PAID_SMOKE: '1'
+		});
+		expect(goCustom).not.toHaveProperty('GEMINI_API_KEY');
+
+		const browser = sanitizeBrowserEnvironment(parent, ['CUSTOM_PROVIDER_KEY']);
 		expect(browser).toMatchObject({ PATH: '/bin', UNRELATED: 'kept' });
 		expect(browser).not.toHaveProperty('GEMINI_API_KEY');
+		expect(browser).not.toHaveProperty('CUSTOM_PROVIDER_KEY');
 		expect(browser).not.toHaveProperty('SEMMACHINA_PAID_SMOKE');
+
+		const preflightKeys = buildPreflightProviderKeys(['CUSTOM_PROVIDER_KEY']);
+		expect(preflightKeys).toEqual({ CUSTOM_PROVIDER_KEY: 'preflight-no-provider-key' });
+		const goPreflight = buildGoEnvironment({ PATH: '/bin' }, preflightKeys, [
+			'CUSTOM_PROVIDER_KEY'
+		]);
+		expect(goPreflight).toMatchObject({
+			CUSTOM_PROVIDER_KEY: 'preflight-no-provider-key',
+			SEMMACHINA_PAID_SMOKE: '1'
+		});
+		expect(goPreflight).not.toHaveProperty('GEMINI_API_KEY');
 	});
 
 	// spec: world-loading / Deterministic canonical entity ID derivation
+	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
 	it('builds a fixed web-only environment without provider or paid state', () => {
 		const manifest = parseStackManifest(manifestLine);
 		expect(buildWebServerEnvironment(manifest)).toEqual({
@@ -323,41 +381,66 @@ describe('real Bellweather surface runner contracts', () => {
 		expect(buildBrowserTestEnvironment(manifest)).toEqual({
 			REAL_SURFACE_CAMPAIGN_ID: 'campaign-1',
 			REAL_SURFACE_DIAGNOSTICS_URL: 'http://127.0.0.1:43103',
-			REAL_SURFACE_WORLD_PREFIX: 'c360.local.bellweather-run-1'
+			REAL_SURFACE_READINESS_LOCATION_ID:
+				'c360.local.bellweather-run-1.world.location.fete-green-place',
+			REAL_SURFACE_WORLD_PREFIX: 'c360.local.bellweather-run-1',
+			REAL_SURFACE_WORLD_TEMPLATE: 'bellweather-maze'
 		});
 		expect(buildBrowserTestEnvironment(manifest)).not.toHaveProperty('REAL_SURFACE_GRAPHQL_URL');
 	});
 
 	// spec: world-loading / Deterministic canonical entity ID derivation
-	it('feeds a Go-emitted non-semmachina manifest through loadDeploymentConfig and loadSurfaceConfig', () => {
-		const manifest = parseStackManifest(
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('propagates a validated non-c360 organization, platform, namespace, template, and bearer through loadDeploymentConfig and loadSurfaceConfig', () => {
+		const starterManifest = parseStackManifest(
 			JSON.stringify({
 				status: 'ready',
 				player_websocket_url: 'ws://127.0.0.1:43101/play',
 				graphql_url: 'http://127.0.0.1:43102/graphql',
 				diagnostics_url: 'http://127.0.0.1:43103',
-				world_prefix: 'c360.local.bellweather-run-1',
-				campaign_id: 'c360.local.bellweather-run-1.engine.campaign.main'
+				world_prefix: 'acme.staging.gatehouse-run-1',
+				world_template: 'starter',
+				player_id: 'acme.staging.gatehouse-run-1.world.player.one',
+				readiness_location_id: 'acme.staging.gatehouse-run-1.world.location.gatehouse-place',
+				campaign_id: 'acme.staging.gatehouse-run-1.engine.campaign.main'
 			})
 		);
-		const webEnv = buildWebServerEnvironment(manifest);
+		expect(isValidWorldPrefix(starterManifest.world_prefix)).toBe(true);
+		expect(isValidWorldPrefix('invalid.only-two')).toBe(false);
+		const webEnv = buildWebServerEnvironment(
+			starterManifest,
+			'CHANGE-ME-local-only-bearer-credential'
+		);
 		const deployment = loadDeploymentConfig(webEnv);
 		expect(deployment.scope).toEqual({
-			organization: 'c360',
-			platform: 'local',
-			worldNamespace: 'bellweather-run-1',
-			template: 'bellweather-maze',
-			basePrefix: 'c360.local.bellweather-run-1',
-			locationPrefix: 'c360.local.bellweather-run-1.world.location'
+			organization: 'acme',
+			platform: 'staging',
+			worldNamespace: 'gatehouse-run-1',
+			template: 'starter',
+			basePrefix: 'acme.staging.gatehouse-run-1',
+			locationPrefix: 'acme.staging.gatehouse-run-1.world.location'
 		});
 		const surface = loadSurfaceConfig(webEnv, deployment);
-		expect(surface.player.id).toBe('c360.local.bellweather-run-1.world.player.rowan');
+		expect(surface.player.id).toBe('acme.staging.gatehouse-run-1.world.player.one');
+		expect(surface.player.bearer).toBe('CHANGE-ME-local-only-bearer-credential');
 	});
 
-	it('requires the exact paid opt-in before runner children can start', () => {
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('requires the exact paid opt-in and selected config keys before runner children can start', () => {
 		expect(
 			requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: '1', GEMINI_API_KEY: 'key' })
-		).toBe('key');
+		).toEqual({ GEMINI_API_KEY: 'key' });
+		expect(
+			requirePaidRunnerEnvironment(
+				{ SEMMACHINA_PAID_SMOKE: '1', CUSTOM_PROVIDER_KEY: 'custom-val' },
+				['CUSTOM_PROVIDER_KEY']
+			)
+		).toEqual({ CUSTOM_PROVIDER_KEY: 'custom-val' });
+		expect(
+			requirePaidRunnerEnvironment({ CUSTOM_PROVIDER_KEY: 'custom-val' }, ['CUSTOM_PROVIDER_KEY'], {
+				requireOptIn: false
+			})
+		).toEqual({ CUSTOM_PROVIDER_KEY: 'custom-val' });
 		for (const paid of [undefined, '', '0', 'true', '01']) {
 			expect(() =>
 				requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: paid, GEMINI_API_KEY: 'key' })
@@ -366,6 +449,117 @@ describe('real Bellweather surface runner contracts', () => {
 		expect(() => requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: '1' })).toThrow(
 			/GEMINI_API_KEY/
 		);
+		expect(() =>
+			requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: '1', GEMINI_API_KEY: 'unused' }, [
+				'CUSTOM_PROVIDER_KEY'
+			])
+		).toThrow(/CUSTOM_PROVIDER_KEY/);
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('parses instance config bearer, required api_key_env names, and model descriptions', () => {
+		const parsed = parseInstanceSurfaceConfig(
+			JSON.stringify({
+				player: { credential: 'CHANGE-ME-starter-bearer' },
+				model_registry: {
+					endpoints: {
+						a: { provider: 'openai', model: 'model-a', api_key_env: 'CUSTOM_KEY' },
+						b: { provider: 'openai', model: 'model-b', api_key_env: 'ALT_KEY' },
+						c: { provider: 'ollama', model: 'qwen' }
+					}
+				}
+			})
+		);
+		expect(parsed).toEqual({
+			playerBearer: 'CHANGE-ME-starter-bearer',
+			requiredKeyEnvVars: ['ALT_KEY', 'CUSTOM_KEY'],
+			modelDescriptions: ['ollama/qwen', 'openai/model-a', 'openai/model-b']
+		});
+		expect(() => parseInstanceSurfaceConfig('{}')).toThrow(/missing player/);
+		expect(() => parseInstanceSurfaceConfig('not-json')).toThrow(/not valid JSON/);
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('reports actionable prerequisite diagnostics, .env permission warnings, and explicit spend consent rules', async () => {
+		expect(parseGoVersion('go version go1.26.2 darwin/arm64')).toEqual({ major: 1, minor: 26 });
+		expect(parseGoVersion('not go')).toBeNull();
+
+		const passing = await checkSurfacePrerequisites({
+			platform: 'darwin',
+			checkDocker: async () => true,
+			readGoVersion: async () => 'go version go1.26.1 darwin/arm64',
+			checkNpm: async () => true,
+			checkWebNodeModules: async () => true,
+			checkPlaywrightBrowser: async () => true,
+			checkPorts: async () => []
+		});
+		expect(passing.ok).toBe(true);
+		expect(formatPrerequisiteReport(passing)).toContain('[ok] docker:');
+
+		const failing = await checkSurfacePrerequisites({
+			platform: 'darwin',
+			checkDocker: async () => false,
+			readGoVersion: async () => 'go version go1.25.0 darwin/arm64',
+			checkNpm: async () => true,
+			checkWebNodeModules: async () => false,
+			checkPlaywrightBrowser: async () => false,
+			checkPorts: async () => [4181, 43102]
+		});
+		expect(failing.ok).toBe(false);
+		const formatted = formatPrerequisiteReport(failing);
+		expect(formatted).toContain('docker info');
+		expect(formatted).toContain('Go 1.25 is below required 1.26');
+		expect(formatted).toContain('task frontend:install');
+		expect(formatted).toContain('task frontend:install:browsers');
+		expect(formatted).toContain('4181, 43102');
+
+		expect(inspectDotEnvPermissions(0o100600)).toBeNull();
+		expect(inspectDotEnvPermissions(0o100644)).toContain('chmod 600 .env');
+		const guidance = formatMissingCredentialsGuidance(['CUSTOM_KEY'], { dotEnvExists: false });
+		expect(guidance).toContain('cp .env.example .env');
+		expect(guidance).toContain('chmod 600 .env');
+		expect(guidance).toContain('CUSTOM_KEY');
+		expect(guidance).toContain('task play');
+
+		const lines: string[] = [];
+		await expect(
+			requestSpendConsent({
+				worldPath: 'fixtures/worlds/bellweather-maze',
+				configPath: 'configs/instance.gemini35-flash-lite.bellweather.example.json',
+				modelDescriptions: ['gemini/gemini-3.5-flash-lite'],
+				requiredKeyEnvVars: ['GEMINI_API_KEY'],
+				isInteractive: false,
+				prompt: async () => 'yes',
+				write: (line) => lines.push(line)
+			})
+		).rejects.toThrow(/explicit interactive spend consent is required/);
+		expect(lines.join('\n')).toContain('no session-wide spend cap');
+
+		for (const declined of ['', 'y', 'no', 'YES!']) {
+			await expect(
+				requestSpendConsent({
+					worldPath: 'fixtures/worlds/bellweather-maze',
+					configPath: 'configs/instance.gemini35-flash-lite.bellweather.example.json',
+					modelDescriptions: ['gemini/gemini-3.5-flash-lite'],
+					requiredKeyEnvVars: ['GEMINI_API_KEY'],
+					isInteractive: true,
+					prompt: async () => declined,
+					write: () => undefined
+				})
+			).rejects.toThrow(/provider spend consent was not granted/);
+		}
+
+		await expect(
+			requestSpendConsent({
+				worldPath: 'fixtures/worlds/bellweather-maze',
+				configPath: 'configs/instance.gemini35-flash-lite.bellweather.example.json',
+				modelDescriptions: ['gemini/gemini-3.5-flash-lite'],
+				requiredKeyEnvVars: ['GEMINI_API_KEY'],
+				isInteractive: true,
+				prompt: async () => ' yes ',
+				write: () => undefined
+			})
+		).resolves.toBe(true);
 	});
 
 	it('keeps real discovery out of the default Playwright surface', () => {
@@ -1578,6 +1772,9 @@ describe('real Bellweather surface runner contracts', () => {
 		for (const snapshot of invalid) {
 			expect(() => parseDiagnosticSnapshot(snapshot, 'turn-1')).toThrow();
 		}
+		// Non-mystery worlds emit explicit null case_phase.
+		const nonMystery = diagnostic('turn-1', { case_phase: null });
+		expect(parseDiagnosticSnapshot(nonMystery, 'turn-1')).toEqual(nonMystery);
 	});
 
 	it('short-circuits terminal assertions when authoritative monitoring rejects', async () => {

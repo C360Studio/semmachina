@@ -2,10 +2,22 @@ const MANIFEST_KEYS = [
 	'campaign_id',
 	'diagnostics_url',
 	'graphql_url',
+	'player_id',
 	'player_websocket_url',
+	'readiness_location_id',
 	'status',
-	'world_prefix'
+	'world_prefix',
+	'world_template'
 ];
+export const DEFAULT_CONFIG_PATH = 'configs/instance.gemini35-flash-lite.bellweather.example.json';
+export const DEFAULT_WORLD_PATH = 'fixtures/worlds/bellweather-maze';
+export const DEFAULT_PLAYER_BEARER = 'CHANGE-ME-bellweather-local-only-bearer';
+export const REQUIRED_LOCAL_PORTS = Object.freeze([4173, 4181, 43101, 43102, 43103]);
+export const MIN_GO_VERSION = Object.freeze({ major: 1, minor: 26 });
+const COMPONENT_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const WORLD_PREFIX_RE =
+	/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const MAX_ENTITY_ID_BYTES = 256;
 const POLL_MS = 30_000;
 const ABSOLUTE_MS = 180_000;
 const ATTEMPT_MS = 3_000;
@@ -145,9 +157,9 @@ export const DEMO_NAVIGATION_FAILURE_CATEGORIES = Object.freeze([
 const DEMO_NAVIGATION_FAILURE_CATEGORY_SET = new Set(DEMO_NAVIGATION_FAILURE_CATEGORIES);
 const DEMO_READY_LINES = Object.freeze([
 	'[surface-demo] presenter_ready',
-	'URL: https://127.0.0.1:4181',
+	'URL: https://127.0.0.1:4181/play',
 	'Login: the browser opens and authenticates automatically; see README.md.',
-	'Each submitted action may incur Gemini API charges.',
+	'Each submitted action may incur model provider API charges.',
 	'Close the browser or press Ctrl-C to stop.'
 ]);
 
@@ -254,23 +266,338 @@ export function createSerializedDemoCloseSignalCheck(consume) {
 	};
 }
 
+/** @param {string} value */
+export function isValidWorldPrefix(value) {
+	return typeof value === 'string' && WORLD_PREFIX_RE.test(value);
+}
+
+/** @param {unknown} value @param {string} worldPrefix @param {string} kind */
+function isScopedWorldEntity(value, worldPrefix, kind) {
+	if (typeof value !== 'string' || value.length > MAX_ENTITY_ID_BYTES) return false;
+	const prefix = `${worldPrefix}.world.${kind}.`;
+	if (!value.startsWith(prefix)) return false;
+	return COMPONENT_RE.test(value.slice(prefix.length));
+}
+
 /** @param {readonly string[]} arguments_ */
 export function parseSurfaceRunnerArguments(arguments_) {
-	if (arguments_.length === 0) return Object.freeze({ mode: 'paid' });
-	if (arguments_.length === 1 && arguments_[0] === '--preflight') {
-		return Object.freeze({ mode: 'preflight', interruptProof: false });
+	/** @type {'paid' | 'preflight' | 'demo' | 'play' | 'check' | undefined} */
+	let mode;
+	let interruptProof = false;
+	let worldPath = DEFAULT_WORLD_PATH;
+	let configPath = DEFAULT_CONFIG_PATH;
+	let sawWorld = false;
+	let sawConfig = false;
+	let sawPlay = false;
+
+	for (let index = 0; index < arguments_.length; index += 1) {
+		const arg = arguments_[index];
+		if (arg === '--preflight') {
+			if (mode !== undefined) throw new Error('unsupported runner arguments');
+			mode = 'preflight';
+		} else if (arg === '--interrupt-proof') {
+			if (interruptProof) throw new Error('unsupported runner arguments');
+			interruptProof = true;
+		} else if (arg === '--demo') {
+			if (mode !== undefined) throw new Error('unsupported runner arguments');
+			mode = 'demo';
+		} else if (arg === '--play') {
+			if (mode !== undefined && mode !== 'check') throw new Error('unsupported runner arguments');
+			sawPlay = true;
+			if (mode === undefined) mode = 'play';
+		} else if (arg === '--check') {
+			if (mode !== undefined && mode !== 'play') throw new Error('unsupported runner arguments');
+			mode = 'check';
+		} else if (arg === '--world') {
+			if (sawWorld || index + 1 >= arguments_.length) {
+				throw new Error('unsupported runner arguments');
+			}
+			const value = arguments_[index + 1];
+			if (value.trim() === '' || value.startsWith('-')) {
+				throw new Error('unsupported runner arguments');
+			}
+			worldPath = value;
+			sawWorld = true;
+			index += 1;
+		} else if (arg === '--config') {
+			if (sawConfig || index + 1 >= arguments_.length) {
+				throw new Error('unsupported runner arguments');
+			}
+			const value = arguments_[index + 1];
+			if (value.trim() === '' || value.startsWith('-')) {
+				throw new Error('unsupported runner arguments');
+			}
+			configPath = value;
+			sawConfig = true;
+			index += 1;
+		} else {
+			throw new Error('unsupported runner arguments');
+		}
 	}
-	if (
-		arguments_.length === 2 &&
-		arguments_[0] === '--preflight' &&
-		arguments_[1] === '--interrupt-proof'
-	) {
-		return Object.freeze({ mode: 'preflight', interruptProof: true });
+
+	const resolvedMode = mode ?? 'paid';
+	if (interruptProof && resolvedMode !== 'preflight') {
+		throw new Error('unsupported runner arguments');
 	}
-	if (arguments_.length === 1 && arguments_[0] === '--demo') {
-		return Object.freeze({ mode: 'demo' });
+	if (sawPlay && resolvedMode !== 'play' && resolvedMode !== 'check') {
+		throw new Error('unsupported runner arguments');
 	}
-	throw new Error('unsupported runner arguments');
+	if (resolvedMode === 'preflight') {
+		return Object.freeze({ mode: 'preflight', interruptProof, worldPath, configPath });
+	}
+	return Object.freeze({ mode: resolvedMode, worldPath, configPath });
+}
+
+/** @param {string} rawJson */
+export function parseInstanceSurfaceConfig(rawJson) {
+	/** @type {unknown} */
+	let parsed;
+	try {
+		parsed = JSON.parse(rawJson);
+	} catch {
+		throw new Error('instance configuration is not valid JSON');
+	}
+	if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		throw new Error('instance configuration must be a JSON object');
+	}
+	const record = /** @type {Record<string, unknown>} */ (parsed);
+	const player = record.player;
+	if (player === null || typeof player !== 'object' || Array.isArray(player)) {
+		throw new Error('instance configuration is missing player');
+	}
+	const credential = /** @type {Record<string, unknown>} */ (player).credential;
+	if (typeof credential !== 'string' || credential.trim() === '') {
+		throw new Error('instance configuration is missing player.credential');
+	}
+
+	const keySet = new Set();
+	const modelSet = new Set();
+	const registry = record.model_registry;
+	if (registry !== null && typeof registry === 'object' && !Array.isArray(registry)) {
+		const endpoints = /** @type {Record<string, unknown>} */ (registry).endpoints;
+		if (endpoints !== null && typeof endpoints === 'object' && !Array.isArray(endpoints)) {
+			for (const endpoint of Object.values(endpoints)) {
+				if (endpoint === null || typeof endpoint !== 'object' || Array.isArray(endpoint)) continue;
+				const ep = /** @type {Record<string, unknown>} */ (endpoint);
+				if (typeof ep.api_key_env === 'string' && ep.api_key_env.trim() !== '') {
+					keySet.add(ep.api_key_env.trim());
+				}
+				if (typeof ep.provider === 'string' && typeof ep.model === 'string') {
+					modelSet.add(`${ep.provider}/${ep.model}`);
+				}
+			}
+		}
+	}
+
+	return Object.freeze({
+		playerBearer: credential,
+		requiredKeyEnvVars: Object.freeze([...keySet].sort()),
+		modelDescriptions: Object.freeze([...modelSet].sort())
+	});
+}
+
+/** @param {string} output */
+export function parseGoVersion(output) {
+	const match = output.match(/\bgo(\d+)\.(\d+)(?:\.\d+)?\b/);
+	if (match === null) return null;
+	return Object.freeze({ major: Number(match[1]), minor: Number(match[2]) });
+}
+
+/**
+ * @param {{
+ *   platform?: string,
+ *   checkDocker?: () => Promise<boolean>,
+ *   readGoVersion?: () => Promise<string | null>,
+ *   checkNpm?: () => Promise<boolean>,
+ *   checkWebNodeModules?: () => Promise<boolean>,
+ *   checkPlaywrightBrowser?: () => Promise<boolean>,
+ *   checkPorts?: (ports: readonly number[]) => Promise<readonly number[]>
+ * }} probes
+ */
+export async function checkSurfacePrerequisites(probes) {
+	const platform = probes.platform ?? process.platform;
+	/** @type {{id: string, ok: boolean, message: string, fix?: string}[]} */
+	const checks = [];
+
+	const posixOk = platform !== 'win32';
+	checks.push(
+		posixOk
+			? { id: 'posix', ok: true, message: `POSIX host (${platform})` }
+			: {
+					id: 'posix',
+					ok: false,
+					message: 'Unsupported platform (Windows lacks POSIX process-group cleanup)',
+					fix: 'Run SemMachina guided play on macOS, Linux, or WSL2.'
+				}
+	);
+
+	const dockerOk = await (probes.checkDocker ? probes.checkDocker() : Promise.resolve(false));
+	checks.push(
+		dockerOk
+			? { id: 'docker', ok: true, message: 'Docker daemon reachable' }
+			: {
+					id: 'docker',
+					ok: false,
+					message: 'Docker CLI or daemon is unavailable',
+					fix: 'Install or start Docker Desktop / Docker Engine, then verify with: docker info'
+				}
+	);
+
+	const rawGo = await (probes.readGoVersion ? probes.readGoVersion() : Promise.resolve(null));
+	const parsedGo = rawGo === null ? null : parseGoVersion(rawGo);
+	const goOk =
+		parsedGo !== null &&
+		(parsedGo.major > MIN_GO_VERSION.major ||
+			(parsedGo.major === MIN_GO_VERSION.major && parsedGo.minor >= MIN_GO_VERSION.minor));
+	checks.push(
+		goOk
+			? { id: 'go', ok: true, message: `Go ${parsedGo.major}.${parsedGo.minor}` }
+			: {
+					id: 'go',
+					ok: false,
+					message:
+						parsedGo === null
+							? 'Go toolchain is missing'
+							: `Go ${parsedGo.major}.${parsedGo.minor} is below required ${MIN_GO_VERSION.major}.${MIN_GO_VERSION.minor}`,
+					fix: `Install Go ${MIN_GO_VERSION.major}.${MIN_GO_VERSION.minor}+ (go.dev/dl or Homebrew).`
+				}
+	);
+
+	const npmOk = await (probes.checkNpm ? probes.checkNpm() : Promise.resolve(false));
+	const depsOk = await (probes.checkWebNodeModules
+		? probes.checkWebNodeModules()
+		: Promise.resolve(false));
+	checks.push(
+		npmOk && depsOk
+			? { id: 'web_deps', ok: true, message: 'npm and web/node_modules installed' }
+			: {
+					id: 'web_deps',
+					ok: false,
+					message: npmOk ? 'web/node_modules is missing' : 'npm is unavailable',
+					fix: npmOk
+						? 'Install web dependencies with: task frontend:install'
+						: 'Install Node.js (with npm) from nodejs.org, then run: task frontend:install'
+				}
+	);
+
+	const playwrightOk = await (probes.checkPlaywrightBrowser
+		? probes.checkPlaywrightBrowser()
+		: Promise.resolve(false));
+	checks.push(
+		playwrightOk
+			? { id: 'playwright', ok: true, message: 'Playwright Chromium browser installed' }
+			: {
+					id: 'playwright',
+					ok: false,
+					message: 'Playwright Chromium browser is missing',
+					fix: 'Install Chromium with: task frontend:install:browsers'
+				}
+	);
+
+	const busyPorts = await (probes.checkPorts
+		? probes.checkPorts(REQUIRED_LOCAL_PORTS)
+		: Promise.resolve([]));
+	checks.push(
+		busyPorts.length === 0
+			? {
+					id: 'ports',
+					ok: true,
+					message: `Loopback ports ${REQUIRED_LOCAL_PORTS.join(', ')} are free`
+				}
+			: {
+					id: 'ports',
+					ok: false,
+					message: `Required loopback port(s) already in use: ${busyPorts.join(', ')}`,
+					fix: `Stop the local process listening on port(s) ${busyPorts.join(', ')} and retry.`
+				}
+	);
+
+	return Object.freeze({
+		ok: checks.every((check) => check.ok),
+		checks: Object.freeze(checks.map((check) => Object.freeze(check)))
+	});
+}
+
+/** @param {{ok: boolean, checks: readonly {id: string, ok: boolean, message: string, fix?: string}[]}} report */
+export function formatPrerequisiteReport(report) {
+	const lines = [];
+	for (const check of report.checks) {
+		lines.push(`[${check.ok ? 'ok' : 'fail'}] ${check.id}: ${check.message}`);
+		if (!check.ok && check.fix !== undefined) {
+			lines.push(`       Fix: ${check.fix}`);
+		}
+	}
+	return lines.join('\n');
+}
+
+/** @param {number | null | undefined} mode */
+export function inspectDotEnvPermissions(mode) {
+	if (mode === null || mode === undefined) return null;
+	if ((mode & 0o077) !== 0) {
+		return 'Warning: .env is readable or writable by group/others. Restrict permissions with: chmod 600 .env';
+	}
+	return null;
+}
+
+/**
+ * @param {readonly string[]} missingKeys
+ * @param {{dotEnvExists?: boolean}} [options]
+ */
+export function formatMissingCredentialsGuidance(missingKeys, options = {}) {
+	const lines = [
+		`Missing required provider credential(s): ${missingKeys.join(', ')}.`,
+		'Configure your local gitignored .env file without shell exports:'
+	];
+	if (!options.dotEnvExists) {
+		lines.push('  1. cp .env.example .env');
+		lines.push('  2. chmod 600 .env');
+		lines.push(`  3. Set ${missingKeys.join(', ')} inside .env (never commit .env or echo keys).`);
+		lines.push('  4. Rerun: task play');
+	} else {
+		lines.push('  1. chmod 600 .env');
+		lines.push(`  2. Set ${missingKeys.join(', ')} inside .env (never commit .env or echo keys).`);
+		lines.push('  3. Rerun: task play');
+	}
+	return lines.join('\n');
+}
+
+/**
+ * @param {{
+ *   worldPath: string,
+ *   configPath: string,
+ *   modelDescriptions: readonly string[],
+ *   requiredKeyEnvVars: readonly string[],
+ *   isInteractive: boolean,
+ *   prompt: (question: string) => Promise<string>,
+ *   write?: (line: string) => void
+ * }} options
+ */
+export async function requestSpendConsent(options) {
+	const write = options.write ?? console.log;
+	const models =
+		options.modelDescriptions.length > 0
+			? options.modelDescriptions.join(', ')
+			: 'configured model';
+	write(`World package: ${options.worldPath}`);
+	write(`Instance config: ${options.configPath}`);
+	write(`Model endpoint(s): ${models}`);
+	if (options.requiredKeyEnvVars.length > 0) {
+		write(`Credential env var(s): ${options.requiredKeyEnvVars.join(', ')}`);
+	}
+	write(
+		'Notice: each submitted action may call the configured model provider and incur API charges.'
+	);
+	write('There is no session-wide spend cap; you control how many actions you submit.');
+	if (!options.isInteractive) {
+		throw new Error(
+			'explicit interactive spend consent is required in --play mode; run from an interactive terminal'
+		);
+	}
+	const answer = await options.prompt('Type "yes" to authorize paid turns for this session: ');
+	if (answer.trim().toLowerCase() !== 'yes') {
+		throw new Error('provider spend consent was not granted');
+	}
+	return true;
 }
 
 /** @param {(size: number) => Buffer} [generate] */
@@ -456,7 +783,8 @@ export function requireExactHTTPStatus(response, expected, label) {
 
 /**
  * @typedef {{status: 'ready', player_websocket_url: string, graphql_url: string,
- * diagnostics_url: string, world_prefix: string, campaign_id: string}} StackManifest
+ * diagnostics_url: string, world_prefix: string, world_template: string, player_id: string,
+ * readiness_location_id: string, campaign_id: string}} StackManifest
  * @typedef {'effect-invalid' | 'effect-entity-missing' | 'effect-entity-kind' |
  * 'effect-commit-incomplete' | 'persona-cap-exhausted' | 'persona-loop-failed' |
  * 'turn-stranded' | 'knowledge-unauthorized' | 'accusation-invalid' |
@@ -469,7 +797,7 @@ export function requireExactHTTPStatus(response, expected, label) {
  * 'unsupported-kind'} DiagnosticAuthorizationReason
  * @typedef {{reason: DiagnosticFailureReason, class: DiagnosticFailureClass,
  * authorization_reason: DiagnosticAuthorizationReason | null}} DiagnosticFailure
- * @typedef {{turn_id: string, phase: string, phase_recorded_at: string, case_phase: string,
+ * @typedef {{turn_id: string, phase: string, phase_recorded_at: string, case_phase: string | null,
  * kit_hint_proof: {proved: boolean, case_decision_kind?: string, trigger_kind?: string,
  * trigger_source?: string}, failure: DiagnosticFailure | null}} DiagnosticSnapshot
  * @typedef {{label: 'observer_retry' | 'authoritative_progress', elapsed_ms: number,
@@ -510,13 +838,17 @@ export function parseStackManifest(line) {
 	if (typeof record.campaign_id !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(record.campaign_id)) {
 		throw new Error('invalid campaign identity');
 	}
-	if (
-		typeof record.world_prefix !== 'string' ||
-		!/^c360\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(
-			record.world_prefix
-		)
-	) {
-		throw new Error('invalid Bellweather world prefix');
+	if (typeof record.world_prefix !== 'string' || !isValidWorldPrefix(record.world_prefix)) {
+		throw new Error('invalid world prefix');
+	}
+	if (typeof record.world_template !== 'string' || !COMPONENT_RE.test(record.world_template)) {
+		throw new Error('invalid world template');
+	}
+	if (!isScopedWorldEntity(record.player_id, record.world_prefix, 'player')) {
+		throw new Error('invalid player identity');
+	}
+	if (!isScopedWorldEntity(record.readiness_location_id, record.world_prefix, 'location')) {
+		throw new Error('invalid readiness location identity');
 	}
 	return Object.freeze(/** @type {StackManifest} */ ({ ...record }));
 }
@@ -528,17 +860,22 @@ export function buildSurfaceEnvironment(manifest) {
 		REAL_SURFACE_CAMPAIGN_ID: manifest.campaign_id,
 		REAL_SURFACE_DIAGNOSTICS_URL: manifest.diagnostics_url,
 		REAL_SURFACE_GRAPHQL_URL: manifest.graphql_url,
-		REAL_SURFACE_PLAYER_ID: `${manifest.world_prefix}.world.player.rowan`,
+		REAL_SURFACE_PLAYER_ID: manifest.player_id,
 		REAL_SURFACE_PLAYER_WS_URL: manifest.player_websocket_url,
+		REAL_SURFACE_READINESS_LOCATION_ID: manifest.readiness_location_id,
+		REAL_SURFACE_WORLD_ORG: parts[0],
 		REAL_SURFACE_WORLD_PLATFORM: parts[1],
 		REAL_SURFACE_WORLD_NAMESPACE: parts[2],
 		REAL_SURFACE_WORLD_PREFIX: manifest.world_prefix,
-		REAL_SURFACE_WORLD_TEMPLATE: 'bellweather-maze'
+		REAL_SURFACE_WORLD_TEMPLATE: manifest.world_template
 	});
 }
 
-/** @param {StackManifest} manifest */
-export function buildWebServerEnvironment(manifest) {
+/** @param {StackManifest} manifest @param {string} [playerBearer] */
+export function buildWebServerEnvironment(manifest, playerBearer = DEFAULT_PLAYER_BEARER) {
+	if (typeof playerBearer !== 'string' || playerBearer.trim() === '') {
+		throw new Error('invalid player bearer');
+	}
 	const surface = buildSurfaceEnvironment(manifest);
 	return Object.freeze({
 		HOST: '127.0.0.1',
@@ -546,26 +883,30 @@ export function buildWebServerEnvironment(manifest) {
 		ORIGIN: 'https://127.0.0.1:4181',
 		SEMMACHINA_GRAPHQL_URL: surface.REAL_SURFACE_GRAPHQL_URL,
 		SEMMACHINA_GRAPHQL_POSTURE: 'loopback',
-		SEMMACHINA_WORLD_ORG: 'c360',
+		SEMMACHINA_WORLD_ORG: surface.REAL_SURFACE_WORLD_ORG,
 		SEMMACHINA_WORLD_PLATFORM: surface.REAL_SURFACE_WORLD_PLATFORM,
 		SEMMACHINA_WORLD_NAMESPACE: surface.REAL_SURFACE_WORLD_NAMESPACE,
 		SEMMACHINA_WORLD_TEMPLATE: surface.REAL_SURFACE_WORLD_TEMPLATE,
 		SEMMACHINA_PUBLIC_ORIGIN: 'https://127.0.0.1:4181',
 		SEMMACHINA_TLS_POSTURE: 'trusted_loopback_proxy',
 		SEMMACHINA_CREATOR_CREDENTIAL: 'bellweather-surface-creator-secret',
-		SEMMACHINA_PLAYER_BEARER: 'CHANGE-ME-bellweather-local-only-bearer',
+		SEMMACHINA_PLAYER_BEARER: playerBearer,
 		SEMMACHINA_PLAYER_WS_URL: surface.REAL_SURFACE_PLAYER_WS_URL,
 		SEMMACHINA_PLAYER_ID: surface.REAL_SURFACE_PLAYER_ID
 	});
 }
 
-/** @param {StackManifest} manifest @param {string} creatorCredential */
-export function buildDemoWebServerEnvironment(manifest, creatorCredential) {
+/** @param {StackManifest} manifest @param {string} creatorCredential @param {string} [playerBearer] */
+export function buildDemoWebServerEnvironment(
+	manifest,
+	creatorCredential,
+	playerBearer = DEFAULT_PLAYER_BEARER
+) {
 	if (!/^[A-Za-z0-9_-]{43}$/.test(creatorCredential)) {
 		throw new Error('invalid demo creator credential');
 	}
 	return Object.freeze({
-		...buildWebServerEnvironment(manifest),
+		...buildWebServerEnvironment(manifest, playerBearer),
 		SEMMACHINA_CREATOR_CREDENTIAL: creatorCredential
 	});
 }
@@ -576,7 +917,9 @@ export function buildBrowserTestEnvironment(manifest) {
 	return Object.freeze({
 		REAL_SURFACE_CAMPAIGN_ID: surface.REAL_SURFACE_CAMPAIGN_ID,
 		REAL_SURFACE_DIAGNOSTICS_URL: surface.REAL_SURFACE_DIAGNOSTICS_URL,
-		REAL_SURFACE_WORLD_PREFIX: surface.REAL_SURFACE_WORLD_PREFIX
+		REAL_SURFACE_READINESS_LOCATION_ID: surface.REAL_SURFACE_READINESS_LOCATION_ID,
+		REAL_SURFACE_WORLD_PREFIX: surface.REAL_SURFACE_WORLD_PREFIX,
+		REAL_SURFACE_WORLD_TEMPLATE: surface.REAL_SURFACE_WORLD_TEMPLATE
 	});
 }
 
@@ -591,12 +934,16 @@ export function buildDemoBrowserEnvironment(manifest, creatorCredential) {
 	});
 }
 
-/** @param {Record<string, string | undefined>} environment */
-export function sanitizeBrowserEnvironment(environment) {
+/**
+ * @param {Record<string, string | undefined>} environment
+ * @param {readonly string[]} [requiredKeyEnvVars]
+ */
+export function sanitizeBrowserEnvironment(environment, requiredKeyEnvVars = ['GEMINI_API_KEY']) {
+	const strippedKeys = new Set(['GEMINI_API_KEY', ...requiredKeyEnvVars]);
 	const clean = { ...environment };
 	for (const key of Object.keys(clean)) {
 		if (
-			key === 'GEMINI_API_KEY' ||
+			strippedKeys.has(key) ||
 			key === 'SEMMACHINA_PAID_SMOKE' ||
 			key === 'SEMMACHINA_DEMO_AUTO_CLOSE_PROOF' ||
 			key.startsWith('REAL_SURFACE_') ||
@@ -613,26 +960,63 @@ export function sanitizeBrowserEnvironment(environment) {
 	return clean;
 }
 
-/** @param {Record<string, string | undefined>} environment @param {string} geminiKey */
-export function buildGoEnvironment(environment, geminiKey) {
-	if (typeof geminiKey !== 'string' || geminiKey.trim() === '') {
-		throw new Error('GEMINI_API_KEY is empty');
+/** @param {readonly string[]} requiredKeyEnvVars */
+export function buildPreflightProviderKeys(requiredKeyEnvVars = ['GEMINI_API_KEY']) {
+	/** @type {Record<string, string>} */
+	const keys = {};
+	for (const keyName of requiredKeyEnvVars) {
+		keys[keyName] = 'preflight-no-provider-key';
 	}
+	return Object.freeze(keys);
+}
+
+/**
+ * @param {Record<string, string | undefined>} environment
+ * @param {string | Readonly<Record<string, string>>} providerKeys
+ * @param {readonly string[]} [requiredKeyEnvVars]
+ */
+export function buildGoEnvironment(environment, providerKeys, requiredKeyEnvVars) {
+	/** @type {Record<string, string>} */
+	const normalizedKeys =
+		typeof providerKeys === 'string' ? { GEMINI_API_KEY: providerKeys } : { ...providerKeys };
+	const keyNames = Object.keys(normalizedKeys);
+	for (const keyName of keyNames) {
+		const value = normalizedKeys[keyName];
+		if (typeof value !== 'string' || value.trim() === '') {
+			throw new Error(`${keyName} is empty`);
+		}
+	}
+	const stripped = requiredKeyEnvVars ?? keyNames;
 	return {
-		...sanitizeBrowserEnvironment(environment),
-		GEMINI_API_KEY: geminiKey,
+		...sanitizeBrowserEnvironment(environment, stripped),
+		...normalizedKeys,
 		SEMMACHINA_PAID_SMOKE: '1'
 	};
 }
 
-/** @param {Record<string, string | undefined>} environment @returns {string} */
-export function requirePaidRunnerEnvironment(environment) {
-	if (environment.SEMMACHINA_PAID_SMOKE !== '1') {
+/**
+ * @param {Record<string, string | undefined>} environment
+ * @param {readonly string[]} [requiredKeyEnvVars]
+ * @param {{requireOptIn?: boolean}} [options]
+ * @returns {Readonly<Record<string, string>>}
+ */
+export function requirePaidRunnerEnvironment(
+	environment,
+	requiredKeyEnvVars = ['GEMINI_API_KEY'],
+	options = {}
+) {
+	const requireOptIn = options.requireOptIn ?? true;
+	if (requireOptIn && environment.SEMMACHINA_PAID_SMOKE !== '1') {
 		throw new Error('paid smoke is disabled; set SEMMACHINA_PAID_SMOKE=1 explicitly');
 	}
-	const key = environment.GEMINI_API_KEY;
-	if (key === undefined || key.trim() === '') throw new Error('GEMINI_API_KEY is empty');
-	return key;
+	/** @type {Record<string, string>} */
+	const resolved = {};
+	for (const keyName of requiredKeyEnvVars) {
+		const value = environment[keyName];
+		if (value === undefined || value.trim() === '') throw new Error(`${keyName} is empty`);
+		resolved[keyName] = value;
+	}
+	return Object.freeze(resolved);
 }
 
 /** @param {string} [platform] */
@@ -825,14 +1209,15 @@ export async function cleanupOwnedProcessGroups(children, terminate) {
 	if (failures.length !== 0) throw new AggregateError(failures, 'surface cleanup failed');
 }
 
-export function stackCommandArguments() {
+/** @param {{configPath?: string, worldPath?: string}} [options] */
+export function stackCommandArguments(options = {}) {
 	return Object.freeze([
 		'run',
 		'./cmd/bellweather-surface-stack',
 		'-config',
-		'configs/instance.gemini35-flash-lite.bellweather.example.json',
+		options.configPath ?? DEFAULT_CONFIG_PATH,
 		'-world',
-		'fixtures/worlds/bellweather-maze',
+		options.worldPath ?? DEFAULT_WORLD_PATH,
 		'-player-addr',
 		'127.0.0.1:43101',
 		'-graphql-addr',
@@ -908,8 +1293,8 @@ export function parseDiagnosticSnapshot(value, requestedTurnID) {
 		typeof record.phase !== 'string' ||
 		!TURN_PHASES.has(record.phase) ||
 		!isExactRFC3339(record.phase_recorded_at) ||
-		typeof record.case_phase !== 'string' ||
-		!CASE_PHASES.has(record.case_phase) ||
+		(record.case_phase !== null &&
+			(typeof record.case_phase !== 'string' || !CASE_PHASES.has(record.case_phase))) ||
 		record.kit_hint_proof === null ||
 		typeof record.kit_hint_proof !== 'object' ||
 		Array.isArray(record.kit_hint_proof)
