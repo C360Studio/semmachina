@@ -3,6 +3,7 @@ package persona
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,23 +12,38 @@ import (
 	"sync"
 	"time"
 
+	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/modelwire"
+	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
 const (
-	dispatchBucketPrefix = "PERSONA_DISPATCH_"
+	dispatchBucketPrefix     = "PERSONA_DISPATCH_"
+	encodedDispatchKeyPrefix = "enc_"
 	// DispatchPersistMargin reserves post-HTTP time inside a companion
 	// reservation lease so the owner can persist its outcome to KV before
 	// another runner may treat the reservation as abandoned.
 	DispatchPersistMargin = 3 * time.Second
 	// maxDispatchRecordBytes keeps every persisted DispatchRecord comfortably
 	// below stock NATS 2.15.3's 1 MiB message payload limit.
-	maxDispatchRecordBytes = 512 * 1024
+	maxDispatchRecordBytes  = 768 * 1024
+	maxDispatchCallErrBytes = 2048
 )
+
+var spendEnvelopeDecoder = newSpendEnvelopeDecoder()
+
+func newSpendEnvelopeDecoder() *message.Decoder {
+	reg := payloadregistry.New()
+	if err := payload.RegisterAllPayloads(reg); err != nil {
+		panic(fmt.Sprintf("persona dispatch spend decoder registration failed: %v", err))
+	}
+	return message.NewDecoder(reg)
+}
 
 var (
 	// ErrDispatchExists reports that a dispatch record key was already created.
@@ -93,14 +109,17 @@ func (r DispatchRecord) Validate(expectedKey string) error {
 		return fmt.Errorf("invalid iteration %d: %w", r.Iteration, ErrDispatchCorrupt)
 	}
 	for i, sp := range r.Spends {
-		if strings.TrimSpace(sp.MsgID) == "" || len(sp.Data) == 0 {
-			return fmt.Errorf("spend[%d] missing msg_id or payload: %w", i, ErrDispatchCorrupt)
+		if err := validatePendingSpend(sp, r.TaskID, r.LoopID, r.Role); err != nil {
+			return fmt.Errorf("spend[%d]: %w", i, err)
 		}
 	}
 	switch r.State {
 	case DispatchStateReserved, DispatchStateCompleted:
 		return nil
 	case DispatchStateResponded:
+		if len(r.Spends) == 0 {
+			return fmt.Errorf("responded record missing spend attribution: %w", ErrDispatchCorrupt)
+		}
 		if r.CallErr != "" {
 			return nil
 		}
@@ -111,6 +130,30 @@ func (r DispatchRecord) Validate(expectedKey string) error {
 	default:
 		return fmt.Errorf("unknown dispatch state %q: %w", r.State, ErrDispatchCorrupt)
 	}
+}
+
+func validatePendingSpend(sp pendingSpend, expectedTaskID, expectedLoopID, expectedRole string) error {
+	if strings.TrimSpace(sp.MsgID) == "" || len(sp.Data) == 0 {
+		return fmt.Errorf("missing msg_id or payload: %w", ErrDispatchCorrupt)
+	}
+	decoded, err := spendEnvelopeDecoder.Decode(sp.Data)
+	if err != nil {
+		return fmt.Errorf("malformed spend envelope: %w: %w", ErrDispatchCorrupt, err)
+	}
+	ev, ok := decoded.Payload().(*payload.ModelCallEvent)
+	if !ok || ev == nil {
+		return fmt.Errorf("spend payload is not a ModelCallEvent: %w", ErrDispatchCorrupt)
+	}
+	if err := ev.Validate(); err != nil {
+		return fmt.Errorf("invalid spend event: %w: %w", ErrDispatchCorrupt, err)
+	}
+	if ev.TaskID != expectedTaskID || ev.LoopID != expectedLoopID || ev.Role != expectedRole {
+		return fmt.Errorf(
+			"spend attribution (%q, %q, %q) does not match dispatch record (%q, %q, %q): %w",
+			ev.TaskID, ev.LoopID, ev.Role, expectedTaskID, expectedLoopID, expectedRole, ErrDispatchCorrupt,
+		)
+	}
+	return nil
 }
 
 func marshalDispatchRecord(key string, rec DispatchRecord) ([]byte, error) {
@@ -185,12 +228,32 @@ func (s *KVDispatchStore) openBucket(ctx context.Context) (jetstream.KeyValue, e
 	})
 }
 
+func isPlainKVKey(s string) bool {
+	if len(s) == 0 || s[0] == '.' || s[len(s)-1] == '.' || strings.Contains(s, "..") {
+		return false
+	}
+	if strings.HasPrefix(s, encodedDispatchKeyPrefix) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isPunct := c == '-' || c == '/' || c == '_' || c == '=' || c == '.'
+		if !isAlphaNum && !isPunct {
+			return false
+		}
+	}
+	return true
+}
+
 func dispatchKVKey(taskID string) (string, error) {
-	key := strings.TrimSpace(taskID)
-	if key == "" {
+	if strings.TrimSpace(taskID) == "" {
 		return "", errors.New("persona dispatch key requires non-empty task_id")
 	}
-	return key, nil
+	if isPlainKVKey(taskID) {
+		return taskID, nil
+	}
+	return encodedDispatchKeyPrefix + base64.RawURLEncoding.EncodeToString([]byte(taskID)), nil
 }
 
 // Create atomically creates a new dispatch record; fails with ErrDispatchExists if present.
@@ -203,16 +266,16 @@ func (s *KVDispatchStore) Create(ctx context.Context, key string, rec DispatchRe
 	if err != nil {
 		return 0, fmt.Errorf("open dispatch bucket %s: %w", s.bucket, err)
 	}
-	data, err := marshalDispatchRecord(kvKey, rec)
+	data, err := marshalDispatchRecord(key, rec)
 	if err != nil {
 		return 0, err
 	}
 	rev, err := bucket.Create(ctx, kvKey, data)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyExists) || natsclient.IsKVConflictError(err) {
-			return 0, fmt.Errorf("create dispatch record %q: %w", kvKey, ErrDispatchExists)
+			return 0, fmt.Errorf("create dispatch record %q: %w", key, ErrDispatchExists)
 		}
-		return 0, fmt.Errorf("create dispatch record %q in %s: %w", kvKey, s.bucket, err)
+		return 0, fmt.Errorf("create dispatch record %q in %s: %w", key, s.bucket, err)
 	}
 	return rev, nil
 }
@@ -235,9 +298,9 @@ func (s *KVDispatchStore) Get(ctx context.Context, key string) (DispatchRecord, 
 		if natsclient.IsKVNotFoundError(err) {
 			return DispatchRecord{}, 0, ErrDispatchNotFound
 		}
-		return DispatchRecord{}, 0, fmt.Errorf("read dispatch record %q from %s: %w", kvKey, s.bucket, err)
+		return DispatchRecord{}, 0, fmt.Errorf("read dispatch record %q from %s: %w", key, s.bucket, err)
 	}
-	rec, err := decodeDispatchRecord(kvKey, entry.Value())
+	rec, err := decodeDispatchRecord(key, entry.Value())
 	if err != nil {
 		return DispatchRecord{}, 0, err
 	}
@@ -254,19 +317,19 @@ func (s *KVDispatchStore) Update(ctx context.Context, key string, rec DispatchRe
 	if err != nil {
 		return 0, fmt.Errorf("open dispatch bucket %s: %w", s.bucket, err)
 	}
-	data, err := marshalDispatchRecord(kvKey, rec)
+	data, err := marshalDispatchRecord(key, rec)
 	if err != nil {
 		return 0, err
 	}
 	rev, err := bucket.Update(ctx, kvKey, data, expectedRev)
 	if err != nil {
 		if natsclient.IsKVConflictError(err) {
-			return 0, fmt.Errorf("update dispatch record %q at rev %d: %w", kvKey, expectedRev, ErrDispatchConflict)
+			return 0, fmt.Errorf("update dispatch record %q at rev %d: %w", key, expectedRev, ErrDispatchConflict)
 		}
 		if natsclient.IsKVNotFoundError(err) {
-			return 0, fmt.Errorf("update dispatch record %q: %w", kvKey, ErrDispatchNotFound)
+			return 0, fmt.Errorf("update dispatch record %q: %w", key, ErrDispatchNotFound)
 		}
-		return 0, fmt.Errorf("update dispatch record %q in %s: %w", kvKey, s.bucket, err)
+		return 0, fmt.Errorf("update dispatch record %q in %s: %w", key, s.bucket, err)
 	}
 	return rev, nil
 }
@@ -293,23 +356,31 @@ func NewMemoryDispatchStore() *MemoryDispatchStore {
 
 // putRaw stores raw JSON bytes directly for corrupt-record recovery tests.
 func (m *MemoryDispatchStore) putRaw(key string, raw []byte) {
+	kvKey, err := dispatchKVKey(key)
+	if err != nil {
+		kvKey = key
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rev := m.records[key].rev + 1
+	rev := m.records[kvKey].rev + 1
 	cp := make([]byte, len(raw))
 	copy(cp, raw)
-	m.records[key] = memoryDispatchEntry{data: cp, rev: rev}
+	m.records[kvKey] = memoryDispatchEntry{data: cp, rev: rev}
 }
 
 // Create atomically inserts a new record into the memory store.
 func (m *MemoryDispatchStore) Create(_ context.Context, key string, rec DispatchRecord) (uint64, error) {
+	kvKey, err := dispatchKVKey(key)
+	if err != nil {
+		return 0, err
+	}
 	m.mu.Lock()
 	if m.failCreateOnce {
 		m.failCreateOnce = false
 		m.mu.Unlock()
 		return 0, errors.New("injected dispatch store create failure")
 	}
-	if _, exists := m.records[key]; exists {
+	if _, exists := m.records[kvKey]; exists {
 		m.mu.Unlock()
 		return 0, ErrDispatchExists
 	}
@@ -318,7 +389,7 @@ func (m *MemoryDispatchStore) Create(_ context.Context, key string, rec Dispatch
 		m.mu.Unlock()
 		return 0, err
 	}
-	m.records[key] = memoryDispatchEntry{data: data, rev: 1}
+	m.records[kvKey] = memoryDispatchEntry{data: data, rev: 1}
 	hook := m.onCreate
 	m.mu.Unlock()
 	if hook != nil {
@@ -329,9 +400,13 @@ func (m *MemoryDispatchStore) Create(_ context.Context, key string, rec Dispatch
 
 // Get returns the stored record and revision.
 func (m *MemoryDispatchStore) Get(_ context.Context, key string) (DispatchRecord, uint64, error) {
+	kvKey, err := dispatchKVKey(key)
+	if err != nil {
+		return DispatchRecord{}, 0, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	entry, ok := m.records[key]
+	entry, ok := m.records[kvKey]
 	if !ok {
 		return DispatchRecord{}, 0, ErrDispatchNotFound
 	}
@@ -344,9 +419,13 @@ func (m *MemoryDispatchStore) Get(_ context.Context, key string) (DispatchRecord
 
 // Update replaces an existing record only at expectedRev.
 func (m *MemoryDispatchStore) Update(_ context.Context, key string, rec DispatchRecord, expectedRev uint64) (uint64, error) {
+	kvKey, err := dispatchKVKey(key)
+	if err != nil {
+		return 0, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	entry, ok := m.records[key]
+	entry, ok := m.records[kvKey]
 	if !ok {
 		return 0, ErrDispatchNotFound
 	}
@@ -358,7 +437,7 @@ func (m *MemoryDispatchStore) Update(_ context.Context, key string, rec Dispatch
 		return 0, err
 	}
 	nextRev := entry.rev + 1
-	m.records[key] = memoryDispatchEntry{data: data, rev: nextRev}
+	m.records[kvKey] = memoryDispatchEntry{data: data, rev: nextRev}
 	return nextRev, nil
 }
 

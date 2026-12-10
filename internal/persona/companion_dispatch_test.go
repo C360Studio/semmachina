@@ -702,6 +702,26 @@ func TestRunner_CompanionLeaseBoundsSendAndSaveBudget(t *testing.T) {
 	})
 }
 
+func makeValidPendingSpendForTest(t *testing.T, taskID, loopID, role string) pendingSpend {
+	t.Helper()
+	ev := &payload.ModelCallEvent{
+		LoopID:     loopID,
+		TaskID:     taskID,
+		Role:       role,
+		Capability: CapabilityCompanion,
+		Model:      "mock-companion",
+		Iteration:  1,
+		Attempt:    1,
+		Status:     "ok",
+		RecordedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+	}
+	data, err := json.Marshal(message.NewBaseMessage(ev.Schema(), ev, RunnerSource))
+	if err != nil {
+		t.Fatalf("marshal valid spend: %v", err)
+	}
+	return pendingSpend{MsgID: newSpendMsgID(loopID, 1, 1), Data: data}
+}
+
 // spec: companion-support / Companion initiative is capped and idempotent
 func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *testing.T) {
 	task := validCompanionTaskForDispatchTest(t, "corrupt-kv")
@@ -718,7 +738,22 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 		}
 		return b
 	}
-	validSpend := []pendingSpend{{MsgID: "spend-1", Data: []byte(`{"id":"1"}`)}}
+	validSpend := []pendingSpend{makeValidPendingSpendForTest(t, task.TaskID, task.TaskID, task.Role)}
+	validToolResp := &modelwire.ChatCompletionResponse{
+		ID: "r1",
+		Choices: []modelwire.Choice{{
+			Index:        0,
+			FinishReason: "tool_calls",
+			Message: &modelwire.Message{
+				Role: "assistant",
+				ToolCalls: []modelwire.ToolCall{{
+					ID:       "tc-1",
+					Type:     "function",
+					Function: modelwire.Function{Name: Companion().Tool.Name, Arguments: `{"kind":"silent","evidence_refs":[]}`},
+				}},
+			},
+		}},
+	}
 	cases := []struct {
 		name string
 		raw  []byte
@@ -738,6 +773,39 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
 			Resp: &modelwire.ChatCompletionResponse{ID: "r1", Choices: []modelwire.Choice{{Index: 0}}},
 		})},
+		{name: "responded success missing spends", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Resp: validToolResp,
+		})},
+		{name: "responded failure missing spends", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, CallErr: "provider 400",
+		})},
+		{name: "responded success non-JSON spend bytes", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Resp: validToolResp,
+			Spends: []pendingSpend{{MsgID: "spend-1", Data: []byte("arbitrary-non-json")}},
+		})},
+		{name: "responded success wrong JSON object spend", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Resp: validToolResp,
+			Spends: []pendingSpend{{MsgID: "spend-1", Data: []byte(`{"id":"not-a-spend-event"}`)}},
+		})},
+		{name: "responded success spend mismatched task_id", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Resp: validToolResp,
+			Spends: []pendingSpend{makeValidPendingSpendForTest(t, "other-task-id", task.TaskID, task.Role)},
+		})},
+		{name: "responded success spend mismatched loop_id", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Resp: validToolResp,
+			Spends: []pendingSpend{makeValidPendingSpendForTest(t, task.TaskID, "other-loop-id", task.Role)},
+		})},
+		{name: "responded failure spend mismatched role", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, CallErr: "provider 400",
+			Spends: []pendingSpend{makeValidPendingSpendForTest(t, task.TaskID, task.TaskID, string(RoleNarrator))},
+		})},
 		{name: "unknown dispatch state", raw: mustJSON(DispatchRecord{
 			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
 			State: DispatchState("bogus"), Iteration: 1,
@@ -749,7 +817,12 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 		{name: "malformed spend missing msg_id", raw: mustJSON(DispatchRecord{
 			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
 			State: DispatchStateResponded, Iteration: 1, CallErr: "err",
-			Spends: []pendingSpend{{MsgID: "", Data: []byte(`{}`)}},
+			Spends: []pendingSpend{{MsgID: "", Data: validSpend[0].Data}},
+		})},
+		{name: "malformed spend empty data", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, CallErr: "err",
+			Spends: []pendingSpend{{MsgID: "spend-1", Data: nil}},
 		})},
 	}
 
@@ -787,7 +860,7 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 // spec: companion-support / Companion initiative is capped and idempotent
 func TestRunner_CompanionOversizedToolArgsDegradeCleanlyWithinKVLimit(t *testing.T) {
 	var posts atomic.Int32
-	hugeArgs := `{"kind":"silent","padding":"` + strings.Repeat("x", 600*1024) + `"}`
+	hugeArgs := `{"kind":"silent","padding":"` + strings.Repeat("x", 850*1024) + `"}`
 	body, err := json.Marshal(map[string]any{
 		"id": "comp-huge-args",
 		"choices": []map[string]any{{
@@ -859,6 +932,7 @@ func TestRunner_AlternateRoleReusingDurableCompanionTaskIDTerminatesAfterRestart
 			}
 			if state == DispatchStateResponded {
 				rec.CallErr = "prior timeout"
+				rec.Spends = []pendingSpend{makeValidPendingSpendForTest(t, compTask.TaskID, compTask.TaskID, compTask.Role)}
 			}
 			dispatch := NewMemoryDispatchStore()
 			if _, err := dispatch.Create(t.Context(), compTask.TaskID, rec); err != nil {
@@ -930,4 +1004,124 @@ func TestRunner_AlternateRoleReusingDurableCompanionTaskIDTerminatesAfterRestart
 			}
 		})
 	}
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestDispatchKVKey_BijectiveAndSafeForAllTaskIDs(t *testing.T) {
+	ids := []string{
+		"companion-turn-1",
+		"companion/turn-1/resume/1",
+		"narrator:round2",
+		"adjudicator/turn 1",
+		" task-with-spaces ",
+		"task-with-spaces",
+		".leading-dot",
+		"trailing-dot.",
+		"double..dot",
+		"wild*card>key",
+		"enc_bmFycmF0b3I6cm91bmQy", // literal matching encoded form of "narrator:round2"
+	}
+	seen := make(map[string]string, len(ids))
+	for _, id := range ids {
+		kvKey, err := dispatchKVKey(id)
+		if err != nil {
+			t.Fatalf("dispatchKVKey(%q): %v", id, err)
+		}
+		if prev, dup := seen[kvKey]; dup {
+			t.Fatalf("dispatchKVKey collision: %q and %q both mapped to %q", prev, id, kvKey)
+		}
+		seen[kvKey] = id
+		if kvKey == "" || kvKey[0] == '.' || kvKey[len(kvKey)-1] == '.' || strings.Contains(kvKey, "..") {
+			t.Fatalf("dispatchKVKey(%q) = %q violates NATS KV dot rules", id, kvKey)
+		}
+		for i := 0; i < len(kvKey); i++ {
+			c := kvKey[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+				c == '-' || c == '/' || c == '_' || c == '=' || c == '.'
+			if !ok {
+				t.Fatalf("dispatchKVKey(%q) = %q contains illegal NATS KV char %q", id, kvKey, c)
+			}
+		}
+	}
+	if got, _ := dispatchKVKey("companion-turn-1"); got != "companion-turn-1" {
+		t.Fatalf("plain KV-safe key changed: got %q, want companion-turn-1", got)
+	}
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_CompanionWireCompaction_BoundsCallErrAndStripsExtraContentAndWhitespace(t *testing.T) {
+	t.Run("800 KiB HTTP 400 body clips CallErr and persists Responded", func(t *testing.T) {
+		var posts atomic.Int32
+		errBody := strings.Repeat("bad-request-", 70000) // ~840 KiB (> 768 KiB KV limit)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(errBody))
+		}))
+		defer srv.Close()
+
+		dispatch := NewMemoryDispatchStore()
+		pub := &recordingPublisher{failNext: map[string]int{}}
+		tool := &controllableTool{def: Companion().Tool}
+		task := validCompanionTaskForDispatchTest(t, "clip-400")
+		runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+		if err := runner.ExecuteTask(t.Context(), task); err != nil {
+			t.Fatalf("ExecuteTask on 800 KiB 400 failed: %v", err)
+		}
+		if posts.Load() != 1 || len(pub.byPrefix(SpendSubjectPrefix)) != 1 || len(pub.byPrefix(LoopFailedSubjectPrefix)) != 1 {
+			t.Fatalf("posts=%d spends=%d fails=%d, want 1/1/1",
+				posts.Load(), len(pub.byPrefix(SpendSubjectPrefix)), len(pub.byPrefix(LoopFailedSubjectPrefix)))
+		}
+	})
+
+	t.Run("800 KiB Gemini extra_content and 800 KiB JSON whitespace both commit tool call", func(t *testing.T) {
+		bodies := [][]byte{
+			[]byte(fmt.Sprintf(`{"id":"ec","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"tc1","type":"function","extra_content":{"google":{"thought_signature":%q}},"function":{"name":%q,"arguments":"{\"kind\":\"silent\",\"evidence_refs\":[]}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`,
+				strings.Repeat("S", 820*1024), Companion().Tool.Name)),
+			func() []byte {
+				raw, err := json.Marshal(map[string]any{
+					"id": "ws",
+					"choices": []map[string]any{{
+						"index": 0, "finish_reason": "tool_calls",
+						"message": map[string]any{
+							"role": "assistant",
+							"tool_calls": []map[string]any{{
+								"id": "tc2", "type": "function",
+								"function": map[string]any{
+									"name":      Companion().Tool.Name,
+									"arguments": "{" + strings.Repeat(" ", 820*1024) + `"kind":"silent","evidence_refs":[]}`,
+								},
+							}},
+						},
+					}},
+					"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return raw
+			}(),
+		}
+		for i, body := range bodies {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				posts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			dispatch := NewMemoryDispatchStore()
+			pub := &recordingPublisher{failNext: map[string]int{}}
+			tool := &controllableTool{def: Companion().Tool}
+			task := validCompanionTaskForDispatchTest(t, fmt.Sprintf("compact-%d", i))
+			runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+			err := runner.ExecuteTask(t.Context(), task)
+			srv.Close()
+			if err != nil {
+				t.Fatalf("case %d ExecuteTask: %v", i, err)
+			}
+			if posts.Load() != 1 || tool.callCount() != 1 {
+				t.Fatalf("case %d posts=%d toolCalls=%d, want 1/1", i, posts.Load(), tool.callCount())
+			}
+		}
+	})
 }

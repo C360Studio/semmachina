@@ -1,6 +1,7 @@
 package persona
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -641,7 +642,7 @@ func buildCompactRespondedRecord(
 	responded.State = DispatchStateResponded
 	responded.Spends = inv.spends
 	if inv.callErr != nil {
-		responded.CallErr = inv.callErr.Error()
+		responded.CallErr = clip(inv.callErr.Error(), maxDispatchCallErrBytes)
 		responded.CallErrTimeout = errors.Is(inv.callErr, context.DeadlineExceeded)
 		return responded
 	}
@@ -680,7 +681,16 @@ func compactCompanionResponse(
 		if allowedTools != nil && !allowedTools[tc.Function.Name] {
 			continue
 		}
-		calls = append(calls, tc)
+		// Keep only executor-consumed fields (strip ExtraContent and Index)
+		// and remove insignificant JSON whitespace from valid arguments.
+		calls = append(calls, modelwire.ToolCall{
+			ID:   clip(tc.ID, maxUsageDiagnosticBytes),
+			Type: clip(tc.Type, 64),
+			Function: modelwire.Function{
+				Name:      tc.Function.Name,
+				Arguments: compactJSONArguments(tc.Function.Arguments),
+			},
+		})
 	}
 	var usageCopy *modelwire.Usage
 	if resp.Usage != nil {
@@ -688,19 +698,27 @@ func compactCompanionResponse(
 		usageCopy = &u
 	}
 	return &modelwire.ChatCompletionResponse{
-		ID:         resp.ID,
-		Model:      resp.Model,
+		ID:         clip(resp.ID, maxUsageDiagnosticBytes),
+		Model:      clip(resp.Model, maxUsageDiagnosticBytes),
 		Usage:      usageCopy,
-		UsageError: resp.UsageError,
+		UsageError: clip(resp.UsageError, maxUsageDiagnosticBytes),
 		Choices: []modelwire.Choice{{
 			Index:        choice.Index,
-			FinishReason: choice.FinishReason,
+			FinishReason: clip(choice.FinishReason, 64),
 			Message: &modelwire.Message{
-				Role:      choice.Message.Role,
+				Role:      clip(choice.Message.Role, 64),
 				ToolCalls: calls,
 			},
 		}},
 	}
+}
+
+func compactJSONArguments(raw string) string {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(raw)); err == nil {
+		return buf.String()
+	}
+	return raw
 }
 
 func (r *Runner) handleExistingCompanionRecord(
