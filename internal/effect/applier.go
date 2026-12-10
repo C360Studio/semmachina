@@ -197,7 +197,10 @@ func (a *Applier) commit(
 			BatchID: batch.BatchID, Target: turnEntityID, Committed: written, Err: err,
 		}
 	}
-	if _, err := a.store.Reconcile(ctx, projectioncontract.TurnEffectMarker, turnEntityID, marker); err != nil {
+	if err := graphio.RetryRevisionConflict(ctx, func() error {
+		_, err := a.store.Reconcile(ctx, projectioncontract.TurnEffectMarker, turnEntityID, marker)
+		return err
+	}); err != nil {
 		return Outcome{}, &CommitError{
 			BatchID: batch.BatchID, Target: turnEntityID, Committed: written, Err: err,
 		}
