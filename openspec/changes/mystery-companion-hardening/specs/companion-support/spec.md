@@ -2,11 +2,11 @@
 
 ### Requirement: Hint ladder is deterministic and bounded
 Repeated valid hint requests SHALL advance the bond's hint level through
-`nudge → connect → next-step` via revision-fenced reconciliation and saturate at `next-step`.
-A newly committed runtime knowledge grant for that companion SHALL be the sole hint-ladder reset
-to `nudge`, advancing the bond's monotonic reset watermark; duplicate, imported-seed, rejected,
-stale, or other-actor grants SHALL NOT reset it. Every hint SHALL cite only companion-known
-evidence.
+`nudge → connect → next-step` via revision-fenced reconciliation preserving the reset watermark,
+and saturate at `next-step`. A newly committed runtime knowledge grant for that companion SHALL
+be the sole hint-ladder reset to `nudge` with its monotonic revision watermark; authored seeds,
+duplicates, rejected, stale, or other-actor grants SHALL NOT reset it. Every hint SHALL cite
+only companion-known evidence.
 
 #### Scenario: Three requests climb the ladder
 - **WHEN** the player makes three valid hint requests without a reset
@@ -19,25 +19,26 @@ evidence.
   companion's knowledge projection
 
 #### Scenario: New companion knowledge resets the ladder exactly once
-- **WHEN** a new runtime knowledge grant commits for the companion after the ladder reached
-  `next-step`
-- **THEN** an expected-revision conditional reconcile resets the bond to `nudge` and records the
-  grant's monotonic revision watermark, and duplicate, imported-seed, rejected, stale, or
-  other-actor deliveries cannot reset an already advanced ladder again
+- **WHEN** a committed runtime knowledge grant for the companion (including crash redelivery
+  before `turn.knowledge.ref`) has a verified original grant revision exceeding the bond's stored
+  watermark and is not an authored seed duplicate for that holder and evidence
+- **THEN** an expected-revision conditional reconcile writes `nudge` and the new watermark
+  together before `turn.knowledge.ref` is published (even if already at `nudge`), and authored
+  seed, duplicate, rejected, stale, or other-actor grants cannot reset the ladder
 
 #### Scenario: Concurrent bond update retries safely on revision mismatch
 - **WHEN** another write advances the companion bond's KV revision between the authoritative read
-  and the conditional hint advance or reset reconcile
+  and a conditional hint advance (which preserves the stored watermark) or reset reconcile
 - **THEN** `SemEngine` refuses the stale write with `MutationRevisionConflict`, and the authority
-  rereads the exact bond and recomputes only a still-valid transition
+  rereads the bond, revalidates the transition, and retries within the caller's context
 
 ### Requirement: Companion initiative is capped and idempotent
 Automatic companion work SHALL start only from a structured trigger, at most once per turn.
-Every triggering rule SHALL declare a nonzero iteration cap and a silent exhaust path that bond
-or component bounds SHALL NOT bypass. The persona runner SHALL durably bind
-`TaskID → LoopID → initial RequestID` before initial model dispatch, persist responses and
-deterministic spend IDs, and converge across crashes on at most one initial provider call and
-one committed resolution.
+Every triggering rule SHALL declare a nonzero iteration cap and silent exhaust path that bond
+or component bounds SHALL NOT bypass. Before initial companion HTTP dispatch, the persona runner
+SHALL atomically reserve the single send in world-scoped durable KV, disable automatic HTTP
+retries for that call, persist response and spend before effects, and never resend an abandoned
+reservation.
 
 #### Scenario: Kit intervenes once
 - **WHEN** a structured warning trigger lands twice for one turn
@@ -49,11 +50,12 @@ one committed resolution.
 - **THEN** the companion stage commits a silent resolution and does not stall or retry
   without bound
 
-#### Scenario: Crash recovery reuses the durable claim and persisted response
-- **WHEN** the process crashes between companion task delivery, durable identity claim, initial
-  request dispatch, response persistence, spend flush, terminal tool commit, or `AGENT` ack
-- **THEN** recovery reloads the world-scoped KV dispatch record, reuses the claimed `LoopID` and
-  `InitialRequestID` (`Idempotency-Key` and `X-Request-Id`), skips re-invoking the provider once
-  a response is persisted, flushes deterministic spend IDs idempotently, and produces at most one
-  committed resolution (provider-side dedup of an interrupted in-flight HTTP call depends on the
-  provider honoring `Idempotency-Key`)
+#### Scenario: Crash recovery enforces at most one initial provider call
+- **WHEN** the process crashes or receives a concurrent delivery on either side of the initial
+  companion HTTP send against a provider that ignores request IDs
+- **THEN** only the durable KV reservation winner may send (with automatic HTTP retries disabled
+  for that call while other callers keep ordinary retries), saved response and spend replay
+  idempotently with the same spend identities, an active send cannot be taken over, and recovery
+  of an abandoned reservation without a durable outcome records an indeterminate attempt and
+  exits through the bounded failure path without resending (at most one physical attempt and one
+  committed resolution)

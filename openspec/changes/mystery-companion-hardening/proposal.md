@@ -6,28 +6,28 @@ Approved-by:
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- When a mystery world has been imported, every game write path refuses to alter the canonical solution or clue classifications, while raw database-level write blocking is split into an upstream engine request so this milestone finishes cleanly instead of stalling on an unreleased engine change.
-- When a companion learns a genuinely new piece of evidence during play, their hint ladder resets to the gentlest nudge once using an atomic revision check, while duplicate, rejected, out-of-order, or other-character discoveries leave the ladder alone.
-- When the server crashes during a companion evaluation, recovery reloads the saved turn claim and response so the same initial model request identity is reused without sending a second initial model call for that turn.
-- Before closing this milestone, we run and record the full no-cost local starter readiness rehearsal and link it from the main guide and operations runbook, keeping any paid live-model browser run strictly separate under explicit operator approval.
+- When a mystery world has been imported, every game write path refuses to alter the canonical solution or clue classifications, while raw database-level write and operator-write blocking is split into an upstream engine request so this milestone finishes cleanly instead of stalling on an unreleased engine change.
+- When a companion learns a genuinely new piece of evidence during play, their hint ladder resets to the gentlest nudge once using an atomic revision check and a monotonic watermark preserved across advances, while authored seed knowledge, duplicate, rejected, out-of-order, or other-character discoveries leave the ladder alone.
+- When a companion evaluation starts, a durable reservation ensures at most one initial model request is ever sent; if the server crashes after saving the reply, recovery finishes without calling the model again, and if it crashes while the send outcome is unknown, recovery records an indeterminate attempt and exits through the bounded failure path without resending.
+- Before closing this milestone, we run and record the full no-cost local starter readiness rehearsal with action-free browser preflight at the candidate revision and link it from the main guide and operations runbook, keeping any paid live-model browser run strictly separate under explicit operator approval.
 
 ## Why
 
-The archived mystery-companion acceptance proves the Bellweather case, epistemic projection, reusable companions, bounded hint progression, and sequential redelivery convergence. After the `SemEngine v0.1.0-alpha.16` cutover, two of the three hardening guarantees — `pkg/projection` revision-fenced hint resets and `SemMachina` persona-layer durable dispatch fencing — are unblocked today, while substrate-level `graph-ingest` protected-predicate rejection does not yet exist in `SemEngine v0.1.0-alpha.16`. Issue #12 also requires recording the Bellweather starter readiness rehearsal on `SemEngine` to close the milestone.
+The archived mystery-companion acceptance proves the Bellweather case, epistemic projection, reusable companions, bounded hint progression, and sequential redelivery convergence. On `SemEngine v0.1.0-alpha.16`, revision-fenced hint resets (`pkg/projection`) and crash-safe companion dispatch fencing (`internal/persona`) are unblocked today, while substrate-level `graph-ingest` protected-predicate and operator-write enforcement is absent upstream. Issue #12 also requires recording the Bellweather starter readiness rehearsal on `SemEngine` to close the milestone.
 
 ## What Changes
 
-- Prove all four immutable mystery predicates are refused across every `SemMachina` projection contract seam and file a clean upstream `SemEngine` ask for substrate write-seam immutability (Rule M6).
-- Wire revision-fenced conditional companion hint resets (`ReconcileAt` + monotonic reset watermark) from `knowledge.Granter` through `companion.Authority` on newly committed companion knowledge grants.
-- Add durable world-scoped KV dispatch fencing (`TaskID → LoopID → initial RequestID`), deterministic spend message IDs, and idempotent `modelwire` request headers in `internal/persona`, removing the in-memory `// shortcut:`.
-- Execute and record the token-free workstation Bellweather starter readiness rehearsal and update `README.md` and `docs/runbooks/creator-surface.md`.
+- Check every registered birth predicate list and reconcile group against the four immutable mystery predicates, prove refusal and value preservation against real `SemEngine` `graph-ingest`, and file one upstream `SemEngine` issue for write-seam and operator-write protection (Rule M6).
+- Wire synchronous, revision-fenced companion hint resets (`ReconcileAt` + monotonic watermark preserved across advances) from `knowledge.Granter` through `companion.Authority` before publishing `turn.knowledge.ref`.
+- Add atomic world-scoped KV send reservation, single-attempt initial HTTP dispatch (no automatic HTTP retries for that call), persisted response/spend replay, and no-resend indeterminate failure recovery in `internal/persona`, removing the in-memory `// shortcut:`.
+- Run and record the token-free workstation starter readiness rehearsal (`task play -- --check`, action-free `task smoke:surface:preflight`, `task default`) and link it from `README.md` and `docs/runbooks/creator-surface.md`.
 
 ## Capabilities
 
 ### Modified Capabilities
 
-- `mystery-case`: extend package/rule/effect truth protection to cover every `SemMachina` projection contract seam against all four immutable predicates.
-- `companion-support`: add revision-fenced knowledge-driven hint reset and crash-safe durable persona dispatch fencing.
+- `mystery-case`: verify every `SemMachina` birth predicate list and reconcile group excludes the four immutable predicates and rejects protected writes against real `graph-ingest`.
+- `companion-support`: add revision-fenced knowledge-driven hint reset with watermark preservation and strict at-most-one-initial-call durable dispatch fencing.
 
 ## Non-goals
 
@@ -37,4 +37,4 @@ The archived mystery-companion acceptance proves the Bellweather case, epistemic
 
 ## Classification
 
-Game-repo integration on `SemEngine v0.1.0-alpha.16` (`design` track), plus one split upstream `SemEngine` engine ask for substrate-level immutable-predicate rejection.
+Game-repo integration on `SemEngine v0.1.0-alpha.16` (`design` track), plus one split upstream `SemEngine` engine ask for authoritative write-boundary and operator-write immutability.

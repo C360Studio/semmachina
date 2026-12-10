@@ -3,9 +3,9 @@
 ### Requirement: Authored mystery case is complete and protected
 Each mystery package SHALL declare one case with a canonical culprit, method, motive, ordered
 timeline, suspects, and evidence (six suspects and twelve clues or red herrings in Bellweather).
-Package validation, import, rules, effects, and every `SemMachina` projection contract SHALL
-classify canonical solution and truth-status predicates as immutable and rule-opaque and reject
-post-import mutation.
+Package validation, import, rules, effects, and every registered `SemMachina` birth predicate
+list and reconcile group SHALL classify canonical solution and truth-status predicates as
+immutable and rule-opaque and reject post-import mutation.
 
 #### Scenario: Bellweather package is structurally complete
 - **WHEN** the Bellweather package is validated
@@ -18,8 +18,10 @@ post-import mutation.
 - **THEN** the domain gate rejects it before the authored value can change
 
 #### Scenario: Projection writers cannot rewrite canonical truth
-- **WHEN** any `SemMachina` projection contract write attempts to mutate any resident protected
-  predicate (`case.solution.culprit`, `case.solution.method`, `case.solution.motive`,
-  `evidence.truth-status.current`) after import against real `SemEngine` `graph-ingest`
-- **THEN** the write is rejected before mutation and the resident authored value remains unchanged;
-  raw non-contract `graph-ingest` rejection remains tracked as an upstream `SemEngine` ask
+- **WHEN** every registered birth predicate list and reconcile group is checked against
+  `case.solution.culprit`, `case.solution.method`, `case.solution.motive`, and
+  `evidence.truth-status.current`, and applicable game contracts attempt all four against real
+  `SemEngine` `graph-ingest` with valid entity, type, and revision
+- **THEN** each protected write is refused before mutation and the original resident value reads
+  back unchanged; post-import mutation and operator writes at the authoritative substrate write
+  boundary remain tracked in one linked upstream `SemEngine` issue
