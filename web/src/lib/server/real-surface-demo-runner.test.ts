@@ -39,6 +39,9 @@ const manifest = parseStackManifest(
 		graphql_url: 'http://127.0.0.1:43102/graphql',
 		diagnostics_url: 'http://127.0.0.1:43103',
 		world_prefix: 'c360.local.demo-run',
+		world_template: 'bellweather-maze',
+		player_id: 'c360.local.demo-run.world.player.rowan',
+		readiness_location_id: 'c360.local.demo-run.world.location.fete-green-place',
 		campaign_id: 'demo-campaign'
 	})
 );
@@ -52,22 +55,55 @@ function deferred<T>() {
 }
 
 describe('interactive Bellweather surface demo runner', () => {
-	it('accepts only the exact demo argument without changing existing runner modes', () => {
-		expect(parseSurfaceRunnerArguments([])).toEqual({ mode: 'paid' });
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('parses unified runner modes and optional world/config overrides strictly', () => {
+		const defaults = {
+			worldPath: 'fixtures/worlds/bellweather-maze',
+			configPath: 'configs/instance.gemini35-flash-lite.bellweather.example.json'
+		};
+		expect(parseSurfaceRunnerArguments([])).toEqual({ mode: 'paid', ...defaults });
 		expect(parseSurfaceRunnerArguments(['--preflight'])).toEqual({
 			mode: 'preflight',
-			interruptProof: false
+			interruptProof: false,
+			...defaults
 		});
 		expect(parseSurfaceRunnerArguments(['--preflight', '--interrupt-proof'])).toEqual({
 			mode: 'preflight',
-			interruptProof: true
+			interruptProof: true,
+			...defaults
 		});
-		expect(parseSurfaceRunnerArguments(['--demo'])).toEqual({ mode: 'demo' });
+		expect(parseSurfaceRunnerArguments(['--demo'])).toEqual({ mode: 'demo', ...defaults });
+		expect(parseSurfaceRunnerArguments(['--play'])).toEqual({ mode: 'play', ...defaults });
+		expect(parseSurfaceRunnerArguments(['--check'])).toEqual({ mode: 'check', ...defaults });
+		expect(parseSurfaceRunnerArguments(['--play', '--check'])).toEqual({
+			mode: 'check',
+			...defaults
+		});
+		expect(
+			parseSurfaceRunnerArguments([
+				'--preflight',
+				'--world',
+				'fixtures/worlds/starter',
+				'--config',
+				'configs/instance.example.json'
+			])
+		).toEqual({
+			mode: 'preflight',
+			interruptProof: false,
+			worldPath: 'fixtures/worlds/starter',
+			configPath: 'configs/instance.example.json'
+		});
 		for (const invalid of [
 			['demo'],
 			['--demo', '--auto-close-proof'],
 			['--demo', '--interrupt-proof'],
-			['--preflight', '--demo']
+			['--preflight', '--demo'],
+			['--play', '--demo'],
+			['--preflight', '--check'],
+			['--world'],
+			['--world', '--config'],
+			['--config'],
+			['--world', 'a', '--world', 'b']
 		]) {
 			expect(() => parseSurfaceRunnerArguments(invalid)).toThrow('unsupported runner arguments');
 		}
@@ -353,9 +389,9 @@ describe('interactive Bellweather surface demo runner', () => {
 		await vi.waitFor(() =>
 			expect(lines).toEqual([
 				'[surface-demo] presenter_ready',
-				'URL: https://127.0.0.1:4181',
+				'URL: https://127.0.0.1:4181/play',
 				'Login: the browser opens and authenticates automatically; see README.md.',
-				'Each submitted action may incur Gemini API charges.',
+				'Each submitted action may incur model provider API charges.',
 				'Close the browser or press Ctrl-C to stop.'
 			])
 		);
@@ -386,6 +422,10 @@ describe('interactive Bellweather surface demo runner', () => {
 
 	it('wires the exact paid task and a headed artifact-free action-free bootstrap', () => {
 		const taskfile = readFileSync(new URL('../../../../Taskfile.yml', import.meta.url), 'utf8');
+		const playTask = taskfile.match(/ {2}play:\n([\s\S]*?)(?=\n {2}[a-z]|$)/)?.[1] ?? '';
+		expect(playTask).toContain('command -v node');
+		expect(playTask).toContain('nodejs.org');
+		expect(playTask).toContain('- exec node web/tests/run-bellweather-surface.mjs --play');
 		const task = taskfile.match(/ {2}demo:surface:\n([\s\S]*?)(?=\n {2}[a-z]|$)/)?.[1] ?? '';
 		expect(task).toContain('test "$SEMMACHINA_PAID_SMOKE" = "1"');
 		expect(task).toContain('test -n "$GEMINI_API_KEY"');

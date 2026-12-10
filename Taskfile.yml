@@ -254,6 +254,14 @@ tasks:
     cmds:
       - exec node web/tests/run-bellweather-surface.mjs
 
+  play:
+    desc: Guided local play launcher with prerequisite checks, .env setup guidance, and explicit spend consent
+    preconditions:
+      - sh: command -v node >/dev/null 2>&1
+        msg: "Node.js is not installed — install Node.js 22+ (nodejs.org, nvm, or Homebrew), then run: task frontend:install && task frontend:install:browsers"
+    cmds:
+      - exec node web/tests/run-bellweather-surface.mjs --play {{.CLI_ARGS}}
+
   demo:surface:
     desc: Interactive headed Bellweather surface demo; every submitted action may incur Gemini charges
     preconditions:

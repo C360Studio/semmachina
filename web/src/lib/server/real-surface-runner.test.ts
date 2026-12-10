@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
+import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import nodePath from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { rolledDelivery } from '../player-v1/fixtures';
 import { loadDeploymentConfig } from './deployment-config';
@@ -9,20 +15,32 @@ import { loadSurfaceConfig } from './surface-config';
 import {
 	assertTerminalAfterAuthoritativeCompletion,
 	buildBrowserTestEnvironment,
-	buildWebServerEnvironment,
 	buildGoEnvironment,
+	buildPreflightProviderKeys,
+	buildPrerequisiteProbeEnvironment,
 	buildSurfaceEnvironment,
+	buildWebServerEnvironment,
+	checkSurfacePrerequisites,
+	classifyDiagnosticHTTPStatus,
 	cleanupOwnedProcessGroups,
 	controlledTerminationSignals,
 	coordinateControlledRun,
+	createHostPrerequisiteProbes,
 	diagnosticObserverFailure,
 	emitSurfaceCheckpoint,
+	formatMissingCredentialsGuidance,
+	formatPrerequisiteReport,
+	inspectDotEnvPermissions,
 	isDefaultBrowserTest,
 	isRealBrowserTest,
+	isValidWorldPrefix,
 	monitorTurn,
 	parseDiagnosticSnapshot,
+	parseGoVersion,
+	parseInstanceSurfaceConfig,
 	parseStackManifest,
-	classifyDiagnosticHTTPStatus,
+	requestSpendConsent,
+	requiredPlaywrightExecutables,
 	requireExactHTTPStatus,
 	requirePaidRunnerEnvironment,
 	requireProcessGroupSupport,
@@ -37,10 +55,10 @@ import {
 	surfaceServerCommandArguments,
 	terminateProcessGroup,
 	tlsProxyCommandArguments,
-	watchOwnedProcess,
+	useDetachedProcessGroup,
 	waitForDiagnosticReadiness,
 	waitForReadiness,
-	useDetachedProcessGroup
+	watchOwnedProcess
 } from '../../../tests/bellweather-surface-contract.mjs';
 import {
 	canonicalLatestRetrieveRequest,
@@ -56,6 +74,9 @@ const manifestLine = JSON.stringify({
 	graphql_url: 'http://127.0.0.1:43102/graphql',
 	diagnostics_url: 'http://127.0.0.1:43103',
 	world_prefix: 'c360.local.bellweather-run-1',
+	world_template: 'bellweather-maze',
+	player_id: 'c360.local.bellweather-run-1.world.player.rowan',
+	readiness_location_id: 'c360.local.bellweather-run-1.world.location.fete-green-place',
 	campaign_id: 'campaign-1'
 });
 
@@ -247,6 +268,7 @@ describe('real Bellweather surface runner contracts', () => {
 	});
 
 	// spec: world-loading / Deterministic canonical entity ID derivation
+	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
 	it('accepts only the exact loopback stack manifest and derives the surface scope', () => {
 		const manifest = parseStackManifest(manifestLine);
 		expect(buildSurfaceEnvironment(manifest)).toEqual({
@@ -255,6 +277,9 @@ describe('real Bellweather surface runner contracts', () => {
 			REAL_SURFACE_GRAPHQL_URL: 'http://127.0.0.1:43102/graphql',
 			REAL_SURFACE_PLAYER_ID: 'c360.local.bellweather-run-1.world.player.rowan',
 			REAL_SURFACE_PLAYER_WS_URL: 'ws://127.0.0.1:43101/play',
+			REAL_SURFACE_READINESS_LOCATION_ID:
+				'c360.local.bellweather-run-1.world.location.fete-green-place',
+			REAL_SURFACE_WORLD_ORG: 'c360',
 			REAL_SURFACE_WORLD_PLATFORM: 'local',
 			REAL_SURFACE_WORLD_NAMESPACE: 'bellweather-run-1',
 			REAL_SURFACE_WORLD_PREFIX: 'c360.local.bellweather-run-1',
@@ -262,17 +287,32 @@ describe('real Bellweather surface runner contracts', () => {
 		});
 	});
 
+	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
 	it.each([
 		['not JSON', 'not-json'],
 		['wrong player port', manifestLine.replace('43101', '43111')],
 		['wrong GraphQL path', manifestLine.replace('/graphql', '/query')],
 		['remote diagnostic', manifestLine.replace('127.0.0.1:43103', 'example.test')],
-		['malformed prefix', manifestLine.replace('c360.local.', 'other.')],
+		['malformed 2-part prefix', manifestLine.replaceAll('c360.local.', 'other.')],
 		[
 			'legacy 4-part prefix',
-			manifestLine.replace(
+			manifestLine.replaceAll(
 				'c360.local.bellweather-run-1',
 				'c360.local.bellweather-run-1.bellweather-maze'
+			)
+		],
+		[
+			'out-of-scope player_id',
+			manifestLine.replace(
+				'c360.local.bellweather-run-1.world.player.rowan',
+				'other.local.bellweather-run-1.world.player.rowan'
+			)
+		],
+		[
+			'out-of-scope readiness_location_id',
+			manifestLine.replace(
+				'c360.local.bellweather-run-1.world.location.fete-green-place',
+				'other.local.bellweather-run-1.world.location.fete-green-place'
 			)
 		],
 		['empty campaign', manifestLine.replace('campaign-1', '')],
@@ -281,24 +321,51 @@ describe('real Bellweather surface runner contracts', () => {
 		expect(() => parseStackManifest(line)).toThrow();
 	});
 
-	it('passes the paid credential only to Go and strips paid/provider state from Playwright', () => {
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('passes only the selected config keys to Go and strips every selected key from non-stack children', () => {
 		const parent = {
 			PATH: '/bin',
 			GEMINI_API_KEY: 'gemini-secret',
+			CUSTOM_PROVIDER_KEY: 'custom-secret',
 			SEMMACHINA_PAID_SMOKE: '1',
 			UNRELATED: 'kept'
 		};
-		expect(buildGoEnvironment(parent, 'gemini-secret')).toMatchObject({
+		const goDefault = buildGoEnvironment(parent, { GEMINI_API_KEY: 'gemini-secret' }, [
+			'GEMINI_API_KEY'
+		]);
+		expect(goDefault).toMatchObject({
 			GEMINI_API_KEY: 'gemini-secret',
 			SEMMACHINA_PAID_SMOKE: '1'
 		});
-		const browser = sanitizeBrowserEnvironment(parent);
+		const goCustom = buildGoEnvironment(parent, { CUSTOM_PROVIDER_KEY: 'custom-secret' }, [
+			'CUSTOM_PROVIDER_KEY'
+		]);
+		expect(goCustom).toMatchObject({
+			CUSTOM_PROVIDER_KEY: 'custom-secret',
+			SEMMACHINA_PAID_SMOKE: '1'
+		});
+		expect(goCustom).not.toHaveProperty('GEMINI_API_KEY');
+
+		const browser = sanitizeBrowserEnvironment(parent, ['CUSTOM_PROVIDER_KEY']);
 		expect(browser).toMatchObject({ PATH: '/bin', UNRELATED: 'kept' });
 		expect(browser).not.toHaveProperty('GEMINI_API_KEY');
+		expect(browser).not.toHaveProperty('CUSTOM_PROVIDER_KEY');
 		expect(browser).not.toHaveProperty('SEMMACHINA_PAID_SMOKE');
+
+		const preflightKeys = buildPreflightProviderKeys(['CUSTOM_PROVIDER_KEY']);
+		expect(preflightKeys).toEqual({ CUSTOM_PROVIDER_KEY: 'preflight-no-provider-key' });
+		const goPreflight = buildGoEnvironment({ PATH: '/bin' }, preflightKeys, [
+			'CUSTOM_PROVIDER_KEY'
+		]);
+		expect(goPreflight).toMatchObject({
+			CUSTOM_PROVIDER_KEY: 'preflight-no-provider-key',
+			SEMMACHINA_PAID_SMOKE: '1'
+		});
+		expect(goPreflight).not.toHaveProperty('GEMINI_API_KEY');
 	});
 
 	// spec: world-loading / Deterministic canonical entity ID derivation
+	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
 	it('builds a fixed web-only environment without provider or paid state', () => {
 		const manifest = parseStackManifest(manifestLine);
 		expect(buildWebServerEnvironment(manifest)).toEqual({
@@ -323,41 +390,66 @@ describe('real Bellweather surface runner contracts', () => {
 		expect(buildBrowserTestEnvironment(manifest)).toEqual({
 			REAL_SURFACE_CAMPAIGN_ID: 'campaign-1',
 			REAL_SURFACE_DIAGNOSTICS_URL: 'http://127.0.0.1:43103',
-			REAL_SURFACE_WORLD_PREFIX: 'c360.local.bellweather-run-1'
+			REAL_SURFACE_READINESS_LOCATION_ID:
+				'c360.local.bellweather-run-1.world.location.fete-green-place',
+			REAL_SURFACE_WORLD_PREFIX: 'c360.local.bellweather-run-1',
+			REAL_SURFACE_WORLD_TEMPLATE: 'bellweather-maze'
 		});
 		expect(buildBrowserTestEnvironment(manifest)).not.toHaveProperty('REAL_SURFACE_GRAPHQL_URL');
 	});
 
 	// spec: world-loading / Deterministic canonical entity ID derivation
-	it('feeds a Go-emitted non-semmachina manifest through loadDeploymentConfig and loadSurfaceConfig', () => {
-		const manifest = parseStackManifest(
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('propagates a validated non-c360 organization, platform, namespace, template, and bearer through loadDeploymentConfig and loadSurfaceConfig', () => {
+		const starterManifest = parseStackManifest(
 			JSON.stringify({
 				status: 'ready',
 				player_websocket_url: 'ws://127.0.0.1:43101/play',
 				graphql_url: 'http://127.0.0.1:43102/graphql',
 				diagnostics_url: 'http://127.0.0.1:43103',
-				world_prefix: 'c360.local.bellweather-run-1',
-				campaign_id: 'c360.local.bellweather-run-1.engine.campaign.main'
+				world_prefix: 'acme.staging.gatehouse-run-1',
+				world_template: 'starter',
+				player_id: 'acme.staging.gatehouse-run-1.world.player.one',
+				readiness_location_id: 'acme.staging.gatehouse-run-1.world.location.gatehouse-place',
+				campaign_id: 'acme.staging.gatehouse-run-1.engine.campaign.main'
 			})
 		);
-		const webEnv = buildWebServerEnvironment(manifest);
+		expect(isValidWorldPrefix(starterManifest.world_prefix)).toBe(true);
+		expect(isValidWorldPrefix('invalid.only-two')).toBe(false);
+		const webEnv = buildWebServerEnvironment(
+			starterManifest,
+			'CHANGE-ME-local-only-bearer-credential'
+		);
 		const deployment = loadDeploymentConfig(webEnv);
 		expect(deployment.scope).toEqual({
-			organization: 'c360',
-			platform: 'local',
-			worldNamespace: 'bellweather-run-1',
-			template: 'bellweather-maze',
-			basePrefix: 'c360.local.bellweather-run-1',
-			locationPrefix: 'c360.local.bellweather-run-1.world.location'
+			organization: 'acme',
+			platform: 'staging',
+			worldNamespace: 'gatehouse-run-1',
+			template: 'starter',
+			basePrefix: 'acme.staging.gatehouse-run-1',
+			locationPrefix: 'acme.staging.gatehouse-run-1.world.location'
 		});
 		const surface = loadSurfaceConfig(webEnv, deployment);
-		expect(surface.player.id).toBe('c360.local.bellweather-run-1.world.player.rowan');
+		expect(surface.player.id).toBe('acme.staging.gatehouse-run-1.world.player.one');
+		expect(surface.player.bearer).toBe('CHANGE-ME-local-only-bearer-credential');
 	});
 
-	it('requires the exact paid opt-in before runner children can start', () => {
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('requires the exact paid opt-in and selected config keys before runner children can start', () => {
 		expect(
 			requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: '1', GEMINI_API_KEY: 'key' })
-		).toBe('key');
+		).toEqual({ GEMINI_API_KEY: 'key' });
+		expect(
+			requirePaidRunnerEnvironment(
+				{ SEMMACHINA_PAID_SMOKE: '1', CUSTOM_PROVIDER_KEY: 'custom-val' },
+				['CUSTOM_PROVIDER_KEY']
+			)
+		).toEqual({ CUSTOM_PROVIDER_KEY: 'custom-val' });
+		expect(
+			requirePaidRunnerEnvironment({ CUSTOM_PROVIDER_KEY: 'custom-val' }, ['CUSTOM_PROVIDER_KEY'], {
+				requireOptIn: false
+			})
+		).toEqual({ CUSTOM_PROVIDER_KEY: 'custom-val' });
 		for (const paid of [undefined, '', '0', 'true', '01']) {
 			expect(() =>
 				requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: paid, GEMINI_API_KEY: 'key' })
@@ -366,7 +458,444 @@ describe('real Bellweather surface runner contracts', () => {
 		expect(() => requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: '1' })).toThrow(
 			/GEMINI_API_KEY/
 		);
+		expect(() =>
+			requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: '1', GEMINI_API_KEY: 'unused' }, [
+				'CUSTOM_PROVIDER_KEY'
+			])
+		).toThrow(/CUSTOM_PROVIDER_KEY/);
 	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('parses instance config bearer, required api_key_env names, and model descriptions', () => {
+		const parsed = parseInstanceSurfaceConfig(
+			JSON.stringify({
+				player: { credential: 'CHANGE-ME-starter-bearer' },
+				model_registry: {
+					endpoints: {
+						a: { provider: 'openai', model: 'model-a', api_key_env: 'CUSTOM_KEY' },
+						b: { provider: 'openai', model: 'model-b', api_key_env: 'ALT_KEY' },
+						c: { provider: 'ollama', model: 'qwen' }
+					}
+				}
+			})
+		);
+		expect(parsed).toEqual({
+			playerBearer: 'CHANGE-ME-starter-bearer',
+			requiredKeyEnvVars: ['ALT_KEY', 'CUSTOM_KEY'],
+			modelDescriptions: ['ollama/qwen', 'openai/model-a', 'openai/model-b']
+		});
+		expect(() => parseInstanceSurfaceConfig('{}')).toThrow(/missing player/);
+		expect(() => parseInstanceSurfaceConfig('not-json')).toThrow(/not valid JSON/);
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('reports actionable prerequisite diagnostics, .env permission warnings, and explicit spend consent rules', async () => {
+		expect(parseGoVersion('go version go1.26.2 darwin/arm64')).toEqual({ major: 1, minor: 26 });
+		expect(parseGoVersion('not go')).toBeNull();
+
+		const passing = await checkSurfacePrerequisites({
+			platform: 'darwin',
+			checkDocker: async () => true,
+			readGoVersion: async () => 'go version go1.26.1 darwin/arm64',
+			checkNpm: async () => true,
+			checkWebNodeModules: async () => true,
+			checkPlaywrightBrowser: async () => true,
+			checkPorts: async () => []
+		});
+		expect(passing.ok).toBe(true);
+		expect(formatPrerequisiteReport(passing)).toContain('[ok] docker:');
+
+		const failing = await checkSurfacePrerequisites({
+			platform: 'darwin',
+			checkDocker: async () => false,
+			readGoVersion: async () => 'go version go1.25.0 darwin/arm64',
+			checkNpm: async () => true,
+			checkWebNodeModules: async () => false,
+			checkPlaywrightBrowser: async () => false,
+			checkPorts: async () => [4181, 43102]
+		});
+		expect(failing.ok).toBe(false);
+		const formatted = formatPrerequisiteReport(failing);
+		expect(formatted).toContain('docker info');
+		expect(formatted).toContain('Go 1.25 is below required 1.26');
+		expect(formatted).toContain('task frontend:install');
+		expect(formatted).toContain('task frontend:install:browsers');
+		expect(formatted).toContain('4181, 43102');
+
+		expect(inspectDotEnvPermissions(0o100600)).toBeNull();
+		expect(inspectDotEnvPermissions(0o100644)).toContain('chmod 600 .env');
+		const guidance = formatMissingCredentialsGuidance(['CUSTOM_KEY'], { dotEnvExists: false });
+		expect(guidance).toContain('cp .env.example .env');
+		expect(guidance).toContain('chmod 600 .env');
+		expect(guidance).toContain('CUSTOM_KEY');
+		expect(guidance).toContain('task play');
+
+		const lines: string[] = [];
+		await expect(
+			requestSpendConsent({
+				worldPath: 'fixtures/worlds/bellweather-maze',
+				configPath: 'configs/instance.gemini35-flash-lite.bellweather.example.json',
+				modelDescriptions: ['gemini/gemini-3.5-flash-lite'],
+				requiredKeyEnvVars: ['GEMINI_API_KEY'],
+				isInteractive: false,
+				prompt: async () => 'yes',
+				write: (line) => lines.push(line)
+			})
+		).rejects.toThrow(/explicit interactive spend consent is required/);
+		expect(lines.join('\n')).toContain('no session-wide spend cap');
+
+		for (const declined of ['', 'y', 'no', 'YES!']) {
+			await expect(
+				requestSpendConsent({
+					worldPath: 'fixtures/worlds/bellweather-maze',
+					configPath: 'configs/instance.gemini35-flash-lite.bellweather.example.json',
+					modelDescriptions: ['gemini/gemini-3.5-flash-lite'],
+					requiredKeyEnvVars: ['GEMINI_API_KEY'],
+					isInteractive: true,
+					prompt: async () => declined,
+					write: () => undefined
+				})
+			).rejects.toThrow(/provider spend consent was not granted/);
+		}
+
+		await expect(
+			requestSpendConsent({
+				worldPath: 'fixtures/worlds/bellweather-maze',
+				configPath: 'configs/instance.gemini35-flash-lite.bellweather.example.json',
+				modelDescriptions: ['gemini/gemini-3.5-flash-lite'],
+				requiredKeyEnvVars: ['GEMINI_API_KEY'],
+				isInteractive: true,
+				prompt: async () => ' yes ',
+				write: () => undefined
+			})
+		).resolves.toBe(true);
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('strips default and alternate provider credentials from docker, go, and npm prerequisite probes across check, preflight, and play', async () => {
+		const sensitiveEnv = {
+			PATH: '/usr/bin:/bin',
+			HOME: '/tmp/home',
+			DOCKER_HOST: 'unix:///var/run/docker.sock',
+			PLAYWRIGHT_BROWSERS_PATH: '/tmp/pw-cache',
+			GEMINI_API_KEY: 'default-gemini-secret-canary',
+			CUSTOM_PROVIDER_KEY: 'alternate-provider-secret-canary',
+			UNRELATED_OPENAI_KEY: 'unrelated-provider-secret-canary',
+			SEMMACHINA_PAID_SMOKE: '1',
+			SEMMACHINA_PLAYER_BEARER: 'player-bearer-canary'
+		};
+
+		for (const mode of ['check', 'preflight', 'play'] as const) {
+			const calls: Array<{
+				file: string;
+				args: readonly string[];
+				env: Record<string, string>;
+			}> = [];
+			const probes = createHostPrerequisiteProbes({
+				platform: 'darwin',
+				webRoot: '/tmp/web',
+				environment: sensitiveEnv,
+				requiredKeyEnvVars: ['CUSTOM_PROVIDER_KEY'],
+				mode,
+				execFile: async (file, args, options) => {
+					calls.push({ file, args, env: options.env });
+					if (file === 'go') return { stdout: 'go version go1.26.1 darwin/arm64\n' };
+					return { stdout: 'ok\n' };
+				},
+				access: async () => undefined,
+				isPortFree: async () => true,
+				resolvePlaywrightExecutable: async (name) => `/tmp/pw-cache/${name}`
+			});
+			const report = await checkSurfacePrerequisites(probes);
+			expect(report.ok).toBe(true);
+			expect(calls.map((call) => [call.file, ...call.args])).toEqual([
+				['docker', 'info'],
+				['go', 'version'],
+				['npm', '--version']
+			]);
+			for (const call of calls) {
+				expect(call.env.PATH).toBe('/usr/bin:/bin');
+				expect(call.env.DOCKER_HOST).toBe('unix:///var/run/docker.sock');
+				expect(call.env.PLAYWRIGHT_BROWSERS_PATH).toBe('/tmp/pw-cache');
+				expect(call.env).not.toHaveProperty('GEMINI_API_KEY');
+				expect(call.env).not.toHaveProperty('CUSTOM_PROVIDER_KEY');
+				expect(call.env).not.toHaveProperty('UNRELATED_OPENAI_KEY');
+				expect(call.env).not.toHaveProperty('SEMMACHINA_PAID_SMOKE');
+				expect(call.env).not.toHaveProperty('SEMMACHINA_PLAYER_BEARER');
+			}
+		}
+
+		// Even if a config names an allowlisted key as api_key_env, buildPrerequisiteProbeEnvironment excludes it.
+		const hostileProbeEnv = buildPrerequisiteProbeEnvironment(
+			{ PATH: '/bin', HOME: '/home/u', DOCKER_HOST: 'secret-val' },
+			['DOCKER_HOST']
+		);
+		expect(hostileProbeEnv).not.toHaveProperty('DOCKER_HOST');
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
+	it('aligns case-insensitive config fields, preserves case-sensitive endpoint names, rejects Unicode/duplicate raw keys, and handles __proto__ safely', () => {
+		const altCase = parseInstanceSurfaceConfig(
+			JSON.stringify({
+				Player: { CREDENTIAL: 'CHANGE-ME-alt-case-bearer' },
+				MODEL_REGISTRY: {
+					ENDPOINTS: {
+						Main: {
+							PROVIDER: 'openai',
+							MODEL: 'm1',
+							API_KEY_ENV: 'KEY_MAIN'
+						},
+						main: {
+							provider: 'openai',
+							model: 'm2',
+							api_key_env: 'KEY_LOWER'
+						}
+					}
+				}
+			})
+		);
+		expect(altCase).toEqual({
+			playerBearer: 'CHANGE-ME-alt-case-bearer',
+			requiredKeyEnvVars: ['KEY_LOWER', 'KEY_MAIN'],
+			modelDescriptions: ['openai/m1', 'openai/m2']
+		});
+		const sanitizedDual = sanitizeBrowserEnvironment(
+			{ PATH: '/bin', KEY_MAIN: 'secret-main', KEY_LOWER: 'secret-lower' },
+			altCase.requiredKeyEnvVars
+		);
+		expect(sanitizedDual).not.toHaveProperty('KEY_MAIN');
+		expect(sanitizedDual).not.toHaveProperty('KEY_LOWER');
+
+		// __proto__ is a valid POSIX env var name and must be forwarded as an enumerable own property
+		// in both preflight and paid modes, stripped from non-stack children, and rejected when absent.
+		const protoConfig = parseInstanceSurfaceConfig(
+			JSON.stringify({
+				player: { credential: 'proto-bearer' },
+				model_registry: {
+					endpoints: {
+						p: { provider: 'openai', model: 'm1', api_key_env: '__proto__' }
+					}
+				}
+			})
+		);
+		expect(protoConfig.requiredKeyEnvVars).toEqual(['__proto__']);
+
+		const preflightProtoKeys = buildPreflightProviderKeys(protoConfig.requiredKeyEnvVars);
+		expect(Object.prototype.hasOwnProperty.call(preflightProtoKeys, '__proto__')).toBe(true);
+		expect(preflightProtoKeys['__proto__']).toBe('preflight-no-provider-key');
+		const preflightGoEnv = buildGoEnvironment(
+			{ PATH: '/bin' },
+			preflightProtoKeys,
+			protoConfig.requiredKeyEnvVars
+		);
+		expect(Object.getPrototypeOf(preflightGoEnv)).toBeNull();
+		expect(Object.prototype.hasOwnProperty.call(preflightGoEnv, '__proto__')).toBe(true);
+		expect(preflightGoEnv['__proto__']).toBe('preflight-no-provider-key');
+
+		// Absent __proto__ on a plain object must fail closed instead of reading Object.prototype.
+		expect(() =>
+			requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: '1' }, protoConfig.requiredKeyEnvVars)
+		).toThrow(/__proto__ is empty/);
+
+		const paidInputEnv: Record<string, string | undefined> = Object.create(null);
+		paidInputEnv.PATH = '/bin';
+		paidInputEnv.SEMMACHINA_PAID_SMOKE = '1';
+		paidInputEnv['__proto__'] = 'paid-proto-secret';
+		const paidProtoKeys = requirePaidRunnerEnvironment(
+			paidInputEnv,
+			protoConfig.requiredKeyEnvVars
+		);
+		expect(Object.prototype.hasOwnProperty.call(paidProtoKeys, '__proto__')).toBe(true);
+		expect(paidProtoKeys['__proto__']).toBe('paid-proto-secret');
+		const paidGoEnv = buildGoEnvironment(
+			paidInputEnv,
+			paidProtoKeys,
+			protoConfig.requiredKeyEnvVars
+		);
+		expect(Object.getPrototypeOf(paidGoEnv)).toBeNull();
+		expect(Object.prototype.hasOwnProperty.call(paidGoEnv, '__proto__')).toBe(true);
+		expect(paidGoEnv['__proto__']).toBe('paid-proto-secret');
+
+		const sanitizedProto = sanitizeBrowserEnvironment(paidInputEnv, protoConfig.requiredKeyEnvVars);
+		expect(Object.getPrototypeOf(sanitizedProto)).toBeNull();
+		expect(Object.prototype.hasOwnProperty.call(sanitizedProto, '__proto__')).toBe(false);
+		expect(sanitizedProto['__proto__']).toBeUndefined();
+
+		const probeProto = buildPrerequisiteProbeEnvironment(
+			paidInputEnv,
+			protoConfig.requiredKeyEnvVars
+		);
+		expect(Object.getPrototypeOf(probeProto)).toBeNull();
+		expect(Object.prototype.hasOwnProperty.call(probeProto, '__proto__')).toBe(false);
+
+		for (const invalid of [
+			JSON.stringify({
+				player: { credential: 'a' },
+				Player: { credential: 'b' }
+			}),
+			JSON.stringify({
+				player: { credential: 'a', CREDENTIAL: 'b' }
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: { endpoints: {} },
+				MODEL_REGISTRY: { endpoints: {} }
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: {
+					endpoints: {
+						e: { provider: 'openai', model: 'm', api_key_env: 'A', API_KEY_ENV: 'B' }
+					}
+				}
+			}),
+			// Exact duplicate raw JSON keys that JSON.parse would otherwise collapse silently.
+			'{"player":{"credential":"a"},"player":{"credential":"b"}}',
+			'{"player":{"credential":"a","credential":"b"}}',
+			'{"player":{"credential":"a"},"model_registry":{"endpoints":{"e":{"provider":"openai","model":"m","api_key_env":"A","api_key_env":"B"}}}}',
+			'{"player":{"credential":"a"},"model_registry":{"endpoints":{"main":{"provider":"openai","model":"m","api_key_env":"A"},"main":{"provider":"openai","model":"m","api_key_env":"B"}}}}',
+			// Non-ASCII Unicode simple case-folding spellings that Go encoding/json would otherwise match.
+			'{"player":{"credential":"a"},"model_registry":{"endpoint\\u017f":{"e":{"provider":"openai","model":"m","api_key_env":"HIDDEN"}}}}',
+			'{"player":{"credential":"a"},"model_registry":{"endpoints":{"e":{"provider":"openai","model":"m","api_\\u212aey_env":"HIDDEN"}}}}',
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: {
+					endpoints: { e: { provider: 'openai', model: 'm', api_key_env: ' REVIEW_SENTINEL ' } }
+				}
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: {
+					endpoints: { e: { provider: 'openai', model: 'm', api_key_env: '   ' } }
+				}
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: {
+					endpoints: { e: { provider: 'openai', model: 'm', api_key_env: 'BAD=KEY' } }
+				}
+			})
+		]) {
+			expect(() => parseInstanceSurfaceConfig(invalid)).toThrow();
+		}
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('verifies mode-matched Playwright executables with X_OK across partial browser installs', async () => {
+		expect(requiredPlaywrightExecutables('preflight')).toEqual(['chromium-headless-shell']);
+		expect(requiredPlaywrightExecutables('play')).toEqual(['chromium']);
+		expect(requiredPlaywrightExecutables('demo')).toEqual(['chromium']);
+		expect(requiredPlaywrightExecutables('check')).toEqual(['chromium', 'chromium-headless-shell']);
+
+		const tempRoot = await mkdtemp(nodePath.join(tmpdir(), 'semmachina-pw-partial-'));
+		try {
+			const webDir = nodePath.join(tempRoot, 'web');
+			await mkdir(nodePath.join(webDir, 'node_modules'), { recursive: true });
+			const headedBin = nodePath.join(tempRoot, 'chromium-bin');
+			const shellBin = nodePath.join(tempRoot, 'headless-shell-bin');
+
+			const runMode = async (mode: 'preflight' | 'play' | 'check') =>
+				checkSurfacePrerequisites(
+					createHostPrerequisiteProbes({
+						platform: 'darwin',
+						webRoot: webDir,
+						environment: { PATH: '/bin' },
+						requiredKeyEnvVars: ['GEMINI_API_KEY'],
+						mode,
+						execFile: async (file) =>
+							file === 'go' ? { stdout: 'go version go1.26.1 darwin/arm64\n' } : { stdout: 'ok\n' },
+						access,
+						isPortFree: async () => true,
+						resolvePlaywrightExecutable: async (name) =>
+							name === 'chromium' ? headedBin : shellBin
+					})
+				);
+
+			// 1. Headed-only install: preflight fails before services, play passes, check flags missing shell.
+			await writeFile(headedBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+			await chmod(headedBin, 0o755);
+			const headedPreflight = await runMode('preflight');
+			expect(headedPreflight.ok).toBe(false);
+			expect(formatPrerequisiteReport(headedPreflight)).toContain('chromium-headless-shell');
+			expect((await runMode('play')).ok).toBe(true);
+			const headedCheck = await runMode('check');
+			expect(headedCheck.ok).toBe(false);
+			expect(formatPrerequisiteReport(headedCheck)).toContain('chromium-headless-shell');
+
+			// 2. Non-executable headless shell (0o644) fails X_OK check.
+			await writeFile(shellBin, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+			await chmod(shellBin, 0o644);
+			expect((await runMode('preflight')).ok).toBe(false);
+
+			// 3. Full install (both executable 0o755): all modes pass.
+			await chmod(shellBin, 0o755);
+			expect((await runMode('preflight')).ok).toBe(true);
+			expect((await runMode('play')).ok).toBe(true);
+			expect((await runMode('check')).ok).toBe(true);
+
+			// 4. Shell-only install: preflight passes, play fails naming chromium, check fails naming chromium.
+			await rm(headedBin);
+			expect((await runMode('preflight')).ok).toBe(true);
+			const shellPlay = await runMode('play');
+			expect(shellPlay.ok).toBe(false);
+			expect(formatPrerequisiteReport(shellPlay)).toContain('chromium');
+			const shellCheck = await runMode('check');
+			expect(shellCheck.ok).toBe(false);
+			expect(formatPrerequisiteReport(shellCheck)).toContain('chromium');
+
+			// 5. Real runner subprocess fails closed before build/stack when PLAYWRIGHT_BROWSERS_PATH lacks headless shell.
+			// Stub docker/go/npm so the subprocess stays fast and deterministic in unit CI while exercising
+			// the real runner, real playwright-core registry lookup, and real X_OK executable check.
+			const runnerPath = fileURLToPath(
+				new URL('../../../tests/run-bellweather-surface.mjs', import.meta.url)
+			);
+			const emptyCache = nodePath.join(tempRoot, 'empty-pw-cache');
+			const stubBin = nodePath.join(tempRoot, 'bin');
+			await mkdir(emptyCache, { recursive: true });
+			await mkdir(stubBin, { recursive: true });
+			await writeFile(nodePath.join(stubBin, 'docker'), '#!/bin/sh\necho "27.0.0"\n', {
+				mode: 0o755
+			});
+			await writeFile(
+				nodePath.join(stubBin, 'go'),
+				'#!/bin/sh\necho "go version go1.26.1 linux/amd64"\n',
+				{ mode: 0o755 }
+			);
+			await writeFile(nodePath.join(stubBin, 'npm'), '#!/bin/sh\necho "10.0.0"\n', { mode: 0o755 });
+			await Promise.all([
+				chmod(nodePath.join(stubBin, 'docker'), 0o755),
+				chmod(nodePath.join(stubBin, 'go'), 0o755),
+				chmod(nodePath.join(stubBin, 'npm'), 0o755)
+			]);
+			const execAsync = promisify(execFile);
+			let stderr = '';
+			let failed = false;
+			try {
+				await execAsync(process.execPath, [runnerPath, '--preflight'], {
+					cwd: nodePath.dirname(nodePath.dirname(nodePath.dirname(runnerPath))),
+					env: {
+						PATH: `${stubBin}:${nodePath.dirname(process.execPath)}:/usr/bin:/bin`,
+						HOME: tempRoot,
+						PLAYWRIGHT_BROWSERS_PATH: emptyCache
+					},
+					timeout: 10_000
+				});
+			} catch (err) {
+				failed = true;
+				stderr = String((err as { stderr?: string }).stderr ?? '');
+			}
+			expect(failed).toBe(true);
+			expect(stderr).toContain('[ok] docker:');
+			expect(stderr).toContain('[ok] go:');
+			expect(stderr).toContain('[fail] playwright:');
+			expect(stderr).toContain('chromium-headless-shell');
+			expect(stderr).toContain('task frontend:install:browsers');
+			expect(stderr).not.toContain('runner_started');
+		} finally {
+			await rm(tempRoot, { recursive: true, force: true });
+		}
+	}, 15_000);
 
 	it('keeps real discovery out of the default Playwright surface', () => {
 		expect(isDefaultBrowserTest('tests/custom-server.e2e.ts')).toBe(true);
@@ -1578,6 +2107,9 @@ describe('real Bellweather surface runner contracts', () => {
 		for (const snapshot of invalid) {
 			expect(() => parseDiagnosticSnapshot(snapshot, 'turn-1')).toThrow();
 		}
+		// Non-mystery worlds emit explicit null case_phase.
+		const nonMystery = diagnostic('turn-1', { case_phase: null });
+		expect(parseDiagnosticSnapshot(nonMystery, 'turn-1')).toEqual(nonMystery);
 	});
 
 	it('short-circuits terminal assertions when authoritative monitoring rejects', async () => {

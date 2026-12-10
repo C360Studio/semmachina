@@ -35,31 +35,51 @@ process/broker.
 | [`openspec/project.md`](openspec/project.md) | Purpose, product boundary (game repo vs engine asks), conventions |
 | [`CLAUDE.md`](CLAUDE.md) | Working context for AI-assisted development |
 
-## Try the Bellweather creator surface
+## Try the Bellweather player surface
 
-This is a local presenter demo of the actual Go, SvelteKit, NATS `2.15.3`, SemEngine, and GraphQL stack. It
-starts one Bellweather world for one player. The browser opens headed, signs in with a fresh
-ephemeral creator credential, waits for the world and action controls, and then hands control to
-you; it does not submit an action during bootstrap.
+This is a local launcher for the actual Go, SvelteKit, NATS `2.15.3`, SemEngine, and GraphQL stack. It
+starts one Bellweather world for one player by default (and accepts `--world` / `--config` for other
+world packages such as `fixtures/worlds/starter`). The browser opens headed on `/play`, signs in with
+a fresh ephemeral passphrase, waits for the world and action controls, and then hands control to you;
+it does not submit an action during bootstrap.
 
-Prerequisites are Docker, Node/npm, Go, the repository's Playwright browser, and installed project
-dependencies. Copy `.env.example` to the ignored `.env` file and set an authorized
-`GEMINI_API_KEY`.
+Prerequisites are Docker, Go 1.26+, Node/npm, installed web dependencies (`task frontend:install`),
+and the repository's Playwright browser (`task frontend:install:browsers`). To check prerequisites
+without any API key or provider spend:
 
-To verify startup, login, map, and clock without submitting an action or calling a model provider:
+```sh
+task play -- --check
+```
+
+To verify startup, `/play`, login, map, clock, sign-out, and teardown without submitting an action or
+calling a model provider:
 
 ```sh
 task smoke:surface:preflight
 ```
 
-After explicitly authorizing provider spend, start the interactive demo:
+For guided interactive play (no shell exports required): copy `.env.example` to gitignored `.env`,
+restrict its permissions with `chmod 600 .env`, add your provider key (such as `GEMINI_API_KEY`),
+and run:
+
+```sh
+task play
+```
+
+`task play` checks prerequisites up front, guides `.env` setup if credentials are missing, asks for
+explicit per-session `yes` confirmation before any paid turn can execute, opens `/play`, and cleans
+up every local process when you close the browser or press Ctrl-C. To launch a different world
+package, pass `--world` and `--config` (for example
+`task play -- --world fixtures/worlds/starter --config configs/instance.gemini36-flash.example.json`).
+
+For non-interactive operator demos with explicit shell opt-in:
 
 ```sh
 SEMMACHINA_PAID_SMOKE=1 task demo:surface
 ```
 
-Each action you submit may incur Gemini API charges. Close the browser or press Ctrl-C in the
-terminal to stop the demo and clean up its local processes.
+Each action you submit may incur model provider API charges. Close the browser or press Ctrl-C in the
+terminal to stop the session and clean up its local processes.
 
 What this demo contains:
 

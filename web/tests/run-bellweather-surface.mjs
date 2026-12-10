@@ -1,29 +1,40 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { access, readFile, stat } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
-import { fileURLToPath } from 'node:url';
+import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import {
 	buildBrowserTestEnvironment,
 	buildDemoBrowserEnvironment,
 	buildDemoWebServerEnvironment,
 	buildGoEnvironment,
+	buildPreflightProviderKeys,
 	buildWebServerEnvironment,
-	cleanupOwnedProcessGroups,
+	checkSurfacePrerequisites,
 	cleanupDemoCloseSignal,
+	cleanupOwnedProcessGroups,
 	controlledTerminationSignals,
 	coordinateControlledRun,
-	createDemoCreatorCredential,
 	createDemoCloseSignal,
+	createDemoCreatorCredential,
 	createDemoStartupDeadline,
+	createHostPrerequisiteProbes,
 	emitSurfaceCheckpoint,
+	formatMissingCredentialsGuidance,
+	formatPrerequisiteReport,
 	holdDemoPresentation,
-	parseStackManifest,
+	inspectDotEnvPermissions,
 	parseDemoBootstrapDiagnostic,
+	parseInstanceSurfaceConfig,
+	parseStackManifest,
 	parseSurfaceRunnerArguments,
 	publishDemoCloseSignal,
+	requestSpendConsent,
 	requireDemoSecretAbsent,
 	requirePaidRunnerEnvironment,
 	requireProcessGroupSupport,
@@ -34,12 +45,13 @@ import {
 	surfaceServerCommandArguments,
 	tlsProxyCommandArguments,
 	useDetachedProcessGroup,
-	watchOwnedProcess,
 	waitForDiagnosticReadiness,
 	waitForReadiness,
+	watchOwnedProcess,
 	withinDemoStartupDeadline
 } from './bellweather-surface-contract.mjs';
 
+const execFileAsync = promisify(execFile);
 const webRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const repositoryRoot = path.dirname(webRoot);
 
@@ -79,6 +91,56 @@ function findDemoFailure(error) {
 		}
 	}
 	return undefined;
+}
+
+async function isPortFree(port) {
+	return new Promise((resolve) => {
+		const server = net.createServer();
+		server.unref();
+		server.once('error', () => resolve(false));
+		server.listen(port, '127.0.0.1', () => {
+			server.close(() => resolve(true));
+		});
+	});
+}
+
+/** @param {'chromium' | 'chromium-headless-shell'} browserName */
+async function resolvePlaywrightExecutable(browserName) {
+	try {
+		const coreBundle = await import('playwright-core/lib/coreBundle');
+		const registry = (coreBundle.default ?? coreBundle).registry?.registry;
+		const executable = registry?.findExecutable(browserName)?.executablePath('javascript');
+		return typeof executable === 'string' && executable.trim() !== '' ? executable : null;
+	} catch {
+		return null;
+	}
+}
+
+async function runHostPrerequisiteChecks(mode, requiredKeyEnvVars) {
+	return checkSurfacePrerequisites(
+		createHostPrerequisiteProbes({
+			platform: process.platform,
+			webRoot,
+			environment: process.env,
+			requiredKeyEnvVars,
+			mode,
+			execFile: execFileAsync,
+			access,
+			isPortFree,
+			resolvePlaywrightExecutable
+		})
+	);
+}
+
+async function promptLine(question) {
+	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+	try {
+		return await new Promise((resolve) => {
+			rl.question(question, (answer) => resolve(answer));
+		});
+	} finally {
+		rl.close();
+	}
 }
 
 async function readyManifest(stack) {
@@ -134,21 +196,83 @@ function probeStatus(url, expectedStatus) {
 
 async function main() {
 	const selection = parseSurfaceRunnerArguments(process.argv.slice(2));
+	const checkOnly = selection.mode === 'check';
 	const preflight = selection.mode === 'preflight';
-	const demo = selection.mode === 'demo';
+	const guidedPlay = selection.mode === 'play';
+	const demo = selection.mode === 'demo' || guidedPlay;
 	const demoAutoCloseProof = demo && process.env.SEMMACHINA_DEMO_AUTO_CLOSE_PROOF === '1';
 	const interruptProof = preflight && selection.interruptProof;
-	const geminiKey = preflight
-		? 'preflight-no-provider-key'
-		: requirePaidRunnerEnvironment(process.env);
+
+	const resolvedConfigPath = path.resolve(repositoryRoot, selection.configPath);
+	const instanceConfig = parseInstanceSurfaceConfig(await readFile(resolvedConfigPath, 'utf8'));
+	const { playerBearer, requiredKeyEnvVars, modelDescriptions } = instanceConfig;
+
+	if (checkOnly || guidedPlay || preflight) {
+		const report = await runHostPrerequisiteChecks(selection.mode, requiredKeyEnvVars);
+		if (!report.ok) {
+			process.stderr.write(`${formatPrerequisiteReport(report)}\n`);
+			throw new Error('surface prerequisites check failed');
+		}
+		if (checkOnly) {
+			process.stdout.write(`${formatPrerequisiteReport(report)}\n`);
+			return;
+		}
+	}
+
+	let providerKeys;
+	if (preflight) {
+		providerKeys = buildPreflightProviderKeys(requiredKeyEnvVars);
+	} else if (guidedPlay) {
+		const dotEnvPath = path.join(repositoryRoot, '.env');
+		let dotEnvExists = false;
+		try {
+			const info = await stat(dotEnvPath);
+			dotEnvExists = true;
+			const warning = inspectDotEnvPermissions(info.mode);
+			if (warning !== null) process.stderr.write(`${warning}\n`);
+		} catch {
+			// .env is optional until credentials are configured.
+		}
+		const missingKeys = requiredKeyEnvVars.filter((keyName) => {
+			const value = Object.prototype.hasOwnProperty.call(process.env, keyName)
+				? process.env[keyName]
+				: undefined;
+			return typeof value !== 'string' || value.trim() === '';
+		});
+		if (missingKeys.length > 0) {
+			process.stderr.write(`${formatMissingCredentialsGuidance(missingKeys, { dotEnvExists })}\n`);
+			throw new Error('missing required provider credentials');
+		}
+		providerKeys = requirePaidRunnerEnvironment(process.env, requiredKeyEnvVars, {
+			requireOptIn: false
+		});
+		await requestSpendConsent({
+			worldPath: selection.worldPath,
+			configPath: selection.configPath,
+			modelDescriptions,
+			requiredKeyEnvVars,
+			isInteractive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+			prompt: promptLine
+		});
+	} else {
+		providerKeys = requirePaidRunnerEnvironment(process.env, requiredKeyEnvVars, {
+			requireOptIn: true
+		});
+	}
+
 	const demoCredential = demo ? createDemoCreatorCredential() : undefined;
 	const demoStartupDeadline = demo ? createDemoStartupDeadline() : undefined;
 	requireProcessGroupSupport();
-	const cleanEnvironment = sanitizeBrowserEnvironment(process.env);
+	const cleanEnvironment = sanitizeBrowserEnvironment(process.env, requiredKeyEnvVars);
 	delete process.env.GEMINI_API_KEY;
+	for (const keyName of requiredKeyEnvVars) delete process.env[keyName];
 	delete process.env.SEMMACHINA_PAID_SMOKE;
 	delete process.env.SEMMACHINA_DEMO_AUTO_CLOSE_PROOF;
 	delete process.env.REAL_SURFACE_DEMO_CLOSE_SIGNAL_PATH;
+	const stackArgs = stackCommandArguments({
+		configPath: selection.configPath,
+		worldPath: selection.worldPath
+	});
 	const demoCloseSignal = demoAutoCloseProof ? await createDemoCloseSignal() : undefined;
 	const demoStage = (stage, supervised) => {
 		const watched = superviseOwnedStage(stage, supervised);
@@ -187,9 +311,9 @@ async function main() {
 					const stack = watchOwnedProcess(
 						'stack',
 						'Bellweather stack',
-						spawn('go', stackCommandArguments(), {
+						spawn('go', stackArgs, {
 							cwd: repositoryRoot,
-							env: buildGoEnvironment(cleanEnvironment, geminiKey),
+							env: buildGoEnvironment(cleanEnvironment, providerKeys, requiredKeyEnvVars),
 							stdio: ['ignore', 'pipe', 'inherit'],
 							detached
 						})
@@ -209,12 +333,13 @@ async function main() {
 								'surface controller',
 								spawn(process.execPath, surfaceServerCommandArguments(), {
 									cwd: webRoot,
-									env: {
-										...cleanEnvironment,
-										...(demo
-											? buildDemoWebServerEnvironment(manifest, demoCredential)
-											: buildWebServerEnvironment(manifest))
-									},
+									env: Object.assign(
+										Object.create(null),
+										cleanEnvironment,
+										demo
+											? buildDemoWebServerEnvironment(manifest, demoCredential, playerBearer)
+											: buildWebServerEnvironment(manifest, playerBearer)
+									),
 									stdio: 'inherit',
 									detached
 								})
@@ -256,7 +381,7 @@ async function main() {
 					if (demo) {
 						const demoArguments = [playwrightCLI, 'test', '--config', 'playwright.demo.config.ts'];
 						requireDemoSecretAbsent(demoCredential, [
-							...stackCommandArguments(),
+							...stackArgs,
 							...surfaceServerCommandArguments(),
 							...tlsProxyCommandArguments(),
 							...demoArguments
@@ -266,13 +391,14 @@ async function main() {
 							'demo browser',
 							spawn(process.execPath, demoArguments, {
 								cwd: webRoot,
-								env: {
-									...cleanEnvironment,
-									...buildDemoBrowserEnvironment(manifest, demoCredential),
-									...(demoCloseSignal === undefined
+								env: Object.assign(
+									Object.create(null),
+									cleanEnvironment,
+									buildDemoBrowserEnvironment(manifest, demoCredential),
+									demoCloseSignal === undefined
 										? {}
-										: { REAL_SURFACE_DEMO_CLOSE_SIGNAL_PATH: demoCloseSignal.path })
-								},
+										: { REAL_SURFACE_DEMO_CLOSE_SIGNAL_PATH: demoCloseSignal.path }
+								),
 								stdio: ['ignore', 'pipe', 'ignore'],
 								detached
 							})
@@ -299,12 +425,13 @@ async function main() {
 							[playwrightCLI, 'test', '--config', 'playwright.real.config.ts'],
 							{
 								cwd: webRoot,
-								env: {
-									...cleanEnvironment,
-									...buildBrowserTestEnvironment(manifest),
-									...(preflight ? { REAL_SURFACE_PREFLIGHT: '1' } : {}),
-									...(interruptProof ? { REAL_SURFACE_INTERRUPT_PROOF: '1' } : {})
-								},
+								env: Object.assign(
+									Object.create(null),
+									cleanEnvironment,
+									buildBrowserTestEnvironment(manifest),
+									preflight ? { REAL_SURFACE_PREFLIGHT: '1' } : {},
+									interruptProof ? { REAL_SURFACE_INTERRUPT_PROOF: '1' } : {}
+								),
 								stdio: 'inherit',
 								detached
 							}

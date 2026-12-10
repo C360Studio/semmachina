@@ -405,7 +405,7 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		await page.getByRole('button', { name: 'Sign out' }).click();
 		const settledLogout = await logoutResponse;
 		expect(settledLogout.status()).toBe(204);
-		expect(settledLogout.headers()['set-cookie']).toBeUndefined();
+		expect(await settledLogout.headerValue('set-cookie')).toBeNull();
 		await expect.poll(() => closedSockets.length).toBeGreaterThanOrEqual(1);
 
 		await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
@@ -495,7 +495,7 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		await page.getByRole('button', { name: 'Sign out' }).click();
 		const settledLogout = await logoutResponse;
 		expect(settledLogout.status()).toBe(204);
-		expect(settledLogout.headers()['set-cookie']).toBeUndefined();
+		expect(await settledLogout.headerValue('set-cookie')).toBeNull();
 		await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
 
 		const afterLogout = await request.get(`${baseURL}/api/world`, {
