@@ -577,4 +577,85 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		}
 		assertBrowserBoundary();
 	});
+
+	test('7.6 cross-tab delayed logout on /play does not expire a concurrent login on /creator', async ({
+		context,
+		page,
+		request
+	}) => {
+		await resetFixture(request);
+		const assertPage1Boundary = auditBrowserBoundary(page);
+		await enterWorld(page, '/');
+		const retainedSessionACookie = await retainedSessionCookie(page);
+
+		const page2 = await context.newPage();
+		const assertPage2Boundary = auditBrowserBoundary(page2);
+		let signalLogoutHeld!: () => void;
+		const logoutHeld = new Promise<void>((resolve) => {
+			signalLogoutHeld = resolve;
+		});
+		let releaseLogout!: () => void;
+		const allowLogoutDelivery = new Promise<void>((resolve) => {
+			releaseLogout = resolve;
+		});
+		let page2LoginRequests = 0;
+		page2.on('request', (intercepted) => {
+			if (new URL(intercepted.url()).pathname === '/api/auth/login') {
+				page2LoginRequests += 1;
+			}
+		});
+
+		await page.route('**/api/auth/logout', async (route) => {
+			const upstreamResponse = await route.fetch();
+			expect(upstreamResponse.status()).toBe(204);
+			signalLogoutHeld();
+			await allowLogoutDelivery;
+			await route.fulfill({ response: upstreamResponse });
+		});
+
+		try {
+			await page2.goto(`${browserURL}/creator`);
+			await expect(page2.getByRole('form', { name: 'World sign-in' })).toBeVisible();
+
+			// Sign out in Tab 1 (/play) and hold its real 204 Set-Cookie: Max-Age=0 response.
+			await page.getByRole('button', { name: 'Sign out' }).click();
+			await logoutHeld;
+			await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
+
+			// Sign in from Tab 2 (/creator) while Tab 1's logout is still in flight.
+			await page2.getByLabel('World passphrase').fill(credential);
+			const page2Login = page2.waitForResponse((response) =>
+				response.url().endsWith('/api/auth/login')
+			);
+			const page2World = page2.waitForResponse((response) => response.url().endsWith('/api/world'));
+			await page2.getByRole('button', { name: 'Enter world' }).click();
+			await expect(page2.getByRole('button', { name: 'Enter world' })).toBeDisabled();
+			await page2.waitForTimeout(100);
+			expect(page2LoginRequests).toBe(0);
+
+			// Release Tab 1's 204; Tab 2's login then sets Session B's cookie and
+			// Tab 2's own /api/world load succeeds with 200.
+			releaseLogout();
+			expect((await page2Login).status()).toBe(200);
+			expect((await page2World).status()).toBe(200);
+			await expect(page2.getByRole('region', { name: 'World topology' })).toBeVisible();
+			await expect(page2.getByText('Clock not configured.', { exact: true })).toBeVisible();
+			await expect(page2.getByRole('textbox', { name: 'What do you do?' })).toBeEnabled();
+			await expect(page2.getByRole('group', { name: 'Presentation' })).toBeVisible();
+
+			// Confirm Session A's cookie is revoked on the server while Session B is distinct.
+			const sessionAWorld = await request.get(`${baseURL}/api/world`, {
+				headers: { ...proxyHeaders, cookie: retainedSessionACookie }
+			});
+			expect(sessionAWorld.status()).toBe(401);
+			expect(await retainedSessionCookie(page2)).not.toBe(retainedSessionACookie);
+
+			assertPage1Boundary();
+			assertPage2Boundary();
+		} finally {
+			releaseLogout();
+			await page.unroute('**/api/auth/logout');
+			await page2.close();
+		}
+	});
 });

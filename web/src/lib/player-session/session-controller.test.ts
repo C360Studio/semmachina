@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { SessionState } from './session-machine';
-import { createSessionController } from './session-controller';
+import {
+	createInMemoryLockManager,
+	createSessionController,
+	type LockManagerLike
+} from './session-controller';
 import type { WebSocketLike } from './player-socket';
 
 const response = (status: number, body: unknown) =>
@@ -9,11 +13,19 @@ const response = (status: number, body: unknown) =>
 const PREAUTH_CSRF = 'p'.repeat(43);
 const SESSION_CSRF = 's'.repeat(43);
 
-function setup(fetchImpl: typeof fetch) {
+function setup(
+	fetchImpl: typeof fetch,
+	options?: {
+		readonly origin?: string;
+		readonly locks?: LockManagerLike;
+		readonly useDefaultLocks?: boolean;
+	}
+) {
 	const sockets: WebSocketLike[] = [];
 	const controller = createSessionController({
-		origin: 'https://play.example.test/path?q=1',
+		origin: options?.origin ?? 'https://play.example.test/path?q=1',
 		fetch: fetchImpl,
+		...(options?.useDefaultLocks ? {} : { locks: options?.locks ?? createInMemoryLockManager() }),
 		createWebSocket: () => {
 			const socket = {
 				readyState: 0,
@@ -391,7 +403,7 @@ describe('session controller', () => {
 	});
 
 	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
-	it('waits for all queued logouts and any logout enqueued during preauth before posting /api/auth/login', async () => {
+	it('waits for all queued logouts before login and serializes a logout enqueued during preauth after login completes', async () => {
 		const SECOND_SESSION_CSRF = 'v'.repeat(43);
 		const logoutResolvers: Array<(value: Response) => void> = [];
 		let resolveSecondPreauth!: (value: Response) => void;
@@ -429,7 +441,7 @@ describe('session controller', () => {
 		controller.dispatch({ type: 'AuthenticateRequested', credential: 'first' });
 		await vi.waitFor(() => expect(controller.getState().tag).toBe('connecting'));
 
-		// Stale Authenticated queues two concurrent Logout effects and returns to signed_out.
+		// Stale Authenticated queues two concurrent shared Logout locks and returns to signed_out.
 		controller.dispatch({
 			type: 'Authenticated',
 			authenticationGeneration: 0,
@@ -442,29 +454,25 @@ describe('session controller', () => {
 		await Promise.resolve();
 		expect(preauthCalls).toBe(1);
 
-		// Resolving only the first logout keeps the second login waiting.
+		// Resolving only the first shared logout keeps the exclusive login waiting.
 		logoutResolvers[0](new Response(null, { status: 401 }));
 		await Promise.resolve();
 		await Promise.resolve();
 		expect(preauthCalls).toBe(1);
 
-		// Resolving the second logout allows preauth to start.
+		// Resolving the second shared logout grants the exclusive lock to preauth+login.
 		logoutResolvers[1](new Response(null, { status: 204 }));
 		await vi.waitFor(() => expect(preauthCalls).toBe(2));
 
-		// A third logout triggered while preauth is in flight must also settle before /api/auth/login.
+		// A third logout enqueued while preauth holds the exclusive lock must queue
+		// behind login so login completes atomically before logout:3 fires.
 		controller.dispatch({
 			type: 'Authenticated',
 			authenticationGeneration: 0,
 			sessionCsrf: 'late-stale-csrf'
 		});
-		expect(logoutResolvers).toHaveLength(3);
+		expect(logoutResolvers).toHaveLength(2);
 		resolveSecondPreauth(response(200, { csrf: PREAUTH_CSRF }));
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(loginCalls).toBe(1);
-
-		logoutResolvers[2](new Response(null, { status: 204 }));
 		await vi.waitFor(() =>
 			expect(controller.getState()).toMatchObject({
 				tag: 'connecting',
@@ -472,6 +480,9 @@ describe('session controller', () => {
 				sessionCsrf: SECOND_SESSION_CSRF
 			})
 		);
+		await vi.waitFor(() => expect(logoutResolvers).toHaveLength(3));
+		logoutResolvers[2](new Response(null, { status: 401 }));
+		await Promise.resolve();
 		expect(sequence).toEqual([
 			'preauth:1',
 			'login:1',
@@ -480,9 +491,9 @@ describe('session controller', () => {
 			'logout:1:settled',
 			'logout:2:settled',
 			'preauth:2',
+			'login:2',
 			'logout:3:start',
-			'logout:3:settled',
-			'login:2'
+			'logout:3:settled'
 		]);
 	});
 
@@ -541,5 +552,183 @@ describe('session controller', () => {
 		await Promise.resolve();
 		expect(calls).toEqual(['/api/auth/preauth', '/api/auth/login', '/api/auth/logout']);
 		expect(second.controller.getState()).toMatchObject({ tag: 'signed_out' });
+	});
+
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
+	it('orders Controller B login after Controller A delayed logout across two separate controllers on the same origin', async () => {
+		const SECOND_SESSION_CSRF = 'w'.repeat(43);
+		const sharedOrigin = 'https://cross-tab-default.example.test';
+		let resolveLogoutA!: (value: Response) => void;
+		const sequence: string[] = [];
+
+		const fetchA = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) {
+				sequence.push('A:preauth');
+				return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			}
+			if (url.endsWith('/login')) {
+				sequence.push('A:login');
+				return Promise.resolve(response(200, { csrf: SESSION_CSRF }));
+			}
+			sequence.push('A:logout:start');
+			return new Promise<Response>((resolve) => {
+				resolveLogoutA = (value) => {
+					sequence.push('A:logout:settled');
+					resolve(value);
+				};
+			});
+		});
+
+		const fetchB = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) {
+				sequence.push('B:preauth');
+				return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			}
+			sequence.push('B:login');
+			return Promise.resolve(response(200, { csrf: SECOND_SESSION_CSRF }));
+		});
+
+		// Omit locks so both controllers exercise the default origin-wide lock resolution.
+		const tabA = setup(fetchA as unknown as typeof fetch, {
+			origin: `${sharedOrigin}/play`,
+			useDefaultLocks: true
+		});
+		const tabB = setup(fetchB as unknown as typeof fetch, {
+			origin: `${sharedOrigin}/creator`,
+			useDefaultLocks: true
+		});
+
+		tabA.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret-a' });
+		await vi.waitFor(() => expect(tabA.controller.getState().tag).toBe('connecting'));
+
+		tabA.controller.dispatch({ type: 'LogoutRequested' });
+		expect(tabA.controller.getState().tag).toBe('signed_out');
+
+		tabB.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret-b' });
+		expect(tabB.controller.getState().tag).toBe('authenticating');
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(sequence).toEqual(['A:preauth', 'A:login', 'A:logout:start']);
+
+		resolveLogoutA(new Response(null, { status: 204 }));
+		await vi.waitFor(() =>
+			expect(tabB.controller.getState()).toMatchObject({
+				tag: 'connecting',
+				authenticationGeneration: 1,
+				sessionCsrf: SECOND_SESSION_CSRF
+			})
+		);
+		expect(sequence).toEqual([
+			'A:preauth',
+			'A:login',
+			'A:logout:start',
+			'A:logout:settled',
+			'B:preauth',
+			'B:login'
+		]);
+	});
+
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
+	it('handles failed logout on Controller A and destroy/cancel on Controller B across shared origin locks', async () => {
+		const SECOND_SESSION_CSRF = 'x'.repeat(43);
+		const sharedLocks = createInMemoryLockManager();
+		let rejectLogoutA!: (reason: Error) => void;
+		const sequence: string[] = [];
+
+		const fetchA = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			if (url.endsWith('/login')) return Promise.resolve(response(200, { csrf: SESSION_CSRF }));
+			sequence.push('A:logout:start');
+			return new Promise<Response>((_resolve, reject) => {
+				rejectLogoutA = (error) => {
+					sequence.push('A:logout:failed');
+					reject(error);
+				};
+			});
+		});
+
+		const fetchB = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) {
+				sequence.push('B:preauth');
+				return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			}
+			sequence.push('B:login');
+			return Promise.resolve(response(200, { csrf: SECOND_SESSION_CSRF }));
+		});
+
+		const tabA = setup(fetchA as unknown as typeof fetch, { locks: sharedLocks });
+		const tabB = setup(fetchB as unknown as typeof fetch, { locks: sharedLocks });
+		const tabC = setup(fetchB as unknown as typeof fetch, { locks: sharedLocks });
+
+		tabA.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret-a' });
+		await vi.waitFor(() => expect(tabA.controller.getState().tag).toBe('connecting'));
+		tabA.controller.dispatch({ type: 'LogoutRequested' });
+
+		// Controller B queues behind Controller A's logout, then is destroyed before logout settles.
+		tabB.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret-b' });
+		tabB.controller.destroy();
+
+		// Controller C queues behind Controller A's logout and stays active.
+		tabC.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret-c' });
+		await Promise.resolve();
+		expect(sequence).toEqual(['A:logout:start']);
+
+		rejectLogoutA(new Error('network_lost'));
+		await vi.waitFor(() =>
+			expect(tabC.controller.getState()).toMatchObject({
+				tag: 'connecting',
+				sessionCsrf: SECOND_SESSION_CSRF
+			})
+		);
+		expect(sequence).toEqual(['A:logout:start', 'A:logout:failed', 'B:preauth', 'B:login']);
+		expect(tabB.controller.getState().tag).toBe('authenticating');
+	});
+
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
+	it('requests the Web Locks API with exact shared/exclusive modes and never calls locks.request for a pre-aborted signal', async () => {
+		const recorded: Array<{ name: string; mode: string; hasSignal: boolean }> = [];
+		const backing = createInMemoryLockManager();
+		const spyLocks: LockManagerLike = {
+			request(name, options, callback) {
+				recorded.push({ name, mode: options.mode, hasSignal: options.signal !== undefined });
+				return backing.request(name, options, callback);
+			}
+		};
+		const fetchMock = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			if (url.endsWith('/login')) return Promise.resolve(response(200, { csrf: SESSION_CSRF }));
+			return Promise.resolve(new Response(null, { status: 204 }));
+		});
+		const { controller } = setup(fetchMock as unknown as typeof fetch, { locks: spyLocks });
+
+		controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret' });
+		await vi.waitFor(() => expect(controller.getState().tag).toBe('connecting'));
+		controller.dispatch({ type: 'LogoutRequested' });
+		await vi.waitFor(() => expect(recorded).toHaveLength(2));
+
+		expect(recorded).toEqual([
+			{ name: 'semmachina:session-cookie', mode: 'exclusive', hasSignal: true },
+			{ name: 'semmachina:session-cookie', mode: 'shared', hasSignal: false }
+		]);
+
+		// Pre-aborted signal passed directly to createInMemoryLockManager rejects immediately without running callback.
+		const aborted = new AbortController();
+		aborted.abort();
+		let ran = false;
+		await expect(
+			backing.request(
+				'semmachina:session-cookie',
+				{ mode: 'exclusive', signal: aborted.signal },
+				async () => {
+					ran = true;
+				}
+			)
+		).rejects.toMatchObject({ name: 'AbortError' });
+		expect(ran).toBe(false);
 	});
 });

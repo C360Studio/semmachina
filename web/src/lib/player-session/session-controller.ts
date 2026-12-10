@@ -14,10 +14,136 @@ export interface SessionController {
 	destroy(): void;
 }
 
+export type SessionCookieLockMode = 'shared' | 'exclusive';
+
+export interface LockManagerLike {
+	request<T>(
+		name: string,
+		options: { readonly mode: SessionCookieLockMode; readonly signal?: AbortSignal },
+		callback: () => Promise<T>
+	): Promise<T>;
+}
+
 export interface SessionControllerDependencies {
 	readonly fetch: typeof fetch;
 	readonly origin: string;
 	readonly createWebSocket: PlayerSocketDependencies['createWebSocket'];
+	readonly locks?: LockManagerLike;
+}
+
+const SESSION_COOKIE_LOCK_NAME = 'semmachina:session-cookie';
+
+function abortError(): Error {
+	const error = new Error('aborted');
+	error.name = 'AbortError';
+	return error;
+}
+
+interface PendingLockRequest {
+	readonly mode: SessionCookieLockMode;
+	readonly grant: () => void;
+	readonly cleanup: () => void;
+}
+
+export function createInMemoryLockManager(): LockManagerLike {
+	const queues = new Map<
+		string,
+		{ activeMode: SessionCookieLockMode | null; activeCount: number; queue: PendingLockRequest[] }
+	>();
+
+	const stateFor = (name: string) => {
+		let state = queues.get(name);
+		if (state === undefined) {
+			state = { activeMode: null, activeCount: 0, queue: [] };
+			queues.set(name, state);
+		}
+		return state;
+	};
+
+	const drain = (name: string): void => {
+		const state = queues.get(name);
+		if (state === undefined) return;
+		while (state.queue.length > 0) {
+			const head = state.queue[0];
+			if (state.activeMode === null) {
+				state.activeMode = head.mode;
+				state.activeCount = 1;
+				state.queue.shift();
+				head.cleanup();
+				head.grant();
+				if (state.activeMode === 'exclusive') return;
+			} else if (state.activeMode === 'shared' && head.mode === 'shared') {
+				state.activeCount += 1;
+				state.queue.shift();
+				head.cleanup();
+				head.grant();
+			} else {
+				return;
+			}
+		}
+		if (state.activeCount === 0 && state.queue.length === 0) {
+			queues.delete(name);
+		}
+	};
+
+	return {
+		async request<T>(
+			name: string,
+			options: { readonly mode: SessionCookieLockMode; readonly signal?: AbortSignal },
+			callback: () => Promise<T>
+		): Promise<T> {
+			if (options.signal?.aborted) throw abortError();
+			const state = stateFor(name);
+			const canGrantImmediately =
+				state.queue.length === 0 &&
+				(state.activeMode === null || (state.activeMode === 'shared' && options.mode === 'shared'));
+			if (canGrantImmediately) {
+				state.activeMode = options.mode;
+				state.activeCount += 1;
+			} else {
+				await new Promise<void>((resolve, reject) => {
+					const onAbort = () => {
+						const index = state.queue.indexOf(entry);
+						if (index !== -1) state.queue.splice(index, 1);
+						cleanup();
+						drain(name);
+						reject(abortError());
+					};
+					const cleanup = () => {
+						options.signal?.removeEventListener('abort', onAbort);
+					};
+					const entry: PendingLockRequest = { mode: options.mode, grant: resolve, cleanup };
+					state.queue.push(entry);
+					options.signal?.addEventListener('abort', onAbort, { once: true });
+				});
+			}
+			try {
+				return await callback();
+			} finally {
+				state.activeCount -= 1;
+				if (state.activeCount === 0) {
+					state.activeMode = null;
+					drain(name);
+				}
+			}
+		}
+	};
+}
+
+const fallbackLocksByOrigin = new Map<string, LockManagerLike>();
+
+function resolveCookieLocks(origin: string, injected?: LockManagerLike): LockManagerLike {
+	if (injected !== undefined) return injected;
+	const nativeLocks = globalThis.navigator?.locks;
+	if (nativeLocks !== undefined && typeof nativeLocks.request === 'function') {
+		return nativeLocks as unknown as LockManagerLike;
+	}
+	let fallback = fallbackLocksByOrigin.get(origin);
+	if (fallback === undefined) {
+		fallback = createInMemoryLockManager();
+		fallbackLocksByOrigin.set(origin, fallback);
+	}
+	return fallback;
 }
 
 const authenticationRefused = (authenticationGeneration: number): SessionEvent => ({
@@ -60,33 +186,22 @@ export function createSessionController(
 	const queuedEvents: SessionEvent[] = [];
 	const subscribers = new Set<(state: SessionState) => void>();
 	const authentications = new Map<number, AbortController>();
-	const pendingLogouts = new Set<Promise<void>>();
 	const base = new URL(dependencies.origin);
 	const endpoint = (path: string) => new URL(path, base.origin).toString();
+	const cookieLocks = resolveCookieLocks(base.origin, dependencies.locks);
 
-	const abortError = (): Error => {
-		const error = new Error('aborted');
-		error.name = 'AbortError';
-		return error;
-	};
-
-	const waitForPendingLogouts = async (signal: AbortSignal): Promise<void> => {
-		while (pendingLogouts.size > 0) {
-			if (destroyed || signal.aborted) throw abortError();
-			const snapshot = [...pendingLogouts];
-			await new Promise<void>((resolve, reject) => {
-				const onAbort = () => {
-					signal.removeEventListener('abort', onAbort);
-					reject(abortError());
-				};
-				signal.addEventListener('abort', onAbort, { once: true });
-				void Promise.all(snapshot).then(() => {
-					signal.removeEventListener('abort', onAbort);
-					resolve();
-				});
-			});
+	const withCookieLock = <T>(
+		mode: SessionCookieLockMode,
+		callback: () => Promise<T>,
+		signal?: AbortSignal
+	): Promise<T> => {
+		if (signal?.aborted) return Promise.reject(abortError());
+		const options = signal === undefined ? { mode } : { mode, signal };
+		try {
+			return cookieLocks.request(SESSION_COOKIE_LOCK_NAME, options, callback);
+		} catch (error) {
+			return Promise.reject(error);
 		}
-		if (destroyed || signal.aborted) throw abortError();
 	};
 
 	const dispatch = (event: SessionEvent): void => {
@@ -121,46 +236,7 @@ export function createSessionController(
 		emit: dispatch
 	});
 
-	const authenticate = async (
-		authenticationGeneration: number,
-		credential: string,
-		controller: AbortController
-	) => {
-		const common: RequestInit = {
-			method: 'POST',
-			credentials: 'same-origin',
-			cache: 'no-store',
-			redirect: 'error',
-			signal: controller.signal
-		};
-		try {
-			if (pendingLogouts.size > 0) await waitForPendingLogouts(controller.signal);
-			const preauth = await exactCsrf(
-				await dependencies.fetch(endpoint('/api/auth/preauth'), common)
-			);
-			if (pendingLogouts.size > 0) await waitForPendingLogouts(controller.signal);
-			const sessionCsrf = await exactCsrf(
-				await dependencies.fetch(endpoint('/api/auth/login'), {
-					...common,
-					headers: { 'content-type': 'application/json' },
-					body: JSON.stringify({ credential, csrf: preauth })
-				})
-			);
-			if (destroyed) {
-				await trackLogout(sessionCsrf);
-				return;
-			}
-			dispatch({ type: 'Authenticated', authenticationGeneration, sessionCsrf });
-		} catch (error) {
-			if (!isAbort(error)) dispatch(authenticationRefused(authenticationGeneration));
-		} finally {
-			if (authentications.get(authenticationGeneration) === controller) {
-				authentications.delete(authenticationGeneration);
-			}
-		}
-	};
-
-	const logout = async (sessionCsrf: string) => {
+	const sendLogout = async (sessionCsrf: string): Promise<void> => {
 		try {
 			await dependencies.fetch(endpoint('/api/auth/logout'), {
 				method: 'POST',
@@ -174,12 +250,58 @@ export function createSessionController(
 		}
 	};
 
-	const trackLogout = (sessionCsrf: string): Promise<void> => {
-		const task = logout(sessionCsrf).finally(() => {
-			pendingLogouts.delete(task);
-		});
-		pendingLogouts.add(task);
-		return task;
+	const logout = async (sessionCsrf: string): Promise<void> => {
+		try {
+			await withCookieLock('shared', () => sendLogout(sessionCsrf));
+		} catch {
+			// Logout is best-effort and intentionally has no result event.
+		}
+	};
+
+	const authenticate = async (
+		authenticationGeneration: number,
+		credential: string,
+		controller: AbortController
+	) => {
+		const common: RequestInit = {
+			method: 'POST',
+			credentials: 'same-origin',
+			cache: 'no-store',
+			redirect: 'error',
+			signal: controller.signal
+		};
+		try {
+			const sessionCsrf = await withCookieLock(
+				'exclusive',
+				async () => {
+					if (destroyed || controller.signal.aborted) throw abortError();
+					const preauth = await exactCsrf(
+						await dependencies.fetch(endpoint('/api/auth/preauth'), common)
+					);
+					const csrf = await exactCsrf(
+						await dependencies.fetch(endpoint('/api/auth/login'), {
+							...common,
+							headers: { 'content-type': 'application/json' },
+							body: JSON.stringify({ credential, csrf: preauth })
+						})
+					);
+					if (destroyed) {
+						await sendLogout(csrf);
+						return undefined;
+					}
+					return csrf;
+				},
+				controller.signal
+			);
+			if (sessionCsrf === undefined || destroyed) return;
+			dispatch({ type: 'Authenticated', authenticationGeneration, sessionCsrf });
+		} catch (error) {
+			if (!isAbort(error)) dispatch(authenticationRefused(authenticationGeneration));
+		} finally {
+			if (authentications.get(authenticationGeneration) === controller) {
+				authentications.delete(authenticationGeneration);
+			}
+		}
 	};
 
 	function execute(effect: SessionEffect): void {
@@ -201,7 +323,7 @@ export function createSessionController(
 					playerSocket.close(effect.connectionGeneration);
 					return;
 				case 'Logout':
-					void trackLogout(effect.sessionCsrf);
+					void logout(effect.sessionCsrf);
 					return;
 				case 'SendSubmit':
 				case 'SendRetrieveLatest':
