@@ -1246,6 +1246,13 @@ func TestRunner_AlternateRoleReusingDurableCompanionTaskIDTerminatesAfterRestart
 
 // spec: companion-support / Companion initiative is capped and idempotent
 func TestDispatchKVKey_BijectiveAndSafeForAllTaskIDs(t *testing.T) {
+	longPlain := strings.Repeat("abcd", 2000)
+	longSlash := strings.Repeat("abc/", 2000)
+	longNonKV := strings.Repeat("a:b ", 2000)
+	longPlainSum := sha256.Sum256([]byte(longPlain))
+	literalMatchingSha := hashedDispatchKeyPrefix + hex.EncodeToString(longPlainSum[:])
+	literalLongSha := hashedDispatchKeyPrefix + strings.Repeat("f", 200)
+
 	ids := []string{
 		"companion-turn-1",
 		"companion/turn-1/resume/1",
@@ -1262,31 +1269,49 @@ func TestDispatchKVKey_BijectiveAndSafeForAllTaskIDs(t *testing.T) {
 		"wild*card>key",
 		"enc_bmFycmF0b3I6cm91bmQy", // literal matching encoded form of "narrator:round2"
 		"blob_abcd_0",              // literal matching blob chunk prefix
+		"sha_short",                // literal matching sha prefix
+		literalMatchingSha,         // literal matching hashed form of longPlain
+		literalLongSha,             // long literal matching sha prefix
+		longPlain,                  // 8,000-byte plain key
+		longSlash,                  // 8,000-byte slash key
+		longNonKV,                  // 8,000-byte non-KV-alphabet key
 	}
 	seen := make(map[string]string, len(ids))
 	for _, id := range ids {
 		kvKey, err := dispatchKVKey(id)
 		if err != nil {
-			t.Fatalf("dispatchKVKey(%q): %v", id, err)
+			t.Fatalf("dispatchKVKey(%q): %v", clip(id, 40), err)
+		}
+		if len(kvKey) > maxDispatchKVKeyBytes {
+			t.Fatalf("dispatchKVKey(%q) length = %d, exceeds bound %d", clip(id, 40), len(kvKey), maxDispatchKVKeyBytes)
 		}
 		if prev, dup := seen[kvKey]; dup {
-			t.Fatalf("dispatchKVKey collision: %q and %q both mapped to %q", prev, id, kvKey)
+			t.Fatalf("dispatchKVKey collision: %q and %q both mapped to %q", clip(prev, 40), clip(id, 40), kvKey)
 		}
 		seen[kvKey] = id
 		if kvKey == "" || kvKey[0] == '.' || kvKey[len(kvKey)-1] == '.' || strings.Contains(kvKey, "..") {
-			t.Fatalf("dispatchKVKey(%q) = %q violates NATS KV dot rules", id, kvKey)
+			t.Fatalf("dispatchKVKey(%q) = %q violates NATS KV dot rules", clip(id, 40), kvKey)
 		}
 		for i := 0; i < len(kvKey); i++ {
 			c := kvKey[i]
 			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
 				c == '-' || c == '/' || c == '_' || c == '=' || c == '.'
 			if !ok {
-				t.Fatalf("dispatchKVKey(%q) = %q contains illegal NATS KV char %q", id, kvKey, c)
+				t.Fatalf("dispatchKVKey(%q) = %q contains illegal NATS KV char %q", clip(id, 40), kvKey, c)
 			}
 		}
 	}
 	if got, _ := dispatchKVKey("companion-turn-1"); got != "companion-turn-1" {
 		t.Fatalf("plain KV-safe key changed: got %q, want companion-turn-1", got)
+	}
+	if got, _ := dispatchKVKey(longPlain); !strings.HasPrefix(got, hashedDispatchKeyPrefix) || len(got) != 68 {
+		t.Fatalf("longPlain key = %q (len=%d), want 68-byte sha_ digest", got, len(got))
+	}
+	if got, _ := dispatchKVKey(literalMatchingSha); !strings.HasPrefix(got, encodedDispatchKeyPrefix) {
+		t.Fatalf("literalMatchingSha key = %q, want enc_-prefixed disjoint key", got)
+	}
+	if got := sanitizeSubjectToken(longSlash); len(got) > maxDispatchKVKeyBytes {
+		t.Fatalf("sanitizeSubjectToken(longSlash) len = %d, exceeds %d", len(got), maxDispatchKVKeyBytes)
 	}
 }
 

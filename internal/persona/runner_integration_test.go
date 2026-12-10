@@ -5,6 +5,8 @@ package persona_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3032,6 +3034,102 @@ func TestRunner_CompanionKVDispatchFencing_ChunkedMultiToolCallsAndWhitespaceTas
 		}
 		if posts.Load() != postsBeforeConflict {
 			t.Fatalf("conflicting three-space deliveries sent %d extra POSTs, want 0", posts.Load()-postsBeforeConflict)
+		}
+	})
+
+	t.Run("8000-byte plain, slash, non-KV, and literal sha_ TaskIDs succeed on real NATS after bucket exists", func(t *testing.T) {
+		var posts atomic.Int32
+		var serveNarr atomic.Bool
+		narrBody := []byte(fmt.Sprintf(`{
+			"id": "narr-long",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-nl", "type": "function",
+					"function": {"name": %q, "arguments": "{\"prose\":\"Rain patters on the slate.\"}"}}]}}],
+			"usage": {"prompt_tokens": 18, "completion_tokens": 9, "total_tokens": 27}
+		}`, persona.Narrator().Tool.Name))
+		compBody := []byte(fmt.Sprintf(`{
+			"id": "comp-long",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-cl", "type": "function",
+					"function": {"name": %q, "arguments": "{\"kind\":\"silent\",\"evidence_refs\":[]}"}}]}}],
+			"usage": {"prompt_tokens": 18, "completion_tokens": 9, "total_tokens": 27}
+		}`, persona.Companion().Tool.Name))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if serveNarr.Load() {
+				_, _ = w.Write(narrBody)
+				return
+			}
+			_, _ = w.Write(compBody)
+		}))
+		defer srv.Close()
+
+		longPlain := strings.Repeat("abcd", 2000)
+		longSlash := strings.Repeat("abc/", 2000)
+		longNonKV := strings.Repeat("a:b ", 2000)
+		longPlainSum := sha256.Sum256([]byte(longPlain))
+		literalMatchingSha := "sha_" + hex.EncodeToString(longPlainSum[:])
+		literalLongSha := "sha_" + strings.Repeat("9", 200)
+
+		// Bucket PERSONA_DISPATCH_<worldNS> already exists from earlier subtests.
+		// 1. Ordinary narrator delivery succeeds with 8000-byte plain, slash, and non-KV TaskIDs.
+		serveNarr.Store(true)
+		for i, longID := range []string{longPlain, longSlash, longNonKV, literalMatchingSha, literalLongSha} {
+			narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+			compTool := &transientOnceTool{def: persona.Companion().Tool}
+			narrTask, err := persona.Narrator().Task(persona.TaskRequest{
+				Identity: uniqueIdentity(fmt.Sprintf("long-narr-%d", i)), Band: vocabulary.BandAuto, Prompt: "Narrate.",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			narrTask.TaskID = longID
+			if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, &narrTask); err != nil {
+				t.Fatalf("narrator long TaskID[%d] (len=%d) failed: %v", i, len(longID), err)
+			}
+			if narrTool.callCount() != 1 {
+				t.Fatalf("narrator long TaskID[%d] tool calls = %d, want 1", i, narrTool.callCount())
+			}
+		}
+
+		// 2. Companion reservation, completion, restart dedup (1 POST), and cross-role/digest conflict refusal (0 extra POSTs).
+		serveNarr.Store(false)
+		for i, longID := range []string{longPlain, longSlash, longNonKV, literalMatchingSha, literalLongSha} {
+			compTool := &transientOnceTool{def: persona.Companion().Tool}
+			narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+			postsBefore := posts.Load()
+			compTask := newCompanionTask(fmt.Sprintf("long-comp-%d", i), longID)
+			if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+				t.Fatalf("companion long TaskID[%d] runner 1 failed: %v", i, err)
+			}
+			if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+				t.Fatalf("companion long TaskID[%d] restart replay failed: %v", i, err)
+			}
+			if posts.Load()-postsBefore != 1 || compTool.callCount() != 1 {
+				t.Fatalf("companion long TaskID[%d] posts=%d calls=%d, want 1/1", i, posts.Load()-postsBefore, compTool.callCount())
+			}
+
+			// Conflicting narrator and mismatched companion digest reusing the exact long TaskID must terminate with 0 POSTs.
+			conflictNarr, err := persona.Narrator().Task(persona.TaskRequest{
+				Identity: uniqueIdentity(fmt.Sprintf("long-conflict-narr-%d", i)), Band: vocabulary.BandAuto, Prompt: "Narrate.",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conflictNarr.TaskID = longID
+			conflictComp := newCompanionTask(fmt.Sprintf("long-conflict-comp-%d", i), longID)
+			postsBeforeConflict := posts.Load()
+			for _, alt := range []*payload.TaskMessage{&conflictNarr, conflictComp} {
+				err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, alt)
+				var permErr *natsclient.PermanentDeliveryError
+				if !errors.As(err, &permErr) {
+					t.Fatalf("long TaskID[%d] conflicting role %s err = %v, want PermanentDeliveryError", i, alt.Role, err)
+				}
+			}
+			if posts.Load() != postsBeforeConflict {
+				t.Fatalf("long TaskID[%d] conflicts sent %d extra POSTs, want 0", i, posts.Load()-postsBeforeConflict)
+			}
 		}
 	})
 }

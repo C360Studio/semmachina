@@ -26,6 +26,11 @@ const (
 	dispatchBucketPrefix     = "PERSONA_DISPATCH_"
 	encodedDispatchKeyPrefix = "enc_"
 	blobDispatchKeyPrefix    = "blob_"
+	hashedDispatchKeyPrefix  = "sha_"
+	// maxDispatchKVKeyBytes bounds physical NATS KV keys well below NATS's
+	// control-line / subject limits so arbitrarily long valid TaskIDs never
+	// fail or close the broker connection.
+	maxDispatchKVKeyBytes = 128
 	// DispatchPersistMargin reserves post-HTTP time inside a companion
 	// reservation lease so the owner can persist its outcome to KV before
 	// another runner may treat the reservation as abandoned.
@@ -402,10 +407,12 @@ func (s *KVDispatchStore) openBucket(ctx context.Context) (jetstream.KeyValue, e
 }
 
 func isPlainKVKey(s string) bool {
-	if len(s) == 0 || s[0] == '.' || s[len(s)-1] == '.' || strings.Contains(s, "..") {
+	if len(s) == 0 || len(s) > maxDispatchKVKeyBytes || s[0] == '.' || s[len(s)-1] == '.' || strings.Contains(s, "..") {
 		return false
 	}
-	if strings.HasPrefix(s, encodedDispatchKeyPrefix) || strings.HasPrefix(s, blobDispatchKeyPrefix) {
+	if strings.HasPrefix(s, encodedDispatchKeyPrefix) ||
+		strings.HasPrefix(s, blobDispatchKeyPrefix) ||
+		strings.HasPrefix(s, hashedDispatchKeyPrefix) {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -426,7 +433,12 @@ func dispatchKVKey(taskID string) (string, error) {
 	if isPlainKVKey(taskID) {
 		return taskID, nil
 	}
-	return encodedDispatchKeyPrefix + base64.RawURLEncoding.EncodeToString([]byte(taskID)), nil
+	encoded := encodedDispatchKeyPrefix + base64.RawURLEncoding.EncodeToString([]byte(taskID))
+	if len(encoded) <= maxDispatchKVKeyBytes {
+		return encoded, nil
+	}
+	sum := sha256.Sum256([]byte(taskID))
+	return hashedDispatchKeyPrefix + hex.EncodeToString(sum[:]), nil
 }
 
 // Create atomically creates a new dispatch record; fails with ErrDispatchExists if present.

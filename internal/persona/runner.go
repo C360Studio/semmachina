@@ -1402,5 +1402,9 @@ func sanitizeSubjectToken(raw string) string {
 	if token == "" {
 		return "unknown"
 	}
+	if len(token) > maxDispatchKVKeyBytes {
+		sum := sha256.Sum256([]byte(raw))
+		return "sha-" + hex.EncodeToString(sum[:])
+	}
 	return token
 }

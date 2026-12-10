@@ -26,6 +26,8 @@ import (
 // ErrBondIntegrity marks permanent malformed or ambiguous bond state.
 var ErrBondIntegrity = errors.New("companion bond integrity failure")
 
+const hintLadderSource = "companion-hint-ladder"
+
 // Graph is the authoritative NATS-direct bond read surface.
 type Graph interface {
 	GetEntity(context.Context, string) (*graph.EntityState, error)
@@ -171,15 +173,12 @@ func (a *Authority) ValidateBond(
 	if err := requireKindID("bond_id", bondID, vocabulary.EntityKindCompanionBond); err != nil {
 		return nil, integrity("%v", err)
 	}
-	state, rev, err := a.readBondState(ctx, bondID)
-	if err != nil {
-		return nil, err
-	}
 	expectedTemplate, err := a.campaignTemplateID(ctx, bondID)
 	if err != nil {
 		return nil, err
 	}
-	if err := requireStateKind(state, vocabulary.EntityKindCompanionBond, expectedTemplate); err != nil {
+	state, rev, err := a.readValidatedBondState(ctx, bondID, expectedTemplate)
+	if err != nil {
 		return nil, err
 	}
 	playerID, err := exactImportedString(state, vocabulary.CompanionBondPlayer, expectedTemplate)
@@ -282,16 +281,127 @@ func (a *Authority) ValidateBond(
 func bondHintTriples(bondID string, level vocabulary.HintLevel, resetRevision uint64, at time.Time) []message.Triple {
 	triples := []message.Triple{{
 		Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(level),
-		Source: "companion-hint-ladder", Timestamp: at, Confidence: 1, Context: bondID,
+		Source: hintLadderSource, Timestamp: at, Confidence: 1, Context: bondID,
 	}}
 	if resetRevision > 0 {
 		triples = append(triples, message.Triple{
 			Subject: bondID, Predicate: vocabulary.CompanionBondHintResetRevision.String(),
 			Object: strconv.FormatUint(resetRevision, 10),
-			Source: "companion-hint-ladder", Timestamp: at, Confidence: 1, Context: bondID,
+			Source: hintLadderSource, Timestamp: at, Confidence: 1, Context: bondID,
 		})
 	}
 	return triples
+}
+
+func (a *Authority) readValidatedBondState(
+	ctx context.Context, bondID, expectedTemplate string,
+) (*graph.EntityState, uint64, error) {
+	var (
+		state *graph.EntityState
+		rev   uint64
+	)
+	err := graphio.RetryRevisionConflict(ctx, func() error {
+		var readErr error
+		state, rev, readErr = a.readBondState(ctx, bondID)
+		if readErr != nil {
+			return readErr
+		}
+		if kindErr := requireStateKind(state, vocabulary.EntityKindCompanionBond, expectedTemplate); kindErr != nil {
+			return kindErr
+		}
+		level, watermark, interrupted := interruptedHintTransition(state, expectedTemplate)
+		if !interrupted {
+			return nil
+		}
+		writer, writable := a.graph.(exactGraphWriter)
+		if !writable || rev == 0 {
+			return nil
+		}
+		if _, writeErr := writer.ReconcileAt(
+			ctx, projectioncontract.CompanionBondHint, bondID, rev,
+			bondHintTriples(bondID, level, watermark, time.Now().UTC()),
+		); writeErr != nil {
+			return writeErr
+		}
+		// Re-read authoritative state + revision after retiring the world-import seed.
+		state, rev, readErr = a.readBondState(ctx, bondID)
+		return readErr
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return state, rev, nil
+}
+
+// interruptedHintTransition recognizes only the reachable crash window between
+// source-partitioned writes on a freshly imported bond: the genuine world-import
+// nudge seed (with no world-import watermark) coexisting with one valid
+// companion-hint-ladder level and zero or one valid companion-hint-ladder
+// watermark, and no other sources for either predicate.
+func interruptedHintTransition(
+	state *graph.EntityState, expectedTemplate string,
+) (vocabulary.HintLevel, uint64, bool) {
+	var (
+		importLevels     []message.Triple
+		importWatermarks []message.Triple
+		ladderLevels     []message.Triple
+		ladderWatermarks []message.Triple
+	)
+	levelPred := vocabulary.CompanionBondHintLevel.String()
+	watermarkPred := vocabulary.CompanionBondHintResetRevision.String()
+	for _, triple := range state.Triples {
+		switch triple.Predicate {
+		case levelPred:
+			switch triple.Source {
+			case payload.WorldImportSource:
+				importLevels = append(importLevels, triple)
+			case hintLadderSource:
+				ladderLevels = append(ladderLevels, triple)
+			default:
+				return "", 0, false
+			}
+		case watermarkPred:
+			switch triple.Source {
+			case payload.WorldImportSource:
+				importWatermarks = append(importWatermarks, triple)
+			case hintLadderSource:
+				ladderWatermarks = append(ladderWatermarks, triple)
+			default:
+				return "", 0, false
+			}
+		}
+	}
+	if len(importLevels) != 1 || len(importWatermarks) != 0 || len(ladderLevels) != 1 || len(ladderWatermarks) > 1 {
+		return "", 0, false
+	}
+	if err := hasValidImportProvenance(importLevels[0], state.ID, expectedTemplate); err != nil {
+		return "", 0, false
+	}
+	importObj, ok := importLevels[0].Object.(string)
+	if !ok || importObj != string(vocabulary.HintLevelNudge) {
+		return "", 0, false
+	}
+	ladderObj, ok := ladderLevels[0].Object.(string)
+	if !ok {
+		return "", 0, false
+	}
+	level, err := vocabulary.ParseHintLevel(ladderObj)
+	if err != nil {
+		return "", 0, false
+	}
+	var watermark uint64
+	if len(ladderWatermarks) == 1 {
+		wmObj, ok := ladderWatermarks[0].Object.(string)
+		if !ok || strings.TrimSpace(wmObj) == "" {
+			return "", 0, false
+		}
+		parsed, err := strconv.ParseUint(wmObj, 10, 64)
+		if err != nil || parsed == 0 {
+			return "", 0, false
+		}
+		watermark = parsed
+	}
+	return level, watermark, true
 }
 
 func (a *Authority) advanceHintLocked(
@@ -589,6 +699,22 @@ func requireStateKind(state *graph.EntityState, want vocabulary.EntityKind, expe
 	return nil
 }
 
+func hasValidImportProvenance(triple message.Triple, entityID, expectedTemplate string) error {
+	if triple.Source != payload.WorldImportSource || strings.TrimSpace(triple.Context) == "" {
+		return integrity("entity %s predicate %s lacks world-import template provenance",
+			entityID, triple.Predicate)
+	}
+	if _, err := types.ParseEntityID(entityID); err != nil {
+		return integrity("entity %s provenance cannot be matched to its identity: %v", entityID, err)
+	}
+	provenance := strings.SplitN(triple.Context, "@", 2)
+	if len(provenance) != 2 || provenance[0] != expectedTemplate || strings.TrimSpace(provenance[1]) == "" {
+		return integrity("entity %s predicate %s has inconsistent template provenance %q, want %q",
+			entityID, triple.Predicate, triple.Context, expectedTemplate)
+	}
+	return nil
+}
+
 func exactImportedString(state *graph.EntityState, predicate vocabulary.Predicate, expectedTemplate string) (string, error) {
 	var matches []message.Triple
 	for _, triple := range state.Triples {
@@ -600,17 +726,8 @@ func exactImportedString(state *graph.EntityState, predicate vocabulary.Predicat
 		return "", integrity("entity %s carries %d values for %s, want exactly one",
 			state.ID, len(matches), predicate)
 	}
-	if matches[0].Source != payload.WorldImportSource || strings.TrimSpace(matches[0].Context) == "" {
-		return "", integrity("entity %s predicate %s lacks world-import template provenance",
-			state.ID, predicate)
-	}
-	if _, err := types.ParseEntityID(state.ID); err != nil {
-		return "", integrity("entity %s provenance cannot be matched to its identity: %v", state.ID, err)
-	}
-	provenance := strings.SplitN(matches[0].Context, "@", 2)
-	if len(provenance) != 2 || provenance[0] != expectedTemplate || strings.TrimSpace(provenance[1]) == "" {
-		return "", integrity("entity %s predicate %s has inconsistent template provenance %q, want %q",
-			state.ID, predicate, matches[0].Context, expectedTemplate)
+	if err := hasValidImportProvenance(matches[0], state.ID, expectedTemplate); err != nil {
+		return "", err
 	}
 	value, ok := matches[0].Object.(string)
 	if !ok || strings.TrimSpace(value) == "" {
