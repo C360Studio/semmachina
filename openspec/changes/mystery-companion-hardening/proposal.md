@@ -19,7 +19,7 @@ The archived mystery-companion acceptance proves the Bellweather case, epistemic
 
 - Check every registered birth predicate list and reconcile group against the four immutable mystery predicates, prove refusal and value preservation against real `SemEngine` `graph-ingest`, and file one upstream `SemEngine` issue for write-seam and operator-write protection (Rule M6).
 - Wire synchronous, revision-fenced companion hint resets (`ReconcileAt` + monotonic watermark preserved across advances) from `knowledge.Granter` through `companion.Authority` before publishing `turn.knowledge.ref`.
-- Add atomic world-scoped KV send reservation, single-attempt initial HTTP dispatch (no automatic HTTP retries for that call), persisted response/spend replay, and no-resend indeterminate failure recovery in `internal/persona`, removing the in-memory `// shortcut:`.
+- Add atomic world-scoped KV send reservation, single-attempt initial companion POST (disabling application retries and redirect following for that call), persisted response and spend-pair replay (existing `MsgID` and payload), and no-resend indeterminate failure recovery in `internal/persona`, removing the in-memory `// shortcut:`.
 - Run and record the token-free workstation starter readiness rehearsal (`task play -- --check`, action-free `task smoke:surface:preflight`, `task default`) and link it from `README.md` and `docs/runbooks/creator-surface.md`.
 
 ## Capabilities

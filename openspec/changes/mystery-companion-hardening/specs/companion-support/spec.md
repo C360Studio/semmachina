@@ -35,10 +35,10 @@ only companion-known evidence.
 ### Requirement: Companion initiative is capped and idempotent
 Automatic companion work SHALL start only from a structured trigger, at most once per turn.
 Every triggering rule SHALL declare a nonzero iteration cap and silent exhaust path that bond
-or component bounds SHALL NOT bypass. Before initial companion HTTP dispatch, the persona runner
-SHALL atomically reserve the single send in world-scoped durable KV, disable automatic HTTP
-retries for that call, persist response and spend before effects, and never resend an abandoned
-reservation.
+or component bounds SHALL NOT bypass. Before initial companion POST, the persona runner SHALL
+atomically reserve the single send in world-scoped durable KV, disable application retries and
+redirect following for that POST, persist response and spend pairs before effects, and never
+resend an abandoned reservation.
 
 #### Scenario: Kit intervenes once
 - **WHEN** a structured warning trigger lands twice for one turn
@@ -51,11 +51,13 @@ reservation.
   without bound
 
 #### Scenario: Crash recovery enforces at most one initial provider call
-- **WHEN** the process crashes or receives a concurrent delivery on either side of the initial
-  companion HTTP send against a provider that ignores request IDs
-- **THEN** only the durable KV reservation winner may send (with automatic HTTP retries disabled
-  for that call while other callers keep ordinary retries), saved response and spend replay
-  idempotently with the same spend identities, an active send cannot be taken over, and recovery
-  of an abandoned reservation without a durable outcome records an indeterminate attempt and
-  exits through the bounded failure path without resending (at most one physical attempt and one
-  committed resolution)
+- **WHEN** the process crashes, receives a same-server 307/308 redirect, or receives a concurrent
+  delivery on either side of the initial companion POST against a provider that ignores request
+  IDs
+- **THEN** only the durable KV reservation winner may send (with application retries and redirect
+  following disabled for the initial companion POST while ordinary client behavior is preserved
+  elsewhere), saved response and spend replay idempotently using each pending spend's persisted
+  `MsgID` and payload, an active send cannot be taken over, and recovery of an abandoned
+  reservation without a durable outcome records an indeterminate attempt and exits through the
+  bounded failure path without resending (at most one physical POST received across both routes
+  and one committed resolution)
