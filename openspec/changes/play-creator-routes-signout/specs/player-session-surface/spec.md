@@ -28,17 +28,26 @@ extra backend, protocol, or projection authority.
 ### Requirement: Authenticated sessions provide an explicit accessible Sign out control
 Every authenticated state of the shared session surface SHALL expose an accessible `Sign out`
 button wired to `LogoutRequested` and `POST /api/auth/logout`. Activating `Sign out` SHALL
-immediately close the player WebSocket, return to an empty sign-in screen, clear client draft text,
-turn history, and world state (ignoring stale world loads), and dispatch `POST /api/auth/logout` so
-a `204` response revokes the server session.
+immediately close the socket, clear local session state (ignoring stale world loads), and dispatch
+`POST /api/auth/logout`. On valid logout, the server SHALL abort the lease and revoke the session
+before returning HTTP `204` (`cache-control: no-store`) without a `Set-Cookie` header.
 
 #### Scenario: Clicking Sign out tears down client state and revokes the server session on 204
 - **WHEN** an authenticated participant on `/play` or `/creator` activates `Sign out` and
   `POST /api/auth/logout` succeeds with HTTP `204`
 - **THEN** the surface immediately dispatches `LogoutRequested`, closes the player WebSocket,
-  returns to the sign-in screen with cleared draft text, turn history, and world view, and an
-  isolated client replaying the pre-logout session cookie against `GET /api/world` receives HTTP
-  `401`
+  returns to the sign-in screen with cleared draft text, turn history, and world view, the `204`
+  response omits `Set-Cookie`, and an isolated client replaying the pre-logout session cookie
+  against `GET /api/world` receives HTTP `401`
+
+#### Scenario: Delayed Sign out 204 response does not erase a subsequent sign-in across tabs
+- **WHEN** a participant signs out of session A on `/play`, session A's `POST /api/auth/logout`
+  `204` response is delayed, a subsequent sign-in mints session B (in the same tab or in another
+  tab such as `/creator`, with or without Web Locks or `localStorage`), and session A's delayed
+  `204` response arrives afterward
+- **THEN** session B's cookie remains intact so session B's own `GET /api/world` request succeeds
+  with HTTP `200`, while an isolated replay of session A's cookie against `GET /api/world` receives
+  HTTP `401`
 
 #### Scenario: Sign out remains available during world-load failure and protocol error
 - **WHEN** an authenticated session enters world-projection failure or authenticated `protocol_error`
