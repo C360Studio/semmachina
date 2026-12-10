@@ -3,11 +3,11 @@
 ## Result
 
 **Passed.** Token-free workstation readiness rehearsal completed on `SemEngine v0.1.0-alpha.16`
-(NATS `2.15.3-alpine`) at candidate revision `00f7db0cc210f357151316e5290c622d6ae7350c` with zero
+(NATS `2.15.3-alpine`) at candidate revision `345c66dac1545bc3f6f0d219e16b2ac4f25c853f` with zero
 provider credentials and zero API spend.
 
 Commands executed on the workstation (`darwin`, Go 1.26, Docker Desktop, Node/npm, Playwright
-Chromium) at `00f7db0cc210f357151316e5290c622d6ae7350c`:
+Chromium) at `345c66dac1545bc3f6f0d219e16b2ac4f25c853f`:
 
 ```sh
 task play -- --check
@@ -44,7 +44,7 @@ Exited `0` in `27s` with no provider key and no player action submitted:
 - `web/tests/run-bellweather-surface.mjs --preflight` built the SvelteKit adapter-node surface,
   booted a fresh Bellweather engine on `SemEngine v0.1.0-alpha.16` and `nats:2.15.3-alpine`,
   verified unauthenticated projection refusal (`401`), `/play` login, schematic map, unconfigured
-  clock state, latest-result retrieval, and sign-out (`1 passed` in `806ms`).
+  clock state, latest-result retrieval, and sign-out (`1 passed` in `874ms`).
 
 Closed checkpoints reached in order:
 
@@ -71,7 +71,7 @@ browser_tests_complete
 
 ### 3. Full CI gate (`task default`)
 
-Exited `0` in `11m28s` at candidate revision `00f7db0cc210f357151316e5290c622d6ae7350c`, counting
+Exited `0` in `11m31s` at candidate revision `345c66dac1545bc3f6f0d219e16b2ac4f25c853f`, counting
 directly toward issue `#12`'s gate at the same revision:
 
 - `ateam:doctor`: passed (`v0.4.16`, `0` violations).
@@ -83,15 +83,16 @@ directly toward issue `#12`'s gate at the same revision:
   and `surface deployment isolation` all passed.
 - `spec:check`: OpenSpec `1.7.0` strict validation passed (`21/21` items) and
   `ateam state spec-check` passed.
-- `test:all-tags`: `3586` test outcomes across `34` packages, `0` skipped (floor `1500`),
+- `test:all-tags`: `3597` test outcomes across `34` packages, `0` skipped (floor `1500`),
   including all Docker real-infrastructure Go lanes, `TestE2E_BellweatherMysteryCompanionAcceptance`,
   protected mystery predicate real-ingest contract proof (upstream write-seam enforcement tracked in
   `C360Studio/semengine#938`), revision-fenced companion hint resets (including >256 holder lookup
   prefix pagination), and durable KV companion dispatch fencing (`PERSONA_DISPATCH_<world_ns>`,
-  including lease-bounded sends, bounded `CallErr` and compacted tool calls for >1 MiB valid HTTP
-  responses / 600 KiB HTTP 400 / 600 KiB `extra_content` / 600 KiB JSON whitespace, strict
-  spend-envelope attribution validation on `Responded`, bijective NATS-KV-safe `TaskID` encoding,
-  and alternate-role restart conflict refusal).
+  including lease-bounded sends, bounded `CallErr` and lossless SHA-256-verified KV chunking for
+  oversized >1 MiB / multi-tool-call responses preserving exact dispatch order across restart,
+  600 KiB HTTP 400 / 600 KiB `extra_content` / 600 KiB JSON whitespace handling, strict
+  spend-envelope attribution validation on `Responded`, exact-emptiness bijective NATS-KV-safe
+  `TaskID` encoding including whitespace-only IDs, and alternate-role restart conflict refusal).
 - `frontend:test`: `699/699` server unit tests (`24` files), `36/36` browser component tests
   (`5` files), and `12/12` Playwright E2E tests passed.
 
@@ -101,4 +102,5 @@ directly toward issue `#12`'s gate at the same revision:
   body, or billing/cost detail was supplied, printed, or recorded.
 - Post-run `task play -- --check` confirmed all five loopback ports (`4173`, `4181`, `43101`,
   `43102`, `43103`) free after managed teardown.
-- `docker ps -a` showed zero remaining `nats` or `ryuk` containers after teardown.
+- `docker ps -a` showed zero remaining `nats:2.15.3-alpine` or `ryuk` rehearsal containers after
+  teardown.
