@@ -1,6 +1,7 @@
 # Mystery Companion Hardening
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:cd1c0599c3dc
 
 ## Decisions you are making by approving
 

@@ -1,7 +1,6 @@
 ## 1. Canonical Truth Protection & Upstream SemEngine Split
 
 - [ ] 1.1 Approve proposal and design covering D1–D4 (`openspec/changes/mystery-companion-hardening/proposal.md:1-40`, `design.md:1-53`); acceptance: `Approved-by:` (or `Judged-by:`) carries the `spec:queue` digest and `task spec:check` passes.
-  - Hold: OPEN-Q proposal awaits owner approval
 - [ ] 1.2 Check every registered birth predicate list and reconcile group (`internal/projectioncontract/contracts.go:72-115`) against `CaseSolutionCulprit`, `CaseSolutionMethod`, `CaseSolutionMotive`, and `EvidenceTruthStatusCurrent` (`internal/vocabulary/registration.go:54-66`), and extend `internal/graphio/store_integration_test.go:209-278` to attempt all four through applicable game contracts with valid entity, type, and revision; acceptance: refusal asserted and original authored value read back intact for all four predicates.
 - [ ] 1.3 File and link one upstream `SemEngine` issue covering post-import mutation and operator writes at the authoritative write boundary (`semengine@v0.1.0-alpha.16` `vocabulary/registry.go:102-328`, `processor/graph-ingest/canonical_mutations.go:155-392`, `entity_writes.go:165-301`) in `openspec/project.md`; acceptance: upstream issue URL recorded with zero local substrate workaround (Rule M6).
 
