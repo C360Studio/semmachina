@@ -650,6 +650,7 @@ func buildCompactRespondedRecord(reserved DispatchRecord, inv modelInvocation) D
 		return responded
 	}
 	responded.Resp = compact
+	responded.RawRespJSON = inv.resp.RawJSON
 	return responded
 }
 
@@ -664,7 +665,7 @@ func compactCompanionResponse(resp *modelwire.ChatCompletionResponse) *modelwire
 		// and remove insignificant JSON whitespace from valid arguments while
 		// preserving the complete ordered tool-call sequence for replay.
 		calls = append(calls, modelwire.ToolCall{
-			ID:   clip(tc.ID, maxUsageDiagnosticBytes),
+			ID:   tc.ID,
 			Type: clip(tc.Type, 64),
 			Function: modelwire.Function{
 				Name:      tc.Function.Name,

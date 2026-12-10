@@ -21,8 +21,8 @@ const (
 	DefaultMaxRetries = 2
 	// DefaultRetryBaseDelay is the initial backoff before retrying a transient error.
 	DefaultRetryBaseDelay = 200 * time.Millisecond
-	// maxResponseBytes caps a single HTTP completion response body.
-	maxResponseBytes = 8 << 20
+	// MaxResponseBytes caps a single HTTP completion response body.
+	MaxResponseBytes = 8 << 20
 )
 
 // HTTPError is a non-2xx HTTP status returned by a model endpoint.
@@ -262,18 +262,27 @@ func (c *Client) doOnce(ctx context.Context, req ChatCompletionRequest) (*ChatCo
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
-	respBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes+1))
+	respBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(respBytes) > maxResponseBytes {
-		return nil, &DecodeError{Err: fmt.Errorf("response exceeded %d bytes", maxResponseBytes)}
+	if len(respBytes) > MaxResponseBytes {
+		return nil, &DecodeError{Err: fmt.Errorf("response exceeded %d bytes", MaxResponseBytes)}
 	}
 
 	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 		return nil, parseHTTPError(httpResp.StatusCode, httpResp.Header.Get("Retry-After"), respBytes)
 	}
 
+	return DecodeChatCompletionResponse(respBytes)
+}
+
+// DecodeChatCompletionResponse validates and decodes a raw /chat/completions
+// JSON body under the same MaxResponseBytes bound and validation rules as doOnce.
+func DecodeChatCompletionResponse(respBytes []byte) (*ChatCompletionResponse, error) {
+	if len(respBytes) > MaxResponseBytes {
+		return nil, &DecodeError{Err: fmt.Errorf("response exceeded %d bytes", MaxResponseBytes)}
+	}
 	var raw rawCompletionResponse
 	if err := json.Unmarshal(respBytes, &raw); err != nil {
 		return nil, &DecodeError{Err: err}
@@ -290,6 +299,7 @@ func (c *Client) doOnce(ctx context.Context, req ChatCompletionRequest) (*ChatCo
 		Choices:    raw.Choices,
 		Usage:      usage,
 		UsageError: usageErr,
+		RawJSON:    respBytes,
 	}, nil
 }
 

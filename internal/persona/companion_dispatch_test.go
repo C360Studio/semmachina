@@ -3,6 +3,8 @@ package persona
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -835,7 +837,49 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 			Resp:     validToolResp,
 			RespBlob: &DispatchRespBlob{SHA256: strings.Repeat("b", 64), Chunks: 1, Bytes: 128},
 		})},
+		{name: "responded resp_blob unknown format", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+			RespBlob: &DispatchRespBlob{Format: "unknown_v9", SHA256: strings.Repeat("d", 64), Chunks: 1, Bytes: 128},
+		})},
+		{name: "responded wire_v1 resp_blob exceeds max wire bytes", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+			RespBlob: &DispatchRespBlob{Format: dispatchRespBlobFormatWireV1, SHA256: strings.Repeat("e", 64), Chunks: 17, Bytes: modelwire.MaxResponseBytes + 1},
+		})},
 	}
+
+	t.Run("responded wire_v1 resp_blob invalid modelwire JSON", func(t *testing.T) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		badWire := []byte(`{"id":"bad","choices":[]}`)
+		sum := sha256.Sum256(badWire)
+		blobDigest := hex.EncodeToString(sum[:])
+		dispatch := NewMemoryDispatchStore()
+		dispatch.putRawChunk(blobChunkKey(blobDigest, 0), badWire)
+		dispatch.putRaw(task.TaskID, mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+			RespBlob: &DispatchRespBlob{Format: dispatchRespBlobFormatWireV1, SHA256: blobDigest, Chunks: 1, Bytes: len(badWire)},
+		}))
+		pub := &recordingPublisher{failNext: map[string]int{}}
+		tool := &controllableTool{def: Companion().Tool}
+		runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+		err := runner.ExecuteTask(t.Context(), task)
+		var permErr *natsclient.PermanentDeliveryError
+		if !errors.As(err, &permErr) || !errors.Is(err, ErrDispatchCorrupt) {
+			t.Fatalf("bad wire_v1 blob err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
+		}
+		if posts.Load() != 0 || tool.callCount() != 0 || len(pub.byPrefix(SpendSubjectPrefix)) != 0 {
+			t.Fatalf("side effects on bad wire_v1 blob: posts=%d tools=%d spends=%d",
+				posts.Load(), tool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
+		}
+	})
 
 	t.Run("responded resp_blob sha256 mismatch", func(t *testing.T) {
 		var posts atomic.Int32
@@ -966,13 +1010,19 @@ func TestRunner_CompanionChunkedMultiToolCallPreservesExactOrderAcrossRestart(t 
 	}
 
 	hugeInvalidArgs := `{"kind":"silent","padding":"` + strings.Repeat("x", 800*1024) + `"}`
+	// 4 MiB of literal HTML-sensitive characters (<, >, &) stays ~4 MiB on the
+	// HTTP wire (within modelwire.MaxResponseBytes = 8 MiB) but would expand to
+	// ~24 MiB if re-encoded via default Go json.Marshal.
+	htmlHugeInvalidArgs := `{"kind":"silent","padding":"` + strings.Repeat("<>&&", 1024*1024) + `"}`
 	validSilentArgs := `{"kind":"silent","evidence_refs":[]}`
 	cases := []struct {
-		name         string
-		suffix       string
-		toolCalls    []map[string]any
-		wantCommitID string
-		wantFails    int
+		name           string
+		suffix         string
+		toolCalls      []map[string]any
+		wantCommitID   string
+		wantFails      int
+		wantLiteralLT  bool
+		wantMinWireLen int
 	}{
 		{
 			name:   "valid first plus 800 KiB trailing call commits first",
@@ -1000,12 +1050,37 @@ func TestRunner_CompanionChunkedMultiToolCallPreservesExactOrderAcrossRestart(t 
 			},
 			wantFails: 1,
 		},
+		{
+			name:   "valid first plus 4 MiB literal HTML-sensitive trailing call commits first with original usage",
+			suffix: "chunk-html-valid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-html-valid-1", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": validSilentArgs}},
+				{"id": "tc-html-huge-2", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": htmlHugeInvalidArgs}},
+			},
+			wantCommitID:   "tc-html-valid-1",
+			wantLiteralLT:  true,
+			wantMinWireLen: 4 << 20,
+		},
+		{
+			name:   "invalid 4 MiB literal HTML-sensitive first call plus valid second commits second with original usage",
+			suffix: "chunk-html-invalid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-html-huge-1", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": htmlHugeInvalidArgs}},
+				{"id": "tc-html-valid-2", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": validSilentArgs}},
+			},
+			wantCommitID:   "tc-html-valid-2",
+			wantLiteralLT:  true,
+			wantMinWireLen: 4 << 20,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
-			body, err := json.Marshal(map[string]any{
+			var bodyBuf bytes.Buffer
+			enc := json.NewEncoder(&bodyBuf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(map[string]any{
 				"id": "comp-chunk",
 				"choices": []map[string]any{{
 					"index":         0,
@@ -1013,9 +1088,18 @@ func TestRunner_CompanionChunkedMultiToolCallPreservesExactOrderAcrossRestart(t 
 					"message":       map[string]any{"role": "assistant", "tool_calls": tc.toolCalls},
 				}},
 				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 300},
-			})
-			if err != nil {
+			}); err != nil {
 				t.Fatal(err)
+			}
+			body := bytes.TrimSpace(bodyBuf.Bytes())
+			if len(body) > modelwire.MaxResponseBytes {
+				t.Fatalf("fixture wire body %d exceeds MaxResponseBytes %d", len(body), modelwire.MaxResponseBytes)
+			}
+			if tc.wantLiteralLT && !bytes.Contains(body, []byte("<>&&")) {
+				t.Fatal("fixture wire body must carry literal unescaped <>&& bytes")
+			}
+			if tc.wantMinWireLen > 0 && len(body) < tc.wantMinWireLen {
+				t.Fatalf("fixture wire body len = %d, want >= %d", len(body), tc.wantMinWireLen)
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				posts.Add(1)
@@ -1038,8 +1122,17 @@ func TestRunner_CompanionChunkedMultiToolCallPreservesExactOrderAcrossRestart(t 
 				t.Fatalf("restarted replay ExecuteTask: %v", err)
 			}
 			_, committed := tool.snapshot()
-			if posts.Load() != 1 || len(pub.byPrefix(SpendSubjectPrefix)) != 1 {
-				t.Fatalf("posts=%d spends=%d, want 1/1", posts.Load(), len(pub.byPrefix(SpendSubjectPrefix)))
+			spends := pub.byPrefix(SpendSubjectPrefix)
+			if posts.Load() != 1 || len(spends) != 1 {
+				t.Fatalf("posts=%d spends=%d, want 1/1", posts.Load(), len(spends))
+			}
+			decodedSpend, err := spendEnvelopeDecoder.Decode(spends[0].data)
+			if err != nil {
+				t.Fatalf("decode spend: %v", err)
+			}
+			ev, ok := decodedSpend.Payload().(*payload.ModelCallEvent)
+			if !ok || ev.Status != "ok" || ev.PromptTokens != 100 || ev.CompletionTokens != 200 || ev.TotalTokens != 300 {
+				t.Fatalf("spend event = %+v, want status=ok usage=100/200/300", ev)
 			}
 			if tc.wantCommitID != "" {
 				if len(committed) != 1 || committed[0] != tc.wantCommitID {

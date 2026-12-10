@@ -486,3 +486,25 @@ func TestClient_SingleAttemptNoRedirect_Blocks307And308POSTReplayWhileDefaultPre
 		})
 	}
 }
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestDecodeChatCompletionResponse_BoundsAndPreservesRawJSON(t *testing.T) {
+	raw := []byte(`{"id":"raw-1","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"tc-1","type":"function","function":{"name":"submit_companion_decision","arguments":"{\"kind\":\"silent\",\"note\":\"<>&\"}"}}]}}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}`)
+	resp, err := modelwire.DecodeChatCompletionResponse(raw)
+	if err != nil {
+		t.Fatalf("DecodeChatCompletionResponse: %v", err)
+	}
+	if string(resp.RawJSON) != string(raw) {
+		t.Fatalf("RawJSON mismatch: got %d bytes, want %d bytes", len(resp.RawJSON), len(raw))
+	}
+	if resp.Usage == nil || resp.Usage.TotalTokens != 16 {
+		t.Fatalf("Usage = %+v, want total=16", resp.Usage)
+	}
+
+	oversized := make([]byte, modelwire.MaxResponseBytes+1)
+	_, err = modelwire.DecodeChatCompletionResponse(oversized)
+	var decodeErr *modelwire.DecodeError
+	if !errors.As(err, &decodeErr) {
+		t.Fatalf("oversized decode err = %v, want *DecodeError", err)
+	}
+}

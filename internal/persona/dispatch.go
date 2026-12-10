@@ -34,9 +34,13 @@ const (
 	// stock NATS 2.15.3's 1 MiB message payload limit; larger compact responses
 	// spill automatically into immutable SHA-256-verified KV chunks in the same
 	// bucket before the atomic CAS update of the task record.
-	dispatchInlineMaxBytes  = 512 * 1024
-	dispatchChunkBytes      = 512 * 1024
-	maxDispatchBlobBytes    = 20 * 1024 * 1024
+	dispatchInlineMaxBytes       = 512 * 1024
+	dispatchChunkBytes           = 512 * 1024
+	dispatchRespBlobFormatLegacy = ""
+	dispatchRespBlobFormatWireV1 = "wire_v1"
+	// maxDispatchBlobBytes equals modelwire.MaxResponseBytes (8 MiB, at most
+	// 16 x 512 KiB chunks) so every accepted wire response fits by construction.
+	maxDispatchBlobBytes    = modelwire.MaxResponseBytes
 	maxDispatchBlobChunks   = (maxDispatchBlobBytes + dispatchChunkBytes - 1) / dispatchChunkBytes
 	maxDispatchCallErrBytes = 2048
 )
@@ -76,9 +80,13 @@ const (
 	DispatchStateCompleted DispatchState = "completed"
 )
 
-// DispatchRespBlob references an oversized compacted ChatCompletionResponse
-// stored across immutable SHA-256-verified chunks in the same KV bucket.
+// DispatchRespBlob references an oversized completion response stored across
+// immutable SHA-256-verified chunks in the same KV bucket. Format "" decodes as
+// a legacy ChatCompletionResponse JSON object; Format "wire_v1" stores the raw
+// accepted modelwire HTTP response JSON (<= modelwire.MaxResponseBytes by
+// construction) and decodes via modelwire.DecodeChatCompletionResponse.
 type DispatchRespBlob struct {
+	Format string `json:"format,omitempty"`
 	SHA256 string `json:"sha256"`
 	Chunks int    `json:"chunks"`
 	Bytes  int    `json:"bytes"`
@@ -97,6 +105,7 @@ type DispatchRecord struct {
 	Iteration      int                               `json:"iteration"`
 	Resp           *modelwire.ChatCompletionResponse `json:"resp,omitempty"`
 	RespBlob       *DispatchRespBlob                 `json:"resp_blob,omitempty"`
+	RawRespJSON    []byte                            `json:"-"`
 	CallErr        string                            `json:"call_err,omitempty"`
 	CallErrTimeout bool                              `json:"call_err_timeout,omitempty"`
 	Spends         []pendingSpend                    `json:"spends,omitempty"`
@@ -182,6 +191,9 @@ func validateRespBlobRef(ref *DispatchRespBlob) error {
 	if ref == nil {
 		return nil
 	}
+	if ref.Format != dispatchRespBlobFormatLegacy && ref.Format != dispatchRespBlobFormatWireV1 {
+		return fmt.Errorf("unknown resp_blob format %q: %w", ref.Format, ErrDispatchCorrupt)
+	}
 	if len(ref.SHA256) != 64 {
 		return fmt.Errorf("invalid resp_blob sha256 length %d: %w", len(ref.SHA256), ErrDispatchCorrupt)
 	}
@@ -198,42 +210,92 @@ func validateRespBlobRef(ref *DispatchRespBlob) error {
 	return nil
 }
 
+func estimateRespRawBytes(resp *modelwire.ChatCompletionResponse) int {
+	if resp == nil {
+		return 0
+	}
+	total := len(resp.ID) + len(resp.Model) + len(resp.UsageError)
+	for _, ch := range resp.Choices {
+		if ch.Message == nil {
+			continue
+		}
+		total += len(ch.Message.Content) + len(ch.Message.ReasoningContent)
+		for _, tc := range ch.Message.ToolCalls {
+			total += 32 + len(tc.ID) + len(tc.Function.Name) + len(tc.Function.Arguments) + len(tc.ExtraContent)
+		}
+	}
+	return total
+}
+
+func marshalDispatchBlob(key string, rec DispatchRecord) ([]byte, string, error) {
+	if len(rec.RawRespJSON) > 0 {
+		return rec.RawRespJSON, dispatchRespBlobFormatWireV1, nil
+	}
+	respBytes, err := json.Marshal(rec.Resp)
+	if err != nil {
+		return nil, "", fmt.Errorf("encode dispatch response blob %q: %w", key, err)
+	}
+	return respBytes, dispatchRespBlobFormatLegacy, nil
+}
+
+func decodeRespBlob(key string, format string, joined []byte) (*modelwire.ChatCompletionResponse, error) {
+	switch format {
+	case dispatchRespBlobFormatWireV1:
+		resp, err := modelwire.DecodeChatCompletionResponse(joined)
+		if err != nil {
+			return nil, fmt.Errorf("decode wire resp_blob for %q: %w: %w", key, ErrDispatchCorrupt, err)
+		}
+		return resp, nil
+	case dispatchRespBlobFormatLegacy:
+		var resp modelwire.ChatCompletionResponse
+		if err := json.Unmarshal(joined, &resp); err != nil {
+			return nil, fmt.Errorf("decode resp_blob for %q: %w: %w", key, ErrDispatchCorrupt, err)
+		}
+		return &resp, nil
+	default:
+		return nil, fmt.Errorf("unknown resp_blob format %q for %q: %w", format, key, ErrDispatchCorrupt)
+	}
+}
+
 func prepareDispatchPayload(
 	key string, rec DispatchRecord, putChunk func(chunkKey string, data []byte) error,
 ) ([]byte, error) {
 	if err := rec.Validate(key); err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(rec)
+	if rec.Resp == nil || len(rec.RawRespJSON) == 0 || estimateRespRawBytes(rec.Resp) <= dispatchInlineMaxBytes {
+		data, err := json.Marshal(rec)
+		if err != nil {
+			return nil, fmt.Errorf("encode dispatch record %q: %w", key, err)
+		}
+		if len(data) <= dispatchInlineMaxBytes {
+			return data, nil
+		}
+		if rec.Resp == nil {
+			return nil, fmt.Errorf("dispatch record %q size %d exceeds inline limit %d bytes", key, len(data), dispatchInlineMaxBytes)
+		}
+	}
+	blobBytes, blobFormat, err := marshalDispatchBlob(key, rec)
 	if err != nil {
-		return nil, fmt.Errorf("encode dispatch record %q: %w", key, err)
+		return nil, err
 	}
-	if len(data) <= dispatchInlineMaxBytes {
-		return data, nil
+	if len(blobBytes) > maxDispatchBlobBytes {
+		return nil, fmt.Errorf("dispatch response blob %q size %d exceeds limit %d bytes", key, len(blobBytes), maxDispatchBlobBytes)
 	}
-	if rec.Resp == nil {
-		return nil, fmt.Errorf("dispatch record %q size %d exceeds inline limit %d bytes", key, len(data), dispatchInlineMaxBytes)
-	}
-	respBytes, err := json.Marshal(rec.Resp)
-	if err != nil {
-		return nil, fmt.Errorf("encode dispatch response blob %q: %w", key, err)
-	}
-	if len(respBytes) > maxDispatchBlobBytes {
-		return nil, fmt.Errorf("dispatch response blob %q size %d exceeds limit %d bytes", key, len(respBytes), maxDispatchBlobBytes)
-	}
-	sum := sha256.Sum256(respBytes)
+	sum := sha256.Sum256(blobBytes)
 	digest := hex.EncodeToString(sum[:])
-	chunks := (len(respBytes) + dispatchChunkBytes - 1) / dispatchChunkBytes
+	chunks := (len(blobBytes) + dispatchChunkBytes - 1) / dispatchChunkBytes
 	for i := range chunks {
 		start := i * dispatchChunkBytes
-		end := min(start+dispatchChunkBytes, len(respBytes))
-		if err := putChunk(blobChunkKey(digest, i), respBytes[start:end]); err != nil {
+		end := min(start+dispatchChunkBytes, len(blobBytes))
+		if err := putChunk(blobChunkKey(digest, i), blobBytes[start:end]); err != nil {
 			return nil, fmt.Errorf("persist dispatch response chunk %d/%d for %q: %w", i+1, chunks, key, err)
 		}
 	}
 	header := rec
 	header.Resp = nil
-	header.RespBlob = &DispatchRespBlob{SHA256: digest, Chunks: chunks, Bytes: len(respBytes)}
+	header.RawRespJSON = nil
+	header.RespBlob = &DispatchRespBlob{Format: blobFormat, SHA256: digest, Chunks: chunks, Bytes: len(blobBytes)}
 	headerData, err := json.Marshal(header)
 	if err != nil {
 		return nil, fmt.Errorf("encode dispatch header %q: %w", key, err)
@@ -279,11 +341,11 @@ func loadDispatchRecord(
 		if hex.EncodeToString(sum[:]) != rec.RespBlob.SHA256 {
 			return DispatchRecord{}, fmt.Errorf("resp_blob sha256 mismatch for %q: %w", key, ErrDispatchCorrupt)
 		}
-		var resp modelwire.ChatCompletionResponse
-		if err := json.Unmarshal(joined, &resp); err != nil {
-			return DispatchRecord{}, fmt.Errorf("decode resp_blob for %q: %w: %w", key, ErrDispatchCorrupt, err)
+		resp, err := decodeRespBlob(key, rec.RespBlob.Format, joined)
+		if err != nil {
+			return DispatchRecord{}, err
 		}
-		rec.Resp = &resp
+		rec.Resp = resp
 		rec.RespBlob = nil
 	}
 	if err := rec.Validate(key); err != nil {

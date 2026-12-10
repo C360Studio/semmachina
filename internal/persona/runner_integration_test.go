@@ -3,6 +3,7 @@
 package persona_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2826,6 +2827,10 @@ func TestRunner_CompanionKVDispatchFencing_ChunkedMultiToolCallsAndWhitespaceTas
 	}
 
 	hugeInvalidArgs := `{"kind":"silent","padding":"` + strings.Repeat("x", 800*1024) + `"}`
+	// 4 MiB of literal '<', '>', '&' stays ~4 MiB on the HTTP wire (within
+	// modelwire.MaxResponseBytes = 8 MiB) while Go's default json.Marshal would
+	// expand every byte 6x (~24 MiB) if re-marshaled.
+	htmlHugeInvalidArgs := `{"kind":"silent","padding":"` + strings.Repeat("<<<<", 1024*1024) + `<>&&"}`
 	validSilentArgs := `{"kind":"silent","evidence_refs":[]}`
 	manyValidCalls := make([]map[string]any, 9000)
 	for i := range manyValidCalls {
@@ -2836,10 +2841,12 @@ func TestRunner_CompanionKVDispatchFencing_ChunkedMultiToolCallsAndWhitespaceTas
 	}
 
 	chunkCases := []struct {
-		name         string
-		suffix       string
-		toolCalls    []map[string]any
-		wantCommitID string
+		name           string
+		suffix         string
+		toolCalls      []map[string]any
+		wantCommitID   string
+		wantLiteralLT  bool
+		wantMinWireLen int
 	}{
 		{
 			name:   "valid first plus 800 KiB unused trailing call survives restart on real KV",
@@ -2865,20 +2872,54 @@ func TestRunner_CompanionKVDispatchFencing_ChunkedMultiToolCallsAndWhitespaceTas
 			},
 			wantCommitID: "tc-second-ok",
 		},
+		{
+			name:   "valid first plus 4 MiB literal HTML-sensitive trailing call survives restart on real KV with original usage",
+			suffix: "kv-html-valid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-html-first-ok", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": validSilentArgs}},
+				{"id": "tc-html-second-4m", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": htmlHugeInvalidArgs}},
+			},
+			wantCommitID:   "tc-html-first-ok",
+			wantLiteralLT:  true,
+			wantMinWireLen: 4 << 20,
+		},
+		{
+			name:   "invalid 4 MiB literal HTML-sensitive first call plus valid second preserves order across restart on real KV",
+			suffix: "kv-html-invalid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-html-first-4m-bad", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": htmlHugeInvalidArgs}},
+				{"id": "tc-html-second-ok", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": validSilentArgs}},
+			},
+			wantCommitID:   "tc-html-second-ok",
+			wantLiteralLT:  true,
+			wantMinWireLen: 4 << 20,
+		},
 	}
 
 	for _, tc := range chunkCases {
 		t.Run(tc.name, func(t *testing.T) {
-			body, err := json.Marshal(map[string]any{
+			var bodyBuf bytes.Buffer
+			enc := json.NewEncoder(&bodyBuf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(map[string]any{
 				"id": "comp-multi-kv",
 				"choices": []map[string]any{{
 					"index": 0, "finish_reason": "tool_calls",
 					"message": map[string]any{"role": "assistant", "tool_calls": tc.toolCalls},
 				}},
 				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 30, "total_tokens": 110},
-			})
-			if err != nil {
+			}); err != nil {
 				t.Fatal(err)
+			}
+			body := bytes.TrimSpace(bodyBuf.Bytes())
+			if len(body) > modelwire.MaxResponseBytes {
+				t.Fatalf("fixture wire body %d exceeds MaxResponseBytes %d", len(body), modelwire.MaxResponseBytes)
+			}
+			if tc.wantLiteralLT && (!bytes.Contains(body, []byte("<<<<")) || !bytes.Contains(body, []byte("<>&&"))) {
+				t.Fatal("fixture wire body must contain literal unescaped HTML-sensitive bytes")
+			}
+			if tc.wantMinWireLen > 0 && len(body) < tc.wantMinWireLen {
+				t.Fatalf("fixture wire body len = %d, want >= %d", len(body), tc.wantMinWireLen)
 			}
 			var posts atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2906,8 +2947,9 @@ func TestRunner_CompanionKVDispatchFencing_ChunkedMultiToolCallsAndWhitespaceTas
 				t.Fatalf("committed = %v, want [%s]", committed, tc.wantCommitID)
 			}
 			spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
-			if len(spends) != 1 || spends[0].Status != "ok" {
-				t.Fatalf("spends = %+v, want 1 ok spend", spends)
+			if len(spends) != 1 || spends[0].Status != "ok" ||
+				spends[0].PromptTokens != 80 || spends[0].CompletionTokens != 30 || spends[0].TotalTokens != 110 {
+				t.Fatalf("spends = %+v, want 1 ok spend with original usage 80/30/110", spends)
 			}
 			rec, _, err := dispatch.Get(ctx, task.TaskID)
 			if err != nil || rec.State != persona.DispatchStateCompleted {
