@@ -384,129 +384,282 @@ export function parseSurfaceRunnerArguments(arguments_) {
 	return Object.freeze({ mode: resolvedMode, worldPath, configPath });
 }
 
-/** @param {Record<string, unknown>} record @param {string} label */
-function rejectAmbiguousObjectKeys(record, label) {
-	const seen = new Set();
-	for (const key of Object.keys(record)) {
-		const folded = key.toLowerCase();
-		if (seen.has(folded)) {
-			throw new Error(`${label} contains ambiguous alias for field ${folded}`);
-		}
-		seen.add(folded);
+/**
+ * @typedef {{ kind: 'object', entries: Array<[string, RawJsonNode]> } | { kind: 'array' } | { kind: 'primitive', value: unknown }} RawJsonNode
+ */
+
+/** @param {string} value */
+function isASCIIString(value) {
+	for (let index = 0; index < value.length; index += 1) {
+		if (value.charCodeAt(index) > 0x7f) return false;
 	}
+	return true;
 }
 
-/** @param {Record<string, unknown>} record @param {string} fieldName @param {string} label */
-function findUniqueFoldedField(record, fieldName, label) {
-	const target = fieldName.toLowerCase();
-	const matches = Object.keys(record).filter((key) => key.toLowerCase() === target);
-	if (matches.length > 1) {
-		throw new Error(`${label} contains ambiguous alias for field ${target}`);
+/**
+ * Parse raw RFC 8259 JSON while preserving every object's exact raw key list
+ * (without JSON.parse collapsing repeated identical keys or touching
+ * Object.prototype for "__proto__"). JSON.parse validates syntax first.
+ *
+ * @param {string} rawJson
+ * @returns {RawJsonNode}
+ */
+function parseRawJSONTree(rawJson) {
+	try {
+		JSON.parse(rawJson);
+	} catch {
+		throw new Error('instance configuration is not valid JSON');
 	}
-	if (matches.length === 0) return { present: false, value: undefined };
-	return { present: true, value: record[matches[0]] };
+	let pos = 0;
+	const length = rawJson.length;
+
+	function skipWS() {
+		while (pos < length) {
+			const ch = rawJson[pos];
+			if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+				pos += 1;
+				continue;
+			}
+			break;
+		}
+	}
+
+	/** @returns {string} */
+	function parseString() {
+		const start = pos;
+		pos += 1; // opening '"'
+		while (pos < length) {
+			const ch = rawJson[pos];
+			if (ch === '\\') {
+				pos += 2;
+				continue;
+			}
+			if (ch === '"') {
+				pos += 1;
+				return /** @type {string} */ (JSON.parse(rawJson.slice(start, pos)));
+			}
+			pos += 1;
+		}
+		throw new Error('instance configuration is not valid JSON');
+	}
+
+	/** @returns {RawJsonNode} */
+	function parsePrimitive() {
+		const start = pos;
+		while (pos < length) {
+			const ch = rawJson[pos];
+			if (
+				ch === ' ' ||
+				ch === '\t' ||
+				ch === '\r' ||
+				ch === '\n' ||
+				ch === ',' ||
+				ch === '}' ||
+				ch === ']'
+			) {
+				break;
+			}
+			pos += 1;
+		}
+		return { kind: 'primitive', value: JSON.parse(rawJson.slice(start, pos)) };
+	}
+
+	/** @returns {RawJsonNode} */
+	function parseArray() {
+		pos += 1; // '['
+		skipWS();
+		if (rawJson[pos] === ']') {
+			pos += 1;
+			return { kind: 'array' };
+		}
+		while (pos < length) {
+			parseValue();
+			skipWS();
+			if (rawJson[pos] === ',') {
+				pos += 1;
+				continue;
+			}
+			pos += 1; // ']'
+			break;
+		}
+		return { kind: 'array' };
+	}
+
+	/** @returns {RawJsonNode} */
+	function parseObject() {
+		pos += 1; // '{'
+		/** @type {Array<[string, RawJsonNode]>} */
+		const entries = [];
+		skipWS();
+		if (rawJson[pos] === '}') {
+			pos += 1;
+			return { kind: 'object', entries };
+		}
+		while (pos < length) {
+			skipWS();
+			const key = parseString();
+			skipWS();
+			pos += 1; // ':'
+			const value = parseValue();
+			entries.push([key, value]);
+			skipWS();
+			if (rawJson[pos] === ',') {
+				pos += 1;
+				continue;
+			}
+			pos += 1; // '}'
+			break;
+		}
+		return { kind: 'object', entries };
+	}
+
+	/** @returns {RawJsonNode} */
+	function parseValue() {
+		skipWS();
+		const ch = rawJson[pos];
+		if (ch === '{') return parseObject();
+		if (ch === '[') return parseArray();
+		if (ch === '"') return { kind: 'primitive', value: parseString() };
+		return parsePrimitive();
+	}
+
+	return parseValue();
+}
+
+/**
+ * Validate a JSON object representing a Go struct against the exact same rules
+ * as cmd/bellweather-surface-stack/main.go's validateInstanceConfigJSON:
+ *   - Reject non-ASCII field keys so Go's Unicode simple case folding
+ *     (e.g. U+017F -> 's', U+212A -> 'k') cannot diverge from Node.
+ *   - Fold ASCII keys case-insensitively and reject exact duplicates or
+ *     colliding aliases before any child process starts.
+ *
+ * @param {Array<[string, RawJsonNode]>} entries
+ * @param {string} label
+ * @returns {Map<string, RawJsonNode>}
+ */
+function readUniqueStructFields(entries, label) {
+	/** @type {Map<string, RawJsonNode>} */
+	const fields = new Map();
+	for (const [key, value] of entries) {
+		if (!isASCIIString(key)) {
+			throw new Error(`${label} contains non-ASCII field name ${key}`);
+		}
+		const folded = key.toLowerCase();
+		if (fields.has(folded)) {
+			throw new Error(`${label} contains ambiguous alias for field ${folded}`);
+		}
+		fields.set(folded, value);
+	}
+	return fields;
+}
+
+/**
+ * Validate a JSON object representing a case-sensitive Go map (such as
+ * model_registry.endpoints). Distinct-case keys (e.g. "Main" and "main")
+ * survive; only exact duplicate raw JSON keys are rejected.
+ *
+ * @param {Array<[string, RawJsonNode]>} entries
+ * @param {string} label
+ * @returns {Map<string, RawJsonNode>}
+ */
+function readExactMapEntries(entries, label) {
+	/** @type {Map<string, RawJsonNode>} */
+	const map = new Map();
+	for (const [key, value] of entries) {
+		if (map.has(key)) {
+			throw new Error(`${label} contains duplicate key ${key}`);
+		}
+		map.set(key, value);
+	}
+	return map;
+}
+
+/**
+ * @param {RawJsonNode | undefined} node
+ * @returns {node is RawJsonNode}
+ */
+function isPresentNode(node) {
+	return node !== undefined && !(node.kind === 'primitive' && node.value === null);
 }
 
 /** @param {string} rawJson */
 export function parseInstanceSurfaceConfig(rawJson) {
-	/** @type {unknown} */
-	let parsed;
-	try {
-		parsed = JSON.parse(rawJson);
-	} catch {
-		throw new Error('instance configuration is not valid JSON');
-	}
-	if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+	const rootNode = parseRawJSONTree(rawJson);
+	if (rootNode.kind !== 'object') {
 		throw new Error('instance configuration must be a JSON object');
 	}
-	const record = /** @type {Record<string, unknown>} */ (parsed);
-	rejectAmbiguousObjectKeys(record, 'instance configuration');
+	const rootFields = readUniqueStructFields(rootNode.entries, 'instance configuration');
 
-	const playerField = findUniqueFoldedField(record, 'player', 'instance configuration');
-	const player = playerField.value;
-	if (
-		!playerField.present ||
-		player === null ||
-		typeof player !== 'object' ||
-		Array.isArray(player)
-	) {
+	const playerNode = rootFields.get('player');
+	if (playerNode === undefined || playerNode.kind !== 'object') {
 		throw new Error('instance configuration is missing player');
 	}
-	const playerRecord = /** @type {Record<string, unknown>} */ (player);
-	rejectAmbiguousObjectKeys(playerRecord, 'player');
-	const credentialField = findUniqueFoldedField(playerRecord, 'credential', 'player');
-	const credential = credentialField.value;
-	if (!credentialField.present || typeof credential !== 'string' || credential.trim() === '') {
+	const playerFields = readUniqueStructFields(playerNode.entries, 'player');
+	const credentialNode = playerFields.get('credential');
+	const credential =
+		credentialNode !== undefined && credentialNode.kind === 'primitive'
+			? credentialNode.value
+			: undefined;
+	if (typeof credential !== 'string' || credential.trim() === '') {
 		throw new Error('instance configuration is missing player.credential');
 	}
 
 	const keySet = new Set();
 	const modelSet = new Set();
-	const registryField = findUniqueFoldedField(record, 'model_registry', 'instance configuration');
-	if (registryField.present && registryField.value !== null) {
-		if (typeof registryField.value !== 'object' || Array.isArray(registryField.value)) {
+	const registryNode = rootFields.get('model_registry');
+	if (isPresentNode(registryNode)) {
+		if (registryNode.kind !== 'object') {
 			throw new Error('instance configuration model_registry must be an object');
 		}
-		const registry = /** @type {Record<string, unknown>} */ (registryField.value);
-		rejectAmbiguousObjectKeys(registry, 'model_registry');
-		const endpointsField = findUniqueFoldedField(registry, 'endpoints', 'model_registry');
-		if (endpointsField.present && endpointsField.value !== null) {
-			if (typeof endpointsField.value !== 'object' || Array.isArray(endpointsField.value)) {
+		const registryFields = readUniqueStructFields(registryNode.entries, 'model_registry');
+		const endpointsNode = registryFields.get('endpoints');
+		if (isPresentNode(endpointsNode)) {
+			if (endpointsNode.kind !== 'object') {
 				throw new Error('instance configuration model_registry.endpoints must be an object');
 			}
-			const endpoints = /** @type {Record<string, unknown>} */ (endpointsField.value);
-			rejectAmbiguousObjectKeys(endpoints, 'model_registry.endpoints');
-			for (const [endpointName, endpoint] of Object.entries(endpoints)) {
-				if (endpoint === null) continue;
-				if (typeof endpoint !== 'object' || Array.isArray(endpoint)) {
+			const endpoints = readExactMapEntries(endpointsNode.entries, 'model_registry.endpoints');
+			for (const [endpointName, endpointNode] of endpoints.entries()) {
+				if (!isPresentNode(endpointNode)) continue;
+				if (endpointNode.kind !== 'object') {
 					throw new Error(`instance configuration endpoint ${endpointName} must be an object`);
 				}
-				const ep = /** @type {Record<string, unknown>} */ (endpoint);
 				const epLabel = `model_registry.endpoints.${endpointName}`;
-				rejectAmbiguousObjectKeys(ep, epLabel);
+				const epFields = readUniqueStructFields(endpointNode.entries, epLabel);
 
-				const apiKeyEnvField = findUniqueFoldedField(ep, 'api_key_env', epLabel);
-				if (
-					apiKeyEnvField.present &&
-					apiKeyEnvField.value !== null &&
-					apiKeyEnvField.value !== undefined
-				) {
-					if (typeof apiKeyEnvField.value !== 'string') {
+				const apiKeyEnvNode = epFields.get('api_key_env');
+				if (isPresentNode(apiKeyEnvNode)) {
+					if (apiKeyEnvNode.kind !== 'primitive' || typeof apiKeyEnvNode.value !== 'string') {
 						throw new Error(`endpoint ${endpointName} api_key_env must be a string`);
 					}
-					if (apiKeyEnvField.value !== '') {
-						if (!API_KEY_ENV_NAME_RE.test(apiKeyEnvField.value)) {
+					if (apiKeyEnvNode.value !== '') {
+						if (!API_KEY_ENV_NAME_RE.test(apiKeyEnvNode.value)) {
 							throw new Error(`endpoint ${endpointName} has invalid api_key_env`);
 						}
-						keySet.add(apiKeyEnvField.value);
+						keySet.add(apiKeyEnvNode.value);
 					}
 				}
 
-				const providerField = findUniqueFoldedField(ep, 'provider', epLabel);
-				if (
-					providerField.present &&
-					providerField.value !== null &&
-					providerField.value !== undefined &&
-					typeof providerField.value !== 'string'
-				) {
-					throw new Error(`endpoint ${endpointName} provider must be a string`);
+				const providerNode = epFields.get('provider');
+				let provider = '';
+				if (isPresentNode(providerNode)) {
+					if (providerNode.kind !== 'primitive' || typeof providerNode.value !== 'string') {
+						throw new Error(`endpoint ${endpointName} provider must be a string`);
+					}
+					provider = providerNode.value;
 				}
-				const modelField = findUniqueFoldedField(ep, 'model', epLabel);
-				if (
-					modelField.present &&
-					modelField.value !== null &&
-					modelField.value !== undefined &&
-					typeof modelField.value !== 'string'
-				) {
-					throw new Error(`endpoint ${endpointName} model must be a string`);
+
+				const modelNode = epFields.get('model');
+				let model = '';
+				if (isPresentNode(modelNode)) {
+					if (modelNode.kind !== 'primitive' || typeof modelNode.value !== 'string') {
+						throw new Error(`endpoint ${endpointName} model must be a string`);
+					}
+					model = modelNode.value;
 				}
-				if (
-					typeof providerField.value === 'string' &&
-					providerField.value !== '' &&
-					typeof modelField.value === 'string' &&
-					modelField.value !== ''
-				) {
-					modelSet.add(`${providerField.value}/${modelField.value}`);
+
+				if (provider !== '' && model !== '') {
+					modelSet.add(`${provider}/${model}`);
 				}
 			}
 		}
@@ -534,7 +687,7 @@ export function buildPrerequisiteProbeEnvironment(
 ) {
 	const excluded = new Set(['GEMINI_API_KEY', ...requiredKeyEnvVars]);
 	/** @type {Record<string, string>} */
-	const minimal = {};
+	const minimal = Object.create(null);
 	for (const [key, value] of Object.entries(environment)) {
 		if (typeof value !== 'string') continue;
 		if (excluded.has(key)) continue;
@@ -1211,8 +1364,9 @@ export function buildDemoBrowserEnvironment(manifest, creatorCredential) {
  */
 export function sanitizeBrowserEnvironment(environment, requiredKeyEnvVars = ['GEMINI_API_KEY']) {
 	const strippedKeys = new Set(['GEMINI_API_KEY', ...requiredKeyEnvVars]);
-	const clean = { ...environment };
-	for (const key of Object.keys(clean)) {
+	/** @type {Record<string, string | undefined>} */
+	const clean = Object.create(null);
+	for (const [key, value] of Object.entries(environment)) {
 		if (
 			strippedKeys.has(key) ||
 			key === 'SEMMACHINA_PAID_SMOKE' ||
@@ -1225,16 +1379,19 @@ export function sanitizeBrowserEnvironment(environment, requiredKeyEnvVars = ['G
 			key === 'SEMMACHINA_TLS_POSTURE' ||
 			key === 'SEMMACHINA_CREATOR_CREDENTIAL'
 		) {
-			delete clean[key];
+			continue;
 		}
+		clean[key] = value;
 	}
 	return clean;
 }
 
 /** @param {readonly string[]} requiredKeyEnvVars */
 export function buildPreflightProviderKeys(requiredKeyEnvVars = ['GEMINI_API_KEY']) {
+	// Null-prototype dictionary ensures valid env var names like "__proto__"
+	// are always stored as enumerable own data properties rather than mutating Object.prototype.
 	/** @type {Record<string, string>} */
-	const keys = {};
+	const keys = Object.create(null);
 	for (const keyName of requiredKeyEnvVars) {
 		keys[keyName] = 'preflight-no-provider-key';
 	}
@@ -1248,8 +1405,14 @@ export function buildPreflightProviderKeys(requiredKeyEnvVars = ['GEMINI_API_KEY
  */
 export function buildGoEnvironment(environment, providerKeys, requiredKeyEnvVars) {
 	/** @type {Record<string, string>} */
-	const normalizedKeys =
-		typeof providerKeys === 'string' ? { GEMINI_API_KEY: providerKeys } : { ...providerKeys };
+	const normalizedKeys = Object.create(null);
+	if (typeof providerKeys === 'string') {
+		normalizedKeys.GEMINI_API_KEY = providerKeys;
+	} else {
+		for (const [keyName, value] of Object.entries(providerKeys)) {
+			normalizedKeys[keyName] = value;
+		}
+	}
 	const keyNames = Object.keys(normalizedKeys);
 	for (const keyName of keyNames) {
 		const value = normalizedKeys[keyName];
@@ -1258,11 +1421,17 @@ export function buildGoEnvironment(environment, providerKeys, requiredKeyEnvVars
 		}
 	}
 	const stripped = requiredKeyEnvVars ?? keyNames;
-	return {
-		...sanitizeBrowserEnvironment(environment, stripped),
-		...normalizedKeys,
-		SEMMACHINA_PAID_SMOKE: '1'
-	};
+	const clean = sanitizeBrowserEnvironment(environment, stripped);
+	/** @type {Record<string, string | undefined>} */
+	const goEnv = Object.create(null);
+	for (const [keyName, value] of Object.entries(clean)) {
+		goEnv[keyName] = value;
+	}
+	for (const [keyName, value] of Object.entries(normalizedKeys)) {
+		goEnv[keyName] = value;
+	}
+	goEnv.SEMMACHINA_PAID_SMOKE = '1';
+	return goEnv;
 }
 
 /**
@@ -1277,14 +1446,20 @@ export function requirePaidRunnerEnvironment(
 	options = {}
 ) {
 	const requireOptIn = options.requireOptIn ?? true;
-	if (requireOptIn && environment.SEMMACHINA_PAID_SMOKE !== '1') {
+	const paidOptIn = Object.prototype.hasOwnProperty.call(environment, 'SEMMACHINA_PAID_SMOKE')
+		? environment.SEMMACHINA_PAID_SMOKE
+		: undefined;
+	if (requireOptIn && paidOptIn !== '1') {
 		throw new Error('paid smoke is disabled; set SEMMACHINA_PAID_SMOKE=1 explicitly');
 	}
+	// Null-prototype dictionary + own-property lookup keep "__proto__" safe whether set or absent.
 	/** @type {Record<string, string>} */
-	const resolved = {};
+	const resolved = Object.create(null);
 	for (const keyName of requiredKeyEnvVars) {
-		const value = environment[keyName];
-		if (value === undefined || value.trim() === '') throw new Error(`${keyName} is empty`);
+		const value = Object.prototype.hasOwnProperty.call(environment, keyName)
+			? environment[keyName]
+			: undefined;
+		if (typeof value !== 'string' || value.trim() === '') throw new Error(`${keyName} is empty`);
 		resolved[keyName] = value;
 	}
 	return Object.freeze(resolved);

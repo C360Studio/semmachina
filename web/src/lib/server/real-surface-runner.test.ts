@@ -635,16 +635,21 @@ describe('real Bellweather surface runner contracts', () => {
 
 	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
 	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
-	it('aligns case-insensitive config fields, rejects ambiguous aliases and whitespace-padded api_key_env names', () => {
+	it('aligns case-insensitive config fields, preserves case-sensitive endpoint names, rejects Unicode/duplicate raw keys, and handles __proto__ safely', () => {
 		const altCase = parseInstanceSurfaceConfig(
 			JSON.stringify({
 				Player: { CREDENTIAL: 'CHANGE-ME-alt-case-bearer' },
 				MODEL_REGISTRY: {
 					ENDPOINTS: {
-						alt: {
+						Main: {
 							PROVIDER: 'openai',
 							MODEL: 'm1',
-							API_KEY_ENV: 'REVIEW_SENTINEL'
+							API_KEY_ENV: 'KEY_MAIN'
+						},
+						main: {
+							provider: 'openai',
+							model: 'm2',
+							api_key_env: 'KEY_LOWER'
 						}
 					}
 				}
@@ -652,15 +657,77 @@ describe('real Bellweather surface runner contracts', () => {
 		);
 		expect(altCase).toEqual({
 			playerBearer: 'CHANGE-ME-alt-case-bearer',
-			requiredKeyEnvVars: ['REVIEW_SENTINEL'],
-			modelDescriptions: ['openai/m1']
+			requiredKeyEnvVars: ['KEY_LOWER', 'KEY_MAIN'],
+			modelDescriptions: ['openai/m1', 'openai/m2']
 		});
-		expect(
-			sanitizeBrowserEnvironment(
-				{ PATH: '/bin', REVIEW_SENTINEL: 'secret' },
-				altCase.requiredKeyEnvVars
-			)
-		).not.toHaveProperty('REVIEW_SENTINEL');
+		const sanitizedDual = sanitizeBrowserEnvironment(
+			{ PATH: '/bin', KEY_MAIN: 'secret-main', KEY_LOWER: 'secret-lower' },
+			altCase.requiredKeyEnvVars
+		);
+		expect(sanitizedDual).not.toHaveProperty('KEY_MAIN');
+		expect(sanitizedDual).not.toHaveProperty('KEY_LOWER');
+
+		// __proto__ is a valid POSIX env var name and must be forwarded as an enumerable own property
+		// in both preflight and paid modes, stripped from non-stack children, and rejected when absent.
+		const protoConfig = parseInstanceSurfaceConfig(
+			JSON.stringify({
+				player: { credential: 'proto-bearer' },
+				model_registry: {
+					endpoints: {
+						p: { provider: 'openai', model: 'm1', api_key_env: '__proto__' }
+					}
+				}
+			})
+		);
+		expect(protoConfig.requiredKeyEnvVars).toEqual(['__proto__']);
+
+		const preflightProtoKeys = buildPreflightProviderKeys(protoConfig.requiredKeyEnvVars);
+		expect(Object.prototype.hasOwnProperty.call(preflightProtoKeys, '__proto__')).toBe(true);
+		expect(preflightProtoKeys['__proto__']).toBe('preflight-no-provider-key');
+		const preflightGoEnv = buildGoEnvironment(
+			{ PATH: '/bin' },
+			preflightProtoKeys,
+			protoConfig.requiredKeyEnvVars
+		);
+		expect(Object.getPrototypeOf(preflightGoEnv)).toBeNull();
+		expect(Object.prototype.hasOwnProperty.call(preflightGoEnv, '__proto__')).toBe(true);
+		expect(preflightGoEnv['__proto__']).toBe('preflight-no-provider-key');
+
+		// Absent __proto__ on a plain object must fail closed instead of reading Object.prototype.
+		expect(() =>
+			requirePaidRunnerEnvironment({ SEMMACHINA_PAID_SMOKE: '1' }, protoConfig.requiredKeyEnvVars)
+		).toThrow(/__proto__ is empty/);
+
+		const paidInputEnv: Record<string, string | undefined> = Object.create(null);
+		paidInputEnv.PATH = '/bin';
+		paidInputEnv.SEMMACHINA_PAID_SMOKE = '1';
+		paidInputEnv['__proto__'] = 'paid-proto-secret';
+		const paidProtoKeys = requirePaidRunnerEnvironment(
+			paidInputEnv,
+			protoConfig.requiredKeyEnvVars
+		);
+		expect(Object.prototype.hasOwnProperty.call(paidProtoKeys, '__proto__')).toBe(true);
+		expect(paidProtoKeys['__proto__']).toBe('paid-proto-secret');
+		const paidGoEnv = buildGoEnvironment(
+			paidInputEnv,
+			paidProtoKeys,
+			protoConfig.requiredKeyEnvVars
+		);
+		expect(Object.getPrototypeOf(paidGoEnv)).toBeNull();
+		expect(Object.prototype.hasOwnProperty.call(paidGoEnv, '__proto__')).toBe(true);
+		expect(paidGoEnv['__proto__']).toBe('paid-proto-secret');
+
+		const sanitizedProto = sanitizeBrowserEnvironment(paidInputEnv, protoConfig.requiredKeyEnvVars);
+		expect(Object.getPrototypeOf(sanitizedProto)).toBeNull();
+		expect(Object.prototype.hasOwnProperty.call(sanitizedProto, '__proto__')).toBe(false);
+		expect(sanitizedProto['__proto__']).toBeUndefined();
+
+		const probeProto = buildPrerequisiteProbeEnvironment(
+			paidInputEnv,
+			protoConfig.requiredKeyEnvVars
+		);
+		expect(Object.getPrototypeOf(probeProto)).toBeNull();
+		expect(Object.prototype.hasOwnProperty.call(probeProto, '__proto__')).toBe(false);
 
 		for (const invalid of [
 			JSON.stringify({
@@ -683,6 +750,14 @@ describe('real Bellweather surface runner contracts', () => {
 					}
 				}
 			}),
+			// Exact duplicate raw JSON keys that JSON.parse would otherwise collapse silently.
+			'{"player":{"credential":"a"},"player":{"credential":"b"}}',
+			'{"player":{"credential":"a","credential":"b"}}',
+			'{"player":{"credential":"a"},"model_registry":{"endpoints":{"e":{"provider":"openai","model":"m","api_key_env":"A","api_key_env":"B"}}}}',
+			'{"player":{"credential":"a"},"model_registry":{"endpoints":{"main":{"provider":"openai","model":"m","api_key_env":"A"},"main":{"provider":"openai","model":"m","api_key_env":"B"}}}}',
+			// Non-ASCII Unicode simple case-folding spellings that Go encoding/json would otherwise match.
+			'{"player":{"credential":"a"},"model_registry":{"endpoint\\u017f":{"e":{"provider":"openai","model":"m","api_key_env":"HIDDEN"}}}}',
+			'{"player":{"credential":"a"},"model_registry":{"endpoints":{"e":{"provider":"openai","model":"m","api_\\u212aey_env":"HIDDEN"}}}}',
 			JSON.stringify({
 				player: { credential: 'a' },
 				model_registry: {

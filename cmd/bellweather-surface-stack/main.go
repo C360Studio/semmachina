@@ -340,27 +340,33 @@ func requiredAPIKeyEnvVars(cfg boot.Config) ([]string, error) {
 	return names, nil
 }
 
-// validateInstanceConfigJSON rejects duplicate or case-colliding keys on the
-// player, model_registry, and endpoint objects so Go's case-insensitive
-// encoding/json decoder cannot silently mask an ambiguous alias that Node's
-// runner also inspects.
+// validateInstanceConfigJSON enforces cross-language JSON key rules on the raw
+// instance config before boot.LoadConfig runs:
+//   - Go struct objects (root, player, model_registry, and each endpoint struct)
+//     must use ASCII-only field names (preventing Unicode simple case-folding
+//     divergence such as U+017F -> 's' or U+212A -> 'k' between Go's
+//     encoding/json and Node's launcher) and reject exact duplicates or
+//     ASCII case-colliding aliases.
+//   - Map objects (model_registry.endpoints) preserve case-sensitive operator
+//     endpoint names (e.g. "Main" and "main" are distinct) and reject only
+//     exact duplicate raw JSON keys.
 func validateInstanceConfigJSON(raw []byte) error {
-	root, err := decodeUniqueCaseObject(raw, "instance config")
+	root, err := decodeRawJSONObject(raw, "instance config", true)
 	if err != nil {
 		return err
 	}
 	if playerRaw, ok := root["player"]; ok && !isJSONNull(playerRaw) {
-		if _, err := decodeUniqueCaseObject(playerRaw, "player"); err != nil {
+		if _, err := decodeRawJSONObject(playerRaw, "player", true); err != nil {
 			return err
 		}
 	}
 	if registryRaw, ok := root["model_registry"]; ok && !isJSONNull(registryRaw) {
-		registryObj, err := decodeUniqueCaseObject(registryRaw, "model_registry")
+		registryObj, err := decodeRawJSONObject(registryRaw, "model_registry", true)
 		if err != nil {
 			return err
 		}
 		if endpointsRaw, ok := registryObj["endpoints"]; ok && !isJSONNull(endpointsRaw) {
-			endpointsObj, err := decodeUniqueCaseObject(endpointsRaw, "model_registry.endpoints")
+			endpointsObj, err := decodeRawJSONObject(endpointsRaw, "model_registry.endpoints", false)
 			if err != nil {
 				return err
 			}
@@ -368,7 +374,7 @@ func validateInstanceConfigJSON(raw []byte) error {
 				if isJSONNull(epRaw) {
 					continue
 				}
-				if _, err := decodeUniqueCaseObject(epRaw, "model_registry.endpoints."+endpointName); err != nil {
+				if _, err := decodeRawJSONObject(epRaw, "model_registry.endpoints."+endpointName, true); err != nil {
 					return err
 				}
 			}
@@ -377,7 +383,16 @@ func validateInstanceConfigJSON(raw []byte) error {
 	return nil
 }
 
-func decodeUniqueCaseObject(raw []byte, label string) (map[string]json.RawMessage, error) {
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeRawJSONObject(raw []byte, label string, structKeys bool) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
@@ -397,19 +412,31 @@ func decodeUniqueCaseObject(raw []byte, label string) (map[string]json.RawMessag
 		if !ok {
 			return nil, fmt.Errorf("%s key must be a string", label)
 		}
-		lower := strings.ToLower(key)
-		if _, exists := fields[lower]; exists {
-			return nil, fmt.Errorf("%s contains ambiguous alias for field %q", label, lower)
+		canonicalKey := key
+		if structKeys {
+			if !isASCIIString(key) {
+				return nil, fmt.Errorf("%s contains non-ASCII field name %q", label, key)
+			}
+			canonicalKey = strings.ToLower(key)
+		}
+		if _, exists := fields[canonicalKey]; exists {
+			if structKeys {
+				return nil, fmt.Errorf("%s contains ambiguous alias for field %q", label, canonicalKey)
+			}
+			return nil, fmt.Errorf("%s contains duplicate key %q", label, canonicalKey)
 		}
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
 			return nil, fmt.Errorf("%s.%s malformed: %w", label, key, err)
 		}
-		fields[lower] = val
+		fields[canonicalKey] = val
 	}
 	endTok, err := dec.Token()
 	if err != nil || endTok != json.Delim('}') {
 		return nil, fmt.Errorf("%s is malformed", label)
+	}
+	if extraTok, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%s has unexpected trailing token %v", label, extraTok)
 	}
 	return fields, nil
 }

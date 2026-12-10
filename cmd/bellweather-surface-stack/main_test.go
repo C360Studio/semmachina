@@ -168,20 +168,49 @@ const {
   parseInstanceSurfaceConfig,
   sanitizeBrowserEnvironment,
   buildPrerequisiteProbeEnvironment,
-  buildPreflightProviderKeys
+  buildPreflightProviderKeys,
+  buildGoEnvironment,
+  requirePaidRunnerEnvironment
 } = await import(pathToFileURL(process.argv[1]).href);
 try {
   const parsed = parseInstanceSurfaceConfig(process.argv[2]);
-  const sampleEnv = { PATH: '/bin', GEMINI_API_KEY: 'gem', REVIEW_SENTINEL: 'rev', CUSTOM_KEY: 'cust' };
+  const sampleEnv = Object.create(null);
+  sampleEnv.PATH = '/bin';
+  sampleEnv.SEMMACHINA_PAID_SMOKE = '1';
+  sampleEnv.GEMINI_API_KEY = 'gem';
+  sampleEnv.REVIEW_SENTINEL = 'rev';
+  sampleEnv.CUSTOM_KEY = 'cust';
+  sampleEnv.KEY_MAIN = 'main-secret';
+  sampleEnv.KEY_LOWER = 'lower-secret';
+  sampleEnv['__proto__'] = 'proto-secret';
   const sanitized = sanitizeBrowserEnvironment(sampleEnv, parsed.requiredKeyEnvVars);
   const probeEnv = buildPrerequisiteProbeEnvironment(sampleEnv, parsed.requiredKeyEnvVars);
   const preflightKeys = buildPreflightProviderKeys(parsed.requiredKeyEnvVars);
-  process.stdout.write(JSON.stringify({ ok: true, parsed, sanitized, probeEnv, preflightKeys }));
+  const preflightGoEnv = buildGoEnvironment(sampleEnv, preflightKeys, parsed.requiredKeyEnvVars);
+  const paidKeys = requirePaidRunnerEnvironment(sampleEnv, parsed.requiredKeyEnvVars);
+  const paidGoEnv = buildGoEnvironment(sampleEnv, paidKeys, parsed.requiredKeyEnvVars);
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    parsed,
+    sanitizedKeys: Object.keys(sanitized),
+    probeKeys: Object.keys(probeEnv),
+    preflightGoEntries: Object.entries(preflightGoEnv),
+    paidGoEntries: Object.entries(paidGoEnv)
+  }));
 } catch (err) {
   process.stdout.write(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
 }
 `
-	runNode := func(t *testing.T, rawJSON string) (bool, []string, string, map[string]string, map[string]string, map[string]string) {
+	type nodeResult struct {
+		ok                 bool
+		keys               []string
+		bearer             string
+		sanitizedKeys      map[string]bool
+		probeKeys          map[string]bool
+		preflightGoEntries map[string]string
+		paidGoEntries      map[string]string
+	}
+	runNode := func(t *testing.T, rawJSON string) nodeResult {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", nodeScript, contractPath, rawJSON)
 		out, err := cmd.CombinedOutput()
@@ -194,35 +223,62 @@ try {
 				PlayerBearer       string   `json:"playerBearer"`
 				RequiredKeyEnvVars []string `json:"requiredKeyEnvVars"`
 			} `json:"parsed"`
-			Sanitized     map[string]string `json:"sanitized"`
-			ProbeEnv      map[string]string `json:"probeEnv"`
-			PreflightKeys map[string]string `json:"preflightKeys"`
+			SanitizedKeys      []string    `json:"sanitizedKeys"`
+			ProbeKeys          []string    `json:"probeKeys"`
+			PreflightGoEntries [][2]string `json:"preflightGoEntries"`
+			PaidGoEntries      [][2]string `json:"paidGoEntries"`
 		}
 		if err := json.Unmarshal(out, &res); err != nil {
 			t.Fatalf("decode node parity output %s: %v", out, err)
 		}
-		return res.OK, res.Parsed.RequiredKeyEnvVars, res.Parsed.PlayerBearer, res.Sanitized, res.ProbeEnv, res.PreflightKeys
+		outRes := nodeResult{
+			ok:                 res.OK,
+			keys:               res.Parsed.RequiredKeyEnvVars,
+			bearer:             res.Parsed.PlayerBearer,
+			sanitizedKeys:      make(map[string]bool, len(res.SanitizedKeys)),
+			probeKeys:          make(map[string]bool, len(res.ProbeKeys)),
+			preflightGoEntries: make(map[string]string, len(res.PreflightGoEntries)),
+			paidGoEntries:      make(map[string]string, len(res.PaidGoEntries)),
+		}
+		for _, k := range res.SanitizedKeys {
+			outRes.sanitizedKeys[k] = true
+		}
+		for _, k := range res.ProbeKeys {
+			outRes.probeKeys[k] = true
+		}
+		for _, pair := range res.PreflightGoEntries {
+			outRes.preflightGoEntries[pair[0]] = pair[1]
+		}
+		for _, pair := range res.PaidGoEntries {
+			outRes.paidGoEntries[pair[0]] = pair[1]
+		}
+		return outRes
 	}
-	runGo := func(rawJSON string) (bool, []string, string) {
+	runGo := func(rawJSON string) (bool, []string, string, int) {
 		if err := validateInstanceConfigJSON([]byte(rawJSON)); err != nil {
-			return false, nil, ""
+			return false, nil, "", 0
 		}
 		cfg, err := boot.LoadConfig([]byte(rawJSON))
 		if err != nil {
-			return false, nil, ""
+			return false, nil, "", 0
 		}
 		keys, err := requiredAPIKeyEnvVars(cfg)
 		if err != nil {
-			return false, nil, ""
+			return false, nil, "", 0
 		}
-		return true, keys, cfg.Player.Credential
+		epCount := 0
+		if cfg.Models != nil {
+			epCount = len(cfg.Models.Endpoints)
+		}
+		return true, keys, cfg.Player.Credential, epCount
 	}
 
 	validCases := []struct {
-		name       string
-		rawJSON    string
-		wantKeys   []string
-		wantBearer string
+		name          string
+		rawJSON       string
+		wantKeys      []string
+		wantBearer    string
+		wantEndpoints int
 	}{
 		{
 			name: "alternate casing across player, registry, and endpoint fields",
@@ -237,8 +293,9 @@ try {
 					"defaults": {"model": "alt"}
 				}
 			}`,
-			wantKeys:   []string{"REVIEW_SENTINEL"},
-			wantBearer: "alt-case-bearer",
+			wantKeys:      []string{"REVIEW_SENTINEL"},
+			wantBearer:    "alt-case-bearer",
+			wantEndpoints: 1,
 		},
 		{
 			name: "canonical lowercase fields",
@@ -253,32 +310,74 @@ try {
 					"defaults": {"model": "custom"}
 				}
 			}`,
-			wantKeys:   []string{"CUSTOM_KEY"},
-			wantBearer: "lower-bearer",
+			wantKeys:      []string{"CUSTOM_KEY"},
+			wantBearer:    "lower-bearer",
+			wantEndpoints: 1,
+		},
+		{
+			name: "case-sensitive distinct endpoint map keys Main and main both survive",
+			rawJSON: `{
+				"org": "c360",
+				"world_ns": "starter-case-endpoints",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "dual-bearer"},
+				"model_registry": {
+					"endpoints": {
+						"Main": {"provider": "openai", "url": "http://127.0.0.1:11434/v1", "model": "m1", "api_key_env": "KEY_MAIN", "max_tokens": 8192},
+						"main": {"provider": "openai", "url": "http://127.0.0.1:11434/v1", "model": "m2", "API_KEY_ENV": "KEY_LOWER", "max_tokens": 8192}
+					},
+					"defaults": {"model": "Main"}
+				}
+			}`,
+			wantKeys:      []string{"KEY_LOWER", "KEY_MAIN"},
+			wantBearer:    "dual-bearer",
+			wantEndpoints: 2,
+		},
+		{
+			name: "proto env var name forwarded as own entry in preflight and paid modes",
+			rawJSON: `{
+				"org": "c360",
+				"world_ns": "starter-proto",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "proto-bearer"},
+				"model_registry": {
+					"endpoints": {
+						"proto": {"provider": "openai", "url": "http://127.0.0.1:11434/v1", "model": "m1", "api_key_env": "__proto__", "max_tokens": 8192}
+					},
+					"defaults": {"model": "proto"}
+				}
+			}`,
+			wantKeys:      []string{"__proto__"},
+			wantBearer:    "proto-bearer",
+			wantEndpoints: 1,
 		},
 	}
 	for _, tc := range validCases {
 		t.Run(tc.name, func(t *testing.T) {
-			goOK, goKeys, goBearer := runGo(tc.rawJSON)
-			nodeOK, nodeKeys, nodeBearer, sanitized, probeEnv, preflightKeys := runNode(t, tc.rawJSON)
-			if !goOK || !nodeOK {
-				t.Fatalf("parity mismatch: goOK=%v nodeOK=%v", goOK, nodeOK)
+			goOK, goKeys, goBearer, goEndpoints := runGo(tc.rawJSON)
+			node := runNode(t, tc.rawJSON)
+			if !goOK || !node.ok {
+				t.Fatalf("parity mismatch: goOK=%v nodeOK=%v", goOK, node.ok)
 			}
-			if goBearer != tc.wantBearer || nodeBearer != tc.wantBearer {
-				t.Fatalf("bearer mismatch: go=%q node=%q want=%q", goBearer, nodeBearer, tc.wantBearer)
+			if goEndpoints != tc.wantEndpoints {
+				t.Fatalf("endpoint count = %d, want %d", goEndpoints, tc.wantEndpoints)
 			}
-			if !slices.Equal(goKeys, tc.wantKeys) || !slices.Equal(nodeKeys, tc.wantKeys) {
-				t.Fatalf("keys mismatch: go=%v node=%v want=%v", goKeys, nodeKeys, tc.wantKeys)
+			if goBearer != tc.wantBearer || node.bearer != tc.wantBearer {
+				t.Fatalf("bearer mismatch: go=%q node=%q want=%q", goBearer, node.bearer, tc.wantBearer)
+			}
+			if !slices.Equal(goKeys, tc.wantKeys) || !slices.Equal(node.keys, tc.wantKeys) {
+				t.Fatalf("keys mismatch: go=%v node=%v want=%v", goKeys, node.keys, tc.wantKeys)
 			}
 			for _, key := range tc.wantKeys {
-				if _, leaked := sanitized[key]; leaked {
+				if node.sanitizedKeys[key] {
 					t.Fatalf("sanitized non-stack env leaked %s", key)
 				}
-				if _, leaked := probeEnv[key]; leaked {
+				if node.probeKeys[key] {
 					t.Fatalf("probe env leaked %s", key)
 				}
-				if preflightKeys[key] == "" {
-					t.Fatalf("preflight placeholder missing for %s", key)
+				if node.preflightGoEntries[key] != "preflight-no-provider-key" {
+					t.Fatalf("preflight Go env missing own entry for %s: got %q", key, node.preflightGoEntries[key])
+				}
+				if node.paidGoEntries[key] == "" {
+					t.Fatalf("paid Go env missing own entry for %s", key)
 				}
 			}
 		})
@@ -306,6 +405,47 @@ try {
 			}`,
 		},
 		{
+			name: "duplicate identical raw key on endpoint struct",
+			rawJSON: `{
+				"org": "c360", "world_ns": "dup-raw",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer"},
+				"model_registry": {"endpoints": {"e": {"provider": "openai", "model": "m", "api_key_env": "FIRST_KEY", "api_key_env": "SECOND_KEY"}}, "defaults": {"model": "e"}}
+			}`,
+		},
+		{
+			name: "duplicate identical raw key on endpoints map",
+			rawJSON: `{
+				"org": "c360", "world_ns": "dup-map",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer"},
+				"model_registry": {"endpoints": {"main": {"provider": "openai", "model": "m", "api_key_env": "FIRST_KEY"}, "main": {"provider": "openai", "model": "m", "api_key_env": "SECOND_KEY"}}, "defaults": {"model": "main"}}
+			}`,
+		},
+		{
+			name: "duplicate identical raw key on root object",
+			rawJSON: `{
+				"org": "c360", "world_ns": "dup-root",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer1"},
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer2"},
+				"model_registry": {"endpoints": {"e": {"provider": "openai", "model": "m"}}, "defaults": {"model": "e"}}
+			}`,
+		},
+		{
+			name: "unicode simple case folding U+017F long s on endpoints field",
+			rawJSON: `{
+				"org": "c360", "world_ns": "unicode-s",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer"},
+				"model_registry": {"endpoint\u017f": {"e": {"provider": "openai", "url": "http://127.0.0.1:11434/v1", "model": "m", "api_key_env": "HIDDEN_KEY", "max_tokens": 8192}}, "defaults": {"model": "e"}}
+			}`,
+		},
+		{
+			name: "unicode simple case folding U+212A kelvin sign on api_key_env field",
+			rawJSON: `{
+				"org": "c360", "world_ns": "unicode-k",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer"},
+				"model_registry": {"endpoints": {"e": {"provider": "openai", "url": "http://127.0.0.1:11434/v1", "model": "m", "api_\u212aey_env": "HIDDEN_KEY", "max_tokens": 8192}}, "defaults": {"model": "e"}}
+			}`,
+		},
+		{
 			name: "whitespace padded api_key_env",
 			rawJSON: `{
 				"org": "c360", "world_ns": "ws",
@@ -324,10 +464,10 @@ try {
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			goOK, _, _ := runGo(tc.rawJSON)
-			nodeOK, _, _, _, _, _ := runNode(t, tc.rawJSON)
-			if goOK || nodeOK {
-				t.Fatalf("invalid config %s must fail closed in both Go and Node (goOK=%v nodeOK=%v)", tc.name, goOK, nodeOK)
+			goOK, _, _, _ := runGo(tc.rawJSON)
+			node := runNode(t, tc.rawJSON)
+			if goOK || node.ok {
+				t.Fatalf("invalid config %s must fail closed in both Go and Node (goOK=%v nodeOK=%v)", tc.name, goOK, node.ok)
 			}
 		})
 	}

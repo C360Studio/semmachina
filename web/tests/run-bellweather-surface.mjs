@@ -234,7 +234,9 @@ async function main() {
 			// .env is optional until credentials are configured.
 		}
 		const missingKeys = requiredKeyEnvVars.filter((keyName) => {
-			const value = process.env[keyName];
+			const value = Object.prototype.hasOwnProperty.call(process.env, keyName)
+				? process.env[keyName]
+				: undefined;
 			return typeof value !== 'string' || value.trim() === '';
 		});
 		if (missingKeys.length > 0) {
@@ -331,12 +333,13 @@ async function main() {
 								'surface controller',
 								spawn(process.execPath, surfaceServerCommandArguments(), {
 									cwd: webRoot,
-									env: {
-										...cleanEnvironment,
-										...(demo
+									env: Object.assign(
+										Object.create(null),
+										cleanEnvironment,
+										demo
 											? buildDemoWebServerEnvironment(manifest, demoCredential, playerBearer)
-											: buildWebServerEnvironment(manifest, playerBearer))
-									},
+											: buildWebServerEnvironment(manifest, playerBearer)
+									),
 									stdio: 'inherit',
 									detached
 								})
@@ -388,13 +391,14 @@ async function main() {
 							'demo browser',
 							spawn(process.execPath, demoArguments, {
 								cwd: webRoot,
-								env: {
-									...cleanEnvironment,
-									...buildDemoBrowserEnvironment(manifest, demoCredential),
-									...(demoCloseSignal === undefined
+								env: Object.assign(
+									Object.create(null),
+									cleanEnvironment,
+									buildDemoBrowserEnvironment(manifest, demoCredential),
+									demoCloseSignal === undefined
 										? {}
-										: { REAL_SURFACE_DEMO_CLOSE_SIGNAL_PATH: demoCloseSignal.path })
-								},
+										: { REAL_SURFACE_DEMO_CLOSE_SIGNAL_PATH: demoCloseSignal.path }
+								),
 								stdio: ['ignore', 'pipe', 'ignore'],
 								detached
 							})
@@ -421,12 +425,13 @@ async function main() {
 							[playwrightCLI, 'test', '--config', 'playwright.real.config.ts'],
 							{
 								cwd: webRoot,
-								env: {
-									...cleanEnvironment,
-									...buildBrowserTestEnvironment(manifest),
-									...(preflight ? { REAL_SURFACE_PREFLIGHT: '1' } : {}),
-									...(interruptProof ? { REAL_SURFACE_INTERRUPT_PROOF: '1' } : {})
-								},
+								env: Object.assign(
+									Object.create(null),
+									cleanEnvironment,
+									buildBrowserTestEnvironment(manifest),
+									preflight ? { REAL_SURFACE_PREFLIGHT: '1' } : {},
+									interruptProof ? { REAL_SURFACE_INTERRUPT_PROOF: '1' } : {}
+								),
 								stdio: 'inherit',
 								detached
 							}
