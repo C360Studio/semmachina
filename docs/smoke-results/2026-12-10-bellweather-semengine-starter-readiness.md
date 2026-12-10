@@ -3,11 +3,11 @@
 ## Result
 
 **Passed.** Token-free workstation readiness rehearsal completed on `SemEngine v0.1.0-alpha.16`
-(NATS `2.15.3-alpine`) at candidate revision `b1366bd7f6aff7ed3fe4fb640025389b1beb6433` with zero
+(NATS `2.15.3-alpine`) at candidate revision `7120d22dac8cfd495152a7e138a546fd5ee937ec` with zero
 provider credentials and zero API spend.
 
 Commands executed on the workstation (`darwin`, Go 1.26, Docker Desktop, Node/npm, Playwright
-Chromium) at `b1366bd7f6aff7ed3fe4fb640025389b1beb6433`:
+Chromium) at `7120d22dac8cfd495152a7e138a546fd5ee937ec`:
 
 ```sh
 task play -- --check
@@ -37,14 +37,14 @@ Exited `0` with all six workstation checks green:
 
 ### 2. Action-free real-stack preflight (`task smoke:surface:preflight`)
 
-Exited `0` in `37s` with no provider key and no player action submitted:
+Exited `0` in `28s` with no provider key and no player action submitted:
 
 - `web/tests/prove-gateway-warmup.mjs` passed:
   `OK: real SemEngine graph-gateway to /api/world warmup 503 and permanent 502 classification`.
 - `web/tests/run-bellweather-surface.mjs --preflight` built the SvelteKit adapter-node surface,
   booted a fresh Bellweather engine on `SemEngine v0.1.0-alpha.16` and `nats:2.15.3-alpine`,
   verified unauthenticated projection refusal (`401`), `/play` login, schematic map, unconfigured
-  clock state, latest-result retrieval, and sign-out (`1 passed` in `1.9s`).
+  clock state, latest-result retrieval, and sign-out (`1 passed` in `1.1s`).
 
 Closed checkpoints reached in order:
 
@@ -71,7 +71,7 @@ browser_tests_complete
 
 ### 3. Full CI gate (`task default`)
 
-Exited `0` in `12m16s` at candidate revision `b1366bd7f6aff7ed3fe4fb640025389b1beb6433`, counting
+Exited `0` in `11m25s` at candidate revision `7120d22dac8cfd495152a7e138a546fd5ee937ec`, counting
 directly toward issue `#12`'s gate at the same revision:
 
 - `ateam:doctor`: passed (`v0.4.16`, `0` violations).
@@ -83,18 +83,20 @@ directly toward issue `#12`'s gate at the same revision:
   and `surface deployment isolation` all passed.
 - `spec:check`: OpenSpec `1.7.0` strict validation passed (`21/21` items) and
   `ateam state spec-check` passed.
-- `test:all-tags`: `3605` test outcomes across `34` packages, `0` skipped (floor `1500`),
+- `test:all-tags`: `3620` test outcomes across `34` packages, `0` skipped (floor `1500`),
   including all Docker real-infrastructure Go lanes, `TestE2E_BellweatherMysteryCompanionAcceptance`,
   protected mystery predicate real-ingest contract proof (upstream write-seam enforcement tracked in
   `C360Studio/semengine#938`), revision-fenced companion hint resets (including >256 holder lookup
-  prefix pagination), and durable KV companion dispatch fencing (`PERSONA_DISPATCH_<world_ns>`,
-  including lease-bounded sends, bounded `CallErr` and lossless SHA-256-verified raw-wire KV
-  chunking bounded by construction to `modelwire.MaxResponseBytes = 8 MiB` for oversized >1 MiB /
-  4 MiB literal `<`/`>`/`&` multi-tool-call responses preserving exact dispatch order and original
-  usage across restart, 600 KiB HTTP 400 / 600 KiB `extra_content` / 600 KiB JSON whitespace
-  handling, strict spend-envelope attribution validation on `Responded`, exact-emptiness bijective
-  NATS-KV-safe `TaskID` encoding including whitespace-only IDs, and alternate-role restart conflict
-  refusal).
+  prefix pagination and interrupted `world-import` -> `companion-hint-ladder` source-transition
+  recovery across `ResetHintForKnowledge`, `AdvanceHint`, and `ResetHint`), and durable KV companion
+  dispatch fencing (`PERSONA_DISPATCH_<world_ns>`, including lease-bounded sends, bounded `CallErr`
+  and lossless SHA-256-verified raw-wire KV chunking bounded by construction to
+  `modelwire.MaxResponseBytes = 8 MiB` for oversized >1 MiB / 4 MiB literal `<`/`>`/`&`
+  multi-tool-call responses preserving exact dispatch order and original usage across restart,
+  600 KiB HTTP 400 / 600 KiB `extra_content` / 600 KiB JSON whitespace handling, strict
+  spend-envelope attribution validation on `Responded`, length-bounded (`<= 128` bytes via `sha_`)
+  exact-emptiness NATS-KV-safe `TaskID` encoding including whitespace-only and 8,000-byte IDs, and
+  alternate-role restart conflict refusal).
 - `frontend:test`: `699/699` server unit tests (`24` files), `36/36` browser component tests
   (`5` files), and `12/12` Playwright E2E tests passed.
 
