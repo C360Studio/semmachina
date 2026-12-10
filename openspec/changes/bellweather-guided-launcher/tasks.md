@@ -1,6 +1,6 @@
 ## 1. Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — Approve `proposal.md`, `design.md`, and the `player-session-surface` and `runtime-composition` spec deltas at the current `spec:queue` digest.
+- [x] 1.1 Approve `proposal.md`, `design.md`, and the `player-session-surface` and `runtime-composition` spec deltas at the current `spec:queue` digest.
 
 ## 2. World-Package-Agnostic Read Surface, Selected-Config Key Validation, and Optional Mystery Diagnostics (D2, D4)
 

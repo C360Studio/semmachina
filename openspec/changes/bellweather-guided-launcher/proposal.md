@@ -1,6 +1,7 @@
 # Guided Bellweather Local Launcher with Prerequisite Checks, Spend Consent, and World-Agnostic Read Surface
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:a6b0bbdd214a
 
 ## Decisions you are making by approving
 
