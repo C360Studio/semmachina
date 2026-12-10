@@ -13,8 +13,8 @@ untouched in [`docs/runbooks/semstreams-beta160-migration.md`](semstreams-beta16
 
 | Item | Required value |
 | --- | --- |
-| SemEngine module & tag | `github.com/c360studio/semengine v0.1.0-alpha.15` |
-| `world.EngineVersion` | `v0.1.0-alpha.15` (`internal/world/compat.go`) |
+| SemEngine module & tag | `github.com/c360studio/semengine v0.1.0-alpha.16` |
+| `world.EngineVersion` | `v0.1.0-alpha.16` (`internal/world/compat.go`) |
 | NATS server image | `nats:2.15.3-alpine` (`2.15.3`) |
 | Entity ID grammar | ADR-102 six-part `{org}.{platform}.{world_ns}.{domain}.{type}.{local_id}` |
 | Persona fragment store | World-scoped NATS KV bucket `PERSONAS_<world_ns>` |
