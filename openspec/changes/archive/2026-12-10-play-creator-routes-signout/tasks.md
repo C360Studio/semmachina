@@ -19,7 +19,7 @@
 ## 5. Verify & Close
 
 - [x] 5.1 Run `task verify` and `task smoke:surface:preflight` in the worktree with zero skips and verify clean browser authority boundaries.
-- [ ] 5.2 Archive `openspec/changes/play-creator-routes-signout` to `openspec/changes/archive/<date>-play-creator-routes-signout/` in one docs-only commit after the approving review record and before arming auto-merge.
+- [x] 5.2 Archive `openspec/changes/play-creator-routes-signout` to `openspec/changes/archive/<date>-play-creator-routes-signout/` in one docs-only commit after the approving review record and before arming auto-merge.
 
 ## 6. Round-1–3 Review History (Superseded by Section 9 Owner Decision)
 
