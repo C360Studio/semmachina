@@ -404,6 +404,12 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	}
 	defer r.releaseSlot(task.TaskID, slot)
 
+	digestHex := encodeDigest(digest)
+	existingRec, existingRev, hasDurable, err := r.lookupDurableDispatch(ctx, task, digestHex)
+	if err != nil {
+		return err
+	}
+
 	if buf != nil && len(buf.spends) > 0 {
 		if err := r.flushSpends(ctx, spendSubject, buf.spends); err != nil {
 			return fmt.Errorf("publish pending model spend events: %w", err)
@@ -423,8 +429,9 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 
 	if Role(task.Role) == RoleCompanion {
 		return r.executeCompanionTask(
-			ctx, task, loopID, encodeDigest(digest), budget, perCallTimeout,
+			ctx, task, loopID, digestHex, budget, perCallTimeout,
 			spendSubject, wireTools, allowedTools, toolChoice,
+			existingRec, existingRev, hasDurable,
 		)
 	}
 
@@ -504,6 +511,28 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	return nil
 }
 
+func (r *Runner) lookupDurableDispatch(
+	ctx context.Context, task *payload.TaskMessage, digestHex string,
+) (DispatchRecord, uint64, bool, error) {
+	rec, rev, err := r.dispatch.Get(ctx, task.TaskID)
+	if err != nil {
+		if errors.Is(err, ErrDispatchNotFound) {
+			return DispatchRecord{}, 0, false, nil
+		}
+		if errors.Is(err, ErrDispatchCorrupt) {
+			return DispatchRecord{}, 0, false, natsclient.TerminateDelivery(err)
+		}
+		return DispatchRecord{}, 0, false, fmt.Errorf("read persona dispatch record: %w", err)
+	}
+	if rec.Role != task.Role || rec.TaskDigest != digestHex {
+		return DispatchRecord{}, 0, false, natsclient.TerminateDelivery(fmt.Errorf(
+			"conflicting task delivery for dispatched task %q (role %q vs durable role %q): envelope identity does not match originating task",
+			task.TaskID, task.Role, rec.Role,
+		))
+	}
+	return rec, rev, true, nil
+}
+
 func (r *Runner) executeCompanionTask(
 	ctx context.Context,
 	task *payload.TaskMessage,
@@ -514,13 +543,12 @@ func (r *Runner) executeCompanionTask(
 	wireTools []modelwire.Tool,
 	allowedTools map[string]bool,
 	toolChoice any,
+	existing DispatchRecord,
+	existingRev uint64,
+	hasDurable bool,
 ) error {
-	existing, rev, getErr := r.dispatch.Get(ctx, task.TaskID)
-	if getErr == nil {
-		return r.handleExistingCompanionRecord(ctx, task, loopID, digestHex, spendSubject, allowedTools, existing, rev)
-	}
-	if !errors.Is(getErr, ErrDispatchNotFound) {
-		return fmt.Errorf("read companion dispatch record: %w", getErr)
+	if hasDurable {
+		return r.handleExistingCompanionRecord(ctx, task, loopID, digestHex, spendSubject, allowedTools, existing, existingRev)
 	}
 
 	resolved, chatClient, messages, ready, err := r.initProvider(ctx, task, loopID, budget, nil)
@@ -535,9 +563,9 @@ func (r *Runner) executeCompanionTask(
 		chatClient = wireClient.SingleAttemptNoRedirect()
 	}
 
-	leaseDur := perCallTimeout
-	if leaseDur <= 0 {
-		leaseDur = CompanionTimeout
+	callTimeout := perCallTimeout
+	if callTimeout <= 0 {
+		callTimeout = CompanionTimeout
 	}
 	reserved := DispatchRecord{
 		TaskID:     task.TaskID,
@@ -546,24 +574,34 @@ func (r *Runner) executeCompanionTask(
 		TaskDigest: digestHex,
 		OwnerID:    r.instanceID,
 		State:      DispatchStateReserved,
-		LeaseUntil: r.now().UTC().Add(leaseDur),
+		LeaseUntil: r.now().UTC().Add(callTimeout + DispatchPersistMargin),
 		Iteration:  1,
-		Messages:   cloneMessages(messages),
 	}
 	rev, createErr := r.dispatch.Create(ctx, task.TaskID, reserved)
 	if createErr != nil {
 		if errors.Is(createErr, ErrDispatchExists) {
-			rec, existingRev, reloadErr := r.dispatch.Get(ctx, task.TaskID)
+			rec, reloadRev, found, reloadErr := r.lookupDurableDispatch(ctx, task, digestHex)
 			if reloadErr != nil {
-				return fmt.Errorf("reload companion dispatch record: %w", reloadErr)
+				return reloadErr
 			}
-			return r.handleExistingCompanionRecord(ctx, task, loopID, digestHex, spendSubject, allowedTools, rec, existingRev)
+			if !found {
+				return ErrDispatchNotFound
+			}
+			return r.handleExistingCompanionRecord(ctx, task, loopID, digestHex, spendSubject, allowedTools, rec, reloadRev)
 		}
 		return fmt.Errorf("reserve companion dispatch: %w", createErr)
 	}
 
+	// Bound the HTTP send strictly inside (LeaseUntil - DispatchPersistMargin)
+	// using the post-Create clock so a slow Create never leaves a live POST
+	// running past its reservation lease.
+	sendBudget := reserved.LeaseUntil.Add(-DispatchPersistMargin).Sub(r.now().UTC())
+	if sendBudget <= 0 {
+		return fmt.Errorf("companion dispatch lease exhausted before send: %w", context.DeadlineExceeded)
+	}
+
 	inv, buildErr := r.invokeModel(ctx, chatClient, resolved.Model, task, loopID, 1,
-		perCallTimeout, messages, wireTools, toolChoice)
+		sendBudget, messages, wireTools, toolChoice)
 	if buildErr != nil {
 		return fmt.Errorf("build companion spend events: %w", buildErr)
 	}
@@ -574,20 +612,18 @@ func (r *Runner) executeCompanionTask(
 		return ctx.Err()
 	}
 
-	responded := reserved
-	responded.State = DispatchStateResponded
-	responded.Resp = inv.resp
-	responded.Spends = inv.spends
-	if inv.callErr != nil {
-		responded.CallErr = inv.callErr.Error()
-		responded.CallErrTimeout = errors.Is(inv.callErr, context.DeadlineExceeded)
+	saveBudget := reserved.LeaseUntil.Sub(r.now().UTC())
+	if saveBudget <= 0 {
+		return fmt.Errorf("companion dispatch lease expired before persisting outcome: %w", context.DeadlineExceeded)
 	}
-	saveCtx := ctx
-	var saveCancel context.CancelFunc
+	responded := buildCompactRespondedRecord(reserved, inv, allowedTools)
+	baseSaveCtx := ctx
 	if ctx.Err() != nil {
-		saveCtx, saveCancel = context.WithTimeout(context.WithoutCancel(ctx), spendCancelFlushTimeout)
-		defer saveCancel()
+		baseSaveCtx = context.WithoutCancel(ctx)
+		saveBudget = min(saveBudget, spendCancelFlushTimeout)
 	}
+	saveCtx, saveCancel := context.WithTimeout(baseSaveCtx, saveBudget)
+	defer saveCancel()
 	nextRev, updateErr := r.dispatch.Update(saveCtx, task.TaskID, responded, rev)
 	if updateErr != nil {
 		return fmt.Errorf("persist companion dispatch outcome: %w", updateErr)
@@ -598,6 +634,75 @@ func (r *Runner) executeCompanionTask(
 	return r.finishCompanionResponded(ctx, task, loopID, spendSubject, allowedTools, responded, nextRev)
 }
 
+func buildCompactRespondedRecord(
+	reserved DispatchRecord, inv modelInvocation, allowedTools map[string]bool,
+) DispatchRecord {
+	responded := reserved
+	responded.State = DispatchStateResponded
+	responded.Spends = inv.spends
+	if inv.callErr != nil {
+		responded.CallErr = inv.callErr.Error()
+		responded.CallErrTimeout = errors.Is(inv.callErr, context.DeadlineExceeded)
+		return responded
+	}
+	compact := compactCompanionResponse(inv.resp, nil)
+	if compact == nil {
+		responded.CallErr = "model returned an empty response with no usable choice"
+		return responded
+	}
+	responded.Resp = compact
+	if _, err := marshalDispatchRecord(reserved.TaskID, responded); err == nil {
+		return responded
+	}
+	// Drop any disallowed extraneous tool calls if total size exceeded the KV bound.
+	responded.Resp = compactCompanionResponse(inv.resp, allowedTools)
+	if responded.Resp != nil {
+		if _, err := marshalDispatchRecord(reserved.TaskID, responded); err == nil {
+			return responded
+		}
+	}
+	// Still above the NATS 1 MiB KV payload bound: preserve spend attribution
+	// and record a bounded failure so recovery never loses usage or stalls.
+	responded.Resp = nil
+	responded.CallErr = "companion response exceeded durable recovery size limit"
+	return responded
+}
+
+func compactCompanionResponse(
+	resp *modelwire.ChatCompletionResponse, allowedTools map[string]bool,
+) *modelwire.ChatCompletionResponse {
+	if resp == nil || len(resp.Choices) == 0 || resp.Choices[0].Message == nil {
+		return nil
+	}
+	choice := resp.Choices[0]
+	var calls []modelwire.ToolCall
+	for _, tc := range choice.Message.ToolCalls {
+		if allowedTools != nil && !allowedTools[tc.Function.Name] {
+			continue
+		}
+		calls = append(calls, tc)
+	}
+	var usageCopy *modelwire.Usage
+	if resp.Usage != nil {
+		u := *resp.Usage
+		usageCopy = &u
+	}
+	return &modelwire.ChatCompletionResponse{
+		ID:         resp.ID,
+		Model:      resp.Model,
+		Usage:      usageCopy,
+		UsageError: resp.UsageError,
+		Choices: []modelwire.Choice{{
+			Index:        choice.Index,
+			FinishReason: choice.FinishReason,
+			Message: &modelwire.Message{
+				Role:      choice.Message.Role,
+				ToolCalls: calls,
+			},
+		}},
+	}
+}
+
 func (r *Runner) handleExistingCompanionRecord(
 	ctx context.Context,
 	task *payload.TaskMessage,
@@ -606,10 +711,10 @@ func (r *Runner) handleExistingCompanionRecord(
 	rec DispatchRecord,
 	rev uint64,
 ) error {
-	if rec.TaskDigest != digestHex {
+	if rec.Role != task.Role || rec.TaskDigest != digestHex {
 		return natsclient.TerminateDelivery(fmt.Errorf(
-			"conflicting task delivery for dispatched task %q: envelope digest does not match originating task",
-			task.TaskID,
+			"conflicting task delivery for dispatched task %q (role %q vs durable role %q): envelope identity does not match originating task",
+			task.TaskID, task.Role, rec.Role,
 		))
 	}
 	switch rec.State {
@@ -673,7 +778,7 @@ func (r *Runner) finishCompanionResponded(
 	} else if rec.CallErr != "" {
 		callErr = errors.New(rec.CallErr)
 	}
-	messages := cloneMessages(rec.Messages)
+	var messages []modelwire.Message
 	done, lastErr, fatalErr := r.handleIterationOutcome(
 		ctx, task, loopID, max(rec.Iteration, 1), rec.Resp, callErr, allowedTools, &messages,
 	)
@@ -909,6 +1014,14 @@ func (r *Runner) handleIterationOutcome(
 			reason = FailureReasonTimeout
 		}
 		if err := r.publishFailure(ctx, task, loopID, reason, iteration, callErr.Error()); err != nil {
+			return false, "", err
+		}
+		return true, "", nil
+	}
+
+	if resp == nil || len(resp.Choices) == 0 || resp.Choices[0].Message == nil {
+		if err := r.publishFailure(ctx, task, loopID, FailureReasonModelError, iteration,
+			"model returned an empty response with no usable choice"); err != nil {
 			return false, "", err
 		}
 		return true, "", nil

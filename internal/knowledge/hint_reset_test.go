@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,8 +96,14 @@ func (s *revisionedJournalGraph) GetEntity(ctx context.Context, id string) (*gra
 }
 
 func (s *revisionedJournalGraph) EntitiesByPredicateValue(_ context.Context, predicate, value string, limit int) ([]string, error) {
+	allIDs := make([]string, 0, len(s.entities))
+	for id := range s.entities {
+		allIDs = append(allIDs, id)
+	}
+	slices.Sort(allIDs)
 	var ids []string
-	for id, state := range s.entities {
+	for _, id := range allIDs {
+		state := s.entities[id]
 		for _, triple := range state.Triples {
 			if triple.Predicate == predicate && triple.Object == value {
 				ids = append(ids, id)
@@ -107,6 +115,29 @@ func (s *revisionedJournalGraph) EntitiesByPredicateValue(_ context.Context, pre
 		}
 	}
 	return ids, nil
+}
+
+func (s *revisionedJournalGraph) EntitiesWithPrefix(_ context.Context, prefix, cursor string, limit int) (graphio.PrefixPage, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 100 // small deterministic page size exercises multi-page cursor continuation
+	}
+	matchPrefix := prefix + "."
+	var matched []string
+	for id := range s.entities {
+		if strings.HasPrefix(id, matchPrefix) && (cursor == "" || id > cursor) {
+			matched = append(matched, id)
+		}
+	}
+	slices.Sort(matched)
+	end := min(len(matched), limit)
+	page := graphio.PrefixPage{Entities: make([]graph.EntityState, 0, end)}
+	for _, id := range matched[:end] {
+		page.Entities = append(page.Entities, *s.entities[id].Clone())
+	}
+	if end < len(matched) {
+		page.NextCursor = matched[end-1]
+	}
+	return page, nil
 }
 
 func (s *revisionedJournalGraph) GetEntities(_ context.Context, ids []string) (graphio.BatchResult, error) {
@@ -227,5 +258,91 @@ func TestGranter_ExcludesAuthoredSeedKnowledgeAndRejectedGrantsFromHintReset(t *
 	}
 	if len(resetter.calls) != 0 {
 		t.Fatalf("rejected grant invoked resetter: %+v", resetter.calls)
+	}
+}
+
+// spec: companion-support / Hint ladder is deterministic and bounded
+func TestGranter_AuthoredSeedBeyond256KnowledgeRecordsStillExcludedWhileNewGrantResets(t *testing.T) {
+	const (
+		kitID = "c360.semmachina.test.bellweather.character.kit"
+		turn1 = "c360.semmachina.test.bellweather.turn.turn-act-page-seed"
+		turn2 = "c360.semmachina.test.bellweather.turn.turn-act-page-new"
+	)
+	preflightSeeded := validPreflight()
+	seededEvidenceID := preflightSeeded.Decision.RevealRefs[0]
+	freshEvidenceID := "c360.semmachina.test.bellweather.evidence.fresh-clue-271"
+
+	journal := []string{}
+	graphStore := newRevisionedJournalGraph(&journal)
+	at := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+
+	// Populate 270 prior runtime knowledge records on Kit sorting BEFORE the authored seed
+	// so EntitiesByPredicateValue(..., 256) truncates and omits the authored seed.
+	for i := range 270 {
+		id := fmt.Sprintf("c360.semmachina.test.epistemic.knowledge.k-%04d", i)
+		evID := fmt.Sprintf("c360.semmachina.test.bellweather.evidence.other-%04d", i)
+		graphStore.seedEntity(&graph.EntityState{
+			ID:          id,
+			MessageType: knowledgeEntityType,
+			UpdatedAt:   at,
+			Triples: []message.Triple{
+				{Subject: id, Predicate: vocabulary.WorldEntityKind.String(), Object: string(vocabulary.EntityKindKnowledge), Source: Source, Timestamp: at},
+				{Subject: id, Predicate: vocabulary.KnowledgeActorHolder.String(), Object: kitID, Source: Source, Timestamp: at},
+				{Subject: id, Predicate: vocabulary.KnowledgeEvidenceRef.String(), Object: evID, Source: Source, Timestamp: at},
+			},
+		})
+	}
+	// Authored WorldEntity seed sorts after all 270 runtime records.
+	seedID := "c360.semmachina.test.epistemic.knowledge.zzz-seed-kit-clue"
+	graphStore.seedEntity(&graph.EntityState{
+		ID:          seedID,
+		MessageType: (&payload.WorldEntity{}).Schema(),
+		UpdatedAt:   at,
+		Triples: []message.Triple{
+			{Subject: seedID, Predicate: vocabulary.WorldEntityKind.String(), Object: string(vocabulary.EntityKindKnowledge), Source: payload.WorldImportSource, Timestamp: at},
+			{Subject: seedID, Predicate: vocabulary.KnowledgeActorHolder.String(), Object: kitID, Source: payload.WorldImportSource, Timestamp: at},
+			{Subject: seedID, Predicate: vocabulary.KnowledgeEvidenceRef.String(), Object: seededEvidenceID, Source: payload.WorldImportSource, Timestamp: at},
+		},
+	})
+
+	resetter := &recordingResetter{journal: &journal}
+	granter, err := NewGranter(graphStore, &journalArtifacts{journal: &journal}, WithCompanionHintResetter(resetter))
+	if err != nil {
+		t.Fatalf("NewGranter: %v", err)
+	}
+
+	// Granting the authored seed evidence must still be excluded despite >256 holder matches.
+	if _, err := granter.GrantWithWitnesses(t.Context(), turn1, preflightSeeded, fakeShareAuthorizer{}, fixedWitness{id: kitID}); err != nil {
+		t.Fatalf("seeded duplicate GrantWithWitnesses: %v", err)
+	}
+	for _, call := range resetter.calls {
+		if call.companionID == kitID {
+			t.Fatalf("authored seed past 256 records falsely reset companion hint: %+v", resetter.calls)
+		}
+	}
+
+	// A genuinely new runtime grant to the same companion (still >256 records) must reset once.
+	resetter.calls = nil
+	preflightFresh := validPreflight()
+	preflightFresh.Decision.TurnID = "turn-act-page-new"
+	preflightFresh.Decision.DecisionID = "dec-page-new"
+	preflightFresh.Decision.RevealRefs = []string{freshEvidenceID}
+	preflightFresh.CaseEvidence[freshEvidenceID] = true
+	preflightFresh.Eligibility[freshEvidenceID] = eligibility{
+		MinimumPhase: vocabulary.CasePhaseInvestigation,
+		Kinds:        []vocabulary.EvidenceRevealKind{vocabulary.EvidenceRevealInvestigate},
+		Targets:      []string{preflightFresh.Decision.TargetRefs[0]},
+	}
+	if _, err := granter.GrantWithWitnesses(t.Context(), turn2, preflightFresh, fakeShareAuthorizer{}, fixedWitness{id: kitID}); err != nil {
+		t.Fatalf("fresh grant GrantWithWitnesses: %v", err)
+	}
+	kitCalls := 0
+	for _, call := range resetter.calls {
+		if call.companionID == kitID {
+			kitCalls++
+		}
+	}
+	if kitCalls != 1 {
+		t.Fatalf("fresh runtime grant past 256 records produced %d kit resets, want 1 (%+v)", kitCalls, resetter.calls)
 	}
 }

@@ -3,11 +3,13 @@ package persona
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/c360studio/semmachina/internal/modelwire"
 	"github.com/c360studio/semmachina/internal/payload"
+	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
 type publishedMsg struct {
@@ -384,7 +387,7 @@ func TestRunner_CompanionCrashBoundaries_AtMostOnePOSTAndReusesSpendPair(t *test
 
 		// Once the reservation lease expires, restarted runner recovers without resending.
 		clockMu.Lock()
-		now = now.Add(CompanionTimeout + time.Second)
+		now = now.Add(CompanionTimeout + DispatchPersistMargin + time.Second)
 		clockMu.Unlock()
 		if err := runner2.ExecuteTask(t.Context(), task); err != nil {
 			t.Fatalf("recovery ExecuteTask: %v", err)
@@ -522,4 +525,409 @@ func TestRunner_CompanionCrashBoundaries_AtMostOnePOSTAndReusesSpendPair(t *test
 			t.Fatalf("posts after conflict = %d, want 1", posts.Load())
 		}
 	})
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_CompanionLeaseBoundsSendAndSaveBudget(t *testing.T) {
+	t.Run("clock advance past callTimeout during Create aborts before HTTP send", func(t *testing.T) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(companionToolSuccessJSON())
+		}))
+		defer srv.Close()
+
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		dispatch := NewMemoryDispatchStore()
+		dispatch.onCreate = func() {
+			clockMu.Lock()
+			now = now.Add(CompanionTimeout + 50*time.Millisecond)
+			clockMu.Unlock()
+		}
+		pub := &recordingPublisher{failNext: map[string]int{}}
+		tool := &controllableTool{def: Companion().Tool}
+		task := validCompanionTaskForDispatchTest(t, "lease-create-stall")
+		runner1, _ := newCompanionDispatchRunnerWithClock(t, srv.URL, dispatch, pub, tool, clock)
+
+		if err := runner1.ExecuteTask(t.Context(), task); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("post-Create exhausted sendBudget err = %v, want context.DeadlineExceeded", err)
+		}
+		if posts.Load() != 0 {
+			t.Fatalf("posts = %d, want 0 (must not send HTTP after send budget exhausted)", posts.Load())
+		}
+		// Still inside DispatchPersistMargin: contender cannot take over yet.
+		runner2, _ := newCompanionDispatchRunnerWithClock(t, srv.URL, dispatch, pub, tool, clock)
+		if err := runner2.ExecuteTask(t.Context(), task); !errors.Is(err, ErrDispatchActive) {
+			t.Fatalf("contender within persist margin err = %v, want ErrDispatchActive", err)
+		}
+		// Once LeaseUntil expires, recovery completes cleanly with 0 POSTs.
+		clockMu.Lock()
+		now = now.Add(DispatchPersistMargin + time.Second)
+		clockMu.Unlock()
+		if err := runner2.ExecuteTask(t.Context(), task); err != nil {
+			t.Fatalf("post-expiry recovery err = %v", err)
+		}
+		if posts.Load() != 0 {
+			t.Fatalf("total posts after recovery = %d, want 0", posts.Load())
+		}
+	})
+
+	t.Run("partial clock advance during Create bounds live HTTP timeout inside lease so contender cannot steal reservation", func(t *testing.T) {
+		var posts atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			posts.Add(1)
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(companionToolSuccessJSON())
+		}))
+		defer srv.Close()
+		defer releaseServer()
+
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		const callBudget = 200 * time.Millisecond
+		dispatch := NewMemoryDispatchStore()
+		dispatch.onCreate = func() {
+			clockMu.Lock()
+			// Consume 160ms during Create so only 40ms of send budget remains before
+			// LeaseUntil - DispatchPersistMargin.
+			now = now.Add(160 * time.Millisecond)
+			clockMu.Unlock()
+		}
+		pub := &recordingPublisher{failNext: map[string]int{}}
+		tool := &controllableTool{def: Companion().Tool}
+		task := validCompanionTaskForDispatchTest(t, "lease-partial-create")
+		task.Timeout = callBudget.String()
+		runner1, _ := newCompanionDispatchRunnerWithClock(t, srv.URL, dispatch, pub, tool, clock)
+		runner2, _ := newCompanionDispatchRunnerWithClock(t, srv.URL, dispatch, pub, tool, clock)
+
+		done1 := make(chan error, 1)
+		go func() { done1 <- runner1.ExecuteTask(t.Context(), task) }()
+		<-entered
+
+		// Advance clock to callBudget (past sendDeadline, still inside DispatchPersistMargin):
+		// runner2 MUST be refused with ErrDispatchActive while runner1's bounded HTTP times out
+		// and persists Responded cleanly without CAS conflict.
+		clockMu.Lock()
+		now = now.Add(40 * time.Millisecond)
+		clockMu.Unlock()
+		if err := runner2.ExecuteTask(t.Context(), task); !errors.Is(err, ErrDispatchActive) {
+			t.Fatalf("contender at callTimeout boundary err = %v, want ErrDispatchActive", err)
+		}
+		if err := <-done1; err != nil {
+			t.Fatalf("owner bounded-timeout completion err = %v, want nil", err)
+		}
+		releaseServer()
+		if posts.Load() != 1 {
+			t.Fatalf("posts = %d, want 1", posts.Load())
+		}
+		rec, _, err := dispatch.Get(t.Context(), task.TaskID)
+		if err != nil || rec.State != DispatchStateCompleted {
+			t.Fatalf("final record = %+v err=%v, want Completed", rec, err)
+		}
+	})
+
+	t.Run("owner stalled past LeaseUntil stops before Update or tool commit", func(t *testing.T) {
+		var posts atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			close(entered)
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(companionToolSuccessJSON())
+		}))
+		defer srv.Close()
+		defer releaseServer()
+
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		dispatch := NewMemoryDispatchStore()
+		pub := &recordingPublisher{failNext: map[string]int{}}
+		tool := &controllableTool{def: Companion().Tool}
+		task := validCompanionTaskForDispatchTest(t, "lease-stalled-past-expiry")
+		runner1, _ := newCompanionDispatchRunnerWithClock(t, srv.URL, dispatch, pub, tool, clock)
+		runner2, _ := newCompanionDispatchRunnerWithClock(t, srv.URL, dispatch, pub, tool, clock)
+
+		done1 := make(chan error, 1)
+		go func() { done1 <- runner1.ExecuteTask(t.Context(), task) }()
+		<-entered
+
+		// Simulate owner stalled past LeaseUntil; contender takes over cleanly.
+		clockMu.Lock()
+		now = now.Add(CompanionTimeout + DispatchPersistMargin + time.Second)
+		clockMu.Unlock()
+		if err := runner2.ExecuteTask(t.Context(), task); err != nil {
+			t.Fatalf("post-expiry contender recovery err = %v", err)
+		}
+		releaseServer()
+		if err := <-done1; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stalled owner err = %v, want context.DeadlineExceeded", err)
+		}
+		if posts.Load() != 1 || tool.callCount() != 0 {
+			t.Fatalf("posts=%d toolCalls=%d, want 1/0", posts.Load(), tool.callCount())
+		}
+	})
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *testing.T) {
+	task := validCompanionTaskForDispatchTest(t, "corrupt-kv")
+	digest, err := taskMessageDigest(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digestHex := encodeDigest(digest)
+
+	mustJSON := func(v any) []byte {
+		b, mErr := json.Marshal(v)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		return b
+	}
+	validSpend := []pendingSpend{{MsgID: "spend-1", Data: []byte(`{"id":"1"}`)}}
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "invalid JSON", raw: []byte("{not-json")},
+		{name: "responded nil resp and empty call_err", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+		})},
+		{name: "responded empty choices", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+			Resp: &modelwire.ChatCompletionResponse{ID: "r1"},
+		})},
+		{name: "responded nil first message", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+			Resp: &modelwire.ChatCompletionResponse{ID: "r1", Choices: []modelwire.Choice{{Index: 0}}},
+		})},
+		{name: "unknown dispatch state", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchState("bogus"), Iteration: 1,
+		})},
+		{name: "missing task digest", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role,
+			State: DispatchStateCompleted, Iteration: 1,
+		})},
+		{name: "malformed spend missing msg_id", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, CallErr: "err",
+			Spends: []pendingSpend{{MsgID: "", Data: []byte(`{}`)}},
+		})},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				posts.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			dispatch := NewMemoryDispatchStore()
+			dispatch.putRaw(task.TaskID, tc.raw)
+			pub := &recordingPublisher{failNext: map[string]int{}}
+			tool := &controllableTool{def: Companion().Tool}
+			runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+
+			err := runner.ExecuteTask(t.Context(), task)
+			var permErr *natsclient.PermanentDeliveryError
+			if !errors.As(err, &permErr) {
+				t.Fatalf("corrupt record err = %v, want PermanentDeliveryError", err)
+			}
+			if !errors.Is(err, ErrDispatchCorrupt) {
+				t.Fatalf("corrupt record err = %v, want ErrDispatchCorrupt", err)
+			}
+			if posts.Load() != 0 || tool.callCount() != 0 || len(pub.byPrefix(SpendSubjectPrefix)) != 0 {
+				t.Fatalf("side effects on corrupt record: posts=%d tools=%d spends=%d",
+					posts.Load(), tool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
+			}
+		})
+	}
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_CompanionOversizedToolArgsDegradeCleanlyWithinKVLimit(t *testing.T) {
+	var posts atomic.Int32
+	hugeArgs := `{"kind":"silent","padding":"` + strings.Repeat("x", 600*1024) + `"}`
+	body, err := json.Marshal(map[string]any{
+		"id": "comp-huge-args",
+		"choices": []map[string]any{{
+			"index":         0,
+			"finish_reason": "tool_calls",
+			"message": map[string]any{
+				"role":    "assistant",
+				"content": strings.Repeat("a", 700*1024),
+				"tool_calls": []map[string]any{{
+					"id":   "tc-huge",
+					"type": "function",
+					"function": map[string]any{
+						"name":      Companion().Tool.Name,
+						"arguments": hugeArgs,
+					},
+				}},
+			},
+		}},
+		"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 300},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		posts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	dispatch := NewMemoryDispatchStore()
+	pub := &recordingPublisher{failNext: map[string]int{}}
+	tool := &controllableTool{def: Companion().Tool}
+	task := validCompanionTaskForDispatchTest(t, "oversized-args")
+	runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+
+	if err := runner.ExecuteTask(t.Context(), task); err != nil {
+		t.Fatalf("ExecuteTask failed on oversized response: %v", err)
+	}
+	if posts.Load() != 1 || tool.callCount() != 0 {
+		t.Fatalf("posts=%d toolCalls=%d, want 1/0", posts.Load(), tool.callCount())
+	}
+	if len(pub.byPrefix(SpendSubjectPrefix)) != 1 || len(pub.byPrefix(LoopFailedSubjectPrefix)) != 1 {
+		t.Fatalf("spends=%d fails=%d, want 1/1", len(pub.byPrefix(SpendSubjectPrefix)), len(pub.byPrefix(LoopFailedSubjectPrefix)))
+	}
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_AlternateRoleReusingDurableCompanionTaskIDTerminatesAfterRestart(t *testing.T) {
+	for _, state := range []DispatchState{DispatchStateReserved, DispatchStateResponded, DispatchStateCompleted} {
+		t.Run(string(state), func(t *testing.T) {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				posts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(companionToolSuccessJSON())
+			}))
+			defer srv.Close()
+
+			compTask := validCompanionTaskForDispatchTest(t, "alt-role-"+string(state))
+			digest, err := taskMessageDigest(compTask)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := DispatchRecord{
+				TaskID: compTask.TaskID, LoopID: compTask.TaskID, Role: compTask.Role,
+				TaskDigest: encodeDigest(digest), OwnerID: "prior-runner",
+				State: state, Iteration: 1,
+			}
+			if state == DispatchStateResponded {
+				rec.CallErr = "prior timeout"
+			}
+			dispatch := NewMemoryDispatchStore()
+			if _, err := dispatch.Create(t.Context(), compTask.TaskID, rec); err != nil {
+				t.Fatal(err)
+			}
+
+			// Fresh restarted runner with adjudicator & narrator endpoints + tools registered.
+			reg := payloadregistry.New()
+			if err := payload.RegisterAllPayloads(reg); err != nil {
+				t.Fatal(err)
+			}
+			tools := NewToolRegistry()
+			adjTool := &controllableTool{def: Adjudicator().Tool}
+			narrTool := &controllableTool{def: Narrator().Tool}
+			if err := tools.RegisterExecutor(adjTool); err != nil {
+				t.Fatal(err)
+			}
+			if err := tools.RegisterExecutor(narrTool); err != nil {
+				t.Fatal(err)
+			}
+			models := &model.Registry{
+				Endpoints: map[string]*model.EndpointConfig{
+					"mock": {Provider: "openai", URL: srv.URL + "/v1", Model: "mock", SupportsTools: true},
+				},
+				Capabilities: map[string]*model.CapabilityConfig{
+					CapabilityAdjudication: {Preferred: []string{"mock"}, RequiresTools: true},
+					CapabilityNarration:    {Preferred: []string{"mock"}, RequiresTools: true},
+					CapabilityCompanion:    {Preferred: []string{"mock"}, RequiresTools: true},
+				},
+				Defaults: model.DefaultsConfig{Model: "mock"},
+			}
+			pub := &recordingPublisher{failNext: map[string]int{}}
+			freshRunner, err := NewRunner(RunnerConfig{
+				Client: &natsclient.Client{}, Models: models, Decoder: message.NewDecoder(reg),
+				Tools: tools, Store: stubPromptStore{}, Dispatch: dispatch,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			freshRunner.publisher = pub
+
+			baseID := Identity{
+				TurnID:       payload.TurnIDForAction("act-alt-" + string(state)),
+				TurnEntityID: "c360.dep1.world1.engine.turn." + payload.TurnIDForAction("act-alt-"+string(state)),
+				ActionID:     "act-alt-" + string(state),
+				SceneID:      "c360.dep1.world1.world.location.gatehouse",
+			}
+			narrTask, err := Narrator().Task(TaskRequest{Identity: baseID, Band: vocabulary.BandAuto, Prompt: "Narrate."})
+			if err != nil {
+				t.Fatal(err)
+			}
+			narrTask.TaskID = compTask.TaskID
+			adjTask, err := Adjudicator().Task(TaskRequest{Identity: baseID, Prompt: "Judge."})
+			if err != nil {
+				t.Fatal(err)
+			}
+			adjTask.TaskID = compTask.TaskID
+
+			for _, alt := range []*payload.TaskMessage{&narrTask, &adjTask} {
+				err := freshRunner.ExecuteTask(t.Context(), alt)
+				var permErr *natsclient.PermanentDeliveryError
+				if !errors.As(err, &permErr) {
+					t.Fatalf("role %s reusing companion TaskID err = %v, want PermanentDeliveryError", alt.Role, err)
+				}
+			}
+			if posts.Load() != 0 || adjTool.callCount() != 0 || narrTool.callCount() != 0 || len(pub.byPrefix(SpendSubjectPrefix)) != 0 {
+				t.Fatalf("alternate role incurred side effects: posts=%d adj=%d narr=%d spends=%d",
+					posts.Load(), adjTool.callCount(), narrTool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
+			}
+		})
+	}
 }

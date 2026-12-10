@@ -26,6 +26,11 @@ import (
 // Source is stamped on structural facts committed by the granter.
 const Source = "knowledge-granter"
 
+const (
+	seedKnowledgeLookupLimit = 256
+	seedKnowledgePrefixPage  = 256
+)
+
 var (
 	knowledgeEntityType  = message.Type{Domain: payload.Domain, Category: "knowledge_grant_entity", Version: payload.SchemaVersion}
 	revelationEntityType = message.Type{Domain: payload.Domain, Category: "revelation_receipt_entity", Version: payload.SchemaVersion}
@@ -57,6 +62,10 @@ type exactEntityGetter interface {
 type seedKnowledgeQueryer interface {
 	EntitiesByPredicateValue(context.Context, string, string, int) ([]string, error)
 	GetEntities(context.Context, []string) (graphio.BatchResult, error)
+}
+
+type prefixEntityQueryer interface {
+	EntitiesWithPrefix(context.Context, string, string, int) (graphio.PrefixPage, error)
 }
 
 // GranterOption configures a Granter.
@@ -287,12 +296,21 @@ func (g *Granter) authoredSeedEvidence(ctx context.Context, recipientID string) 
 	if !ok {
 		return nil, errors.New("knowledge granter graph cannot inspect authored seed knowledge")
 	}
-	ids, err := queryer.EntitiesByPredicateValue(ctx, vocabulary.KnowledgeActorHolder.String(), recipientID, 256)
+	ids, err := queryer.EntitiesByPredicateValue(
+		ctx, vocabulary.KnowledgeActorHolder.String(), recipientID, seedKnowledgeLookupLimit,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("query seed knowledge for %s: %w", recipientID, err)
 	}
 	if len(ids) == 0 {
 		return nil, nil
+	}
+	// SemEngine's predicate-value query stops early at the requested limit.
+	// If the fast lookup filled its limit, switch to a complete paginated
+	// prefix scan over the world's knowledge entities so absence of an authored
+	// seed is authoritative even past 256 records on the same holder.
+	if len(ids) >= seedKnowledgeLookupLimit {
+		return g.authoredSeedEvidenceByPrefix(ctx, recipientID)
 	}
 	batch, err := queryer.GetEntities(ctx, ids)
 	if err != nil {
@@ -301,10 +319,47 @@ func (g *Granter) authoredSeedEvidence(ctx context.Context, recipientID string) 
 	if len(batch.Missing) != 0 {
 		return nil, fmt.Errorf("seed knowledge hydration for %s missing %d records", recipientID, len(batch.Missing))
 	}
-	worldSchema := (&payload.WorldEntity{}).Schema()
 	seeded := make(map[string]bool)
-	for i := range batch.Entities {
-		rec := &batch.Entities[i]
+	collectAuthoredSeedEvidence(batch.Entities, recipientID, seeded)
+	return seeded, nil
+}
+
+func (g *Granter) authoredSeedEvidenceByPrefix(ctx context.Context, recipientID string) (map[string]bool, error) {
+	prefixQueryer, ok := g.graph.(prefixEntityQueryer)
+	if !ok {
+		return nil, fmt.Errorf(
+			"seed knowledge lookup for %s hit limit %d and graph cannot perform complete prefix enumeration",
+			recipientID, seedKnowledgeLookupLimit,
+		)
+	}
+	prefix, err := knowledgePrefixFor(recipientID)
+	if err != nil {
+		return nil, err
+	}
+	seeded := make(map[string]bool)
+	seenCursors := make(map[string]bool)
+	cursor := ""
+	for {
+		page, err := prefixQueryer.EntitiesWithPrefix(ctx, prefix, cursor, seedKnowledgePrefixPage)
+		if err != nil {
+			return nil, fmt.Errorf("enumerate seed knowledge for %s under %s: %w", recipientID, prefix, err)
+		}
+		collectAuthoredSeedEvidence(page.Entities, recipientID, seeded)
+		if page.NextCursor == "" {
+			return seeded, nil
+		}
+		if seenCursors[page.NextCursor] {
+			return nil, fmt.Errorf("seed knowledge prefix enumeration for %s repeated cursor %q", recipientID, page.NextCursor)
+		}
+		seenCursors[page.NextCursor] = true
+		cursor = page.NextCursor
+	}
+}
+
+func collectAuthoredSeedEvidence(entities []graph.EntityState, recipientID string, seeded map[string]bool) {
+	worldSchema := (&payload.WorldEntity{}).Schema()
+	for i := range entities {
+		rec := &entities[i]
 		if !rec.MessageType.Equal(worldSchema) {
 			continue
 		}
@@ -324,7 +379,18 @@ func (g *Granter) authoredSeedEvidence(ctx context.Context, recipientID string) 
 			seeded[ev] = true
 		}
 	}
-	return seeded, nil
+}
+
+func knowledgePrefixFor(anchor string) (string, error) {
+	parts := strings.Split(anchor, ".")
+	if len(parts) != 6 {
+		return "", fmt.Errorf("anchor %q is not a six-part entity id", anchor)
+	}
+	domain, ok := vocabulary.DomainForKind(vocabulary.EntityKindKnowledge)
+	if !ok {
+		return "", fmt.Errorf("entity kind %q has no ADR-102 domain", vocabulary.EntityKindKnowledge)
+	}
+	return strings.Join([]string{parts[0], parts[1], parts[2], domain, string(vocabulary.EntityKindKnowledge)}, "."), nil
 }
 
 func (g *Granter) createOrVerify(ctx context.Context, wanted *graph.EntityState) (uint64, error) {

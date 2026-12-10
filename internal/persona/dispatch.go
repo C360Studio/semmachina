@@ -18,7 +18,16 @@ import (
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
-const dispatchBucketPrefix = "PERSONA_DISPATCH_"
+const (
+	dispatchBucketPrefix = "PERSONA_DISPATCH_"
+	// DispatchPersistMargin reserves post-HTTP time inside a companion
+	// reservation lease so the owner can persist its outcome to KV before
+	// another runner may treat the reservation as abandoned.
+	DispatchPersistMargin = 3 * time.Second
+	// maxDispatchRecordBytes keeps every persisted DispatchRecord comfortably
+	// below stock NATS 2.15.3's 1 MiB message payload limit.
+	maxDispatchRecordBytes = 512 * 1024
+)
 
 var (
 	// ErrDispatchExists reports that a dispatch record key was already created.
@@ -29,6 +38,8 @@ var (
 	ErrDispatchConflict = errors.New("persona dispatch record revision conflict")
 	// ErrDispatchActive reports that another active send still holds the reservation lease.
 	ErrDispatchActive = errors.New("persona dispatch reservation is still active")
+	// ErrDispatchCorrupt reports a persisted dispatch record that fails phase-specific invariants.
+	ErrDispatchCorrupt = errors.New("persona dispatch record is corrupt")
 )
 
 // DispatchState tracks the durable crash-recovery phase of one persona task.
@@ -54,11 +65,77 @@ type DispatchRecord struct {
 	State          DispatchState                     `json:"state"`
 	LeaseUntil     time.Time                         `json:"lease_until,omitempty"`
 	Iteration      int                               `json:"iteration"`
-	Messages       []modelwire.Message               `json:"messages,omitempty"`
 	Resp           *modelwire.ChatCompletionResponse `json:"resp,omitempty"`
 	CallErr        string                            `json:"call_err,omitempty"`
 	CallErrTimeout bool                              `json:"call_err_timeout,omitempty"`
 	Spends         []pendingSpend                    `json:"spends,omitempty"`
+}
+
+// Validate checks phase-specific invariants on a persisted DispatchRecord
+// before recovery publishes spend or executes effects.
+func (r DispatchRecord) Validate(expectedKey string) error {
+	if strings.TrimSpace(r.TaskID) == "" {
+		return fmt.Errorf("missing task_id: %w", ErrDispatchCorrupt)
+	}
+	if expectedKey != "" && r.TaskID != expectedKey {
+		return fmt.Errorf("task_id %q does not match key %q: %w", r.TaskID, expectedKey, ErrDispatchCorrupt)
+	}
+	if r.LoopID != r.TaskID {
+		return fmt.Errorf("loop_id %q does not match task_id %q: %w", r.LoopID, r.TaskID, ErrDispatchCorrupt)
+	}
+	if strings.TrimSpace(r.Role) == "" {
+		return fmt.Errorf("missing role: %w", ErrDispatchCorrupt)
+	}
+	if strings.TrimSpace(r.TaskDigest) == "" {
+		return fmt.Errorf("missing task_digest: %w", ErrDispatchCorrupt)
+	}
+	if r.Iteration < 1 {
+		return fmt.Errorf("invalid iteration %d: %w", r.Iteration, ErrDispatchCorrupt)
+	}
+	for i, sp := range r.Spends {
+		if strings.TrimSpace(sp.MsgID) == "" || len(sp.Data) == 0 {
+			return fmt.Errorf("spend[%d] missing msg_id or payload: %w", i, ErrDispatchCorrupt)
+		}
+	}
+	switch r.State {
+	case DispatchStateReserved, DispatchStateCompleted:
+		return nil
+	case DispatchStateResponded:
+		if r.CallErr != "" {
+			return nil
+		}
+		if r.Resp == nil || len(r.Resp.Choices) == 0 || r.Resp.Choices[0].Message == nil {
+			return fmt.Errorf("responded record lacks call_err and usable first choice message: %w", ErrDispatchCorrupt)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown dispatch state %q: %w", r.State, ErrDispatchCorrupt)
+	}
+}
+
+func marshalDispatchRecord(key string, rec DispatchRecord) ([]byte, error) {
+	if err := rec.Validate(key); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return nil, fmt.Errorf("encode dispatch record %q: %w", key, err)
+	}
+	if len(data) > maxDispatchRecordBytes {
+		return nil, fmt.Errorf("dispatch record %q size %d exceeds limit %d bytes", key, len(data), maxDispatchRecordBytes)
+	}
+	return data, nil
+}
+
+func decodeDispatchRecord(key string, raw []byte) (DispatchRecord, error) {
+	var rec DispatchRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return DispatchRecord{}, fmt.Errorf("decode dispatch record %q: %w: %w", key, ErrDispatchCorrupt, err)
+	}
+	if err := rec.Validate(key); err != nil {
+		return DispatchRecord{}, fmt.Errorf("invalid dispatch record %q: %w", key, err)
+	}
+	return rec, nil
 }
 
 // DispatchStore is the atomic create/read/CAS persistence surface for persona
@@ -126,9 +203,9 @@ func (s *KVDispatchStore) Create(ctx context.Context, key string, rec DispatchRe
 	if err != nil {
 		return 0, fmt.Errorf("open dispatch bucket %s: %w", s.bucket, err)
 	}
-	data, err := json.Marshal(rec)
+	data, err := marshalDispatchRecord(kvKey, rec)
 	if err != nil {
-		return 0, fmt.Errorf("encode dispatch record %q: %w", kvKey, err)
+		return 0, err
 	}
 	rev, err := bucket.Create(ctx, kvKey, data)
 	if err != nil {
@@ -160,9 +237,9 @@ func (s *KVDispatchStore) Get(ctx context.Context, key string) (DispatchRecord, 
 		}
 		return DispatchRecord{}, 0, fmt.Errorf("read dispatch record %q from %s: %w", kvKey, s.bucket, err)
 	}
-	var rec DispatchRecord
-	if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-		return DispatchRecord{}, 0, fmt.Errorf("decode dispatch record %q: %w", kvKey, err)
+	rec, err := decodeDispatchRecord(kvKey, entry.Value())
+	if err != nil {
+		return DispatchRecord{}, 0, err
 	}
 	return rec, entry.Revision(), nil
 }
@@ -177,9 +254,9 @@ func (s *KVDispatchStore) Update(ctx context.Context, key string, rec DispatchRe
 	if err != nil {
 		return 0, fmt.Errorf("open dispatch bucket %s: %w", s.bucket, err)
 	}
-	data, err := json.Marshal(rec)
+	data, err := marshalDispatchRecord(kvKey, rec)
 	if err != nil {
-		return 0, fmt.Errorf("encode dispatch record %q: %w", kvKey, err)
+		return 0, err
 	}
 	rev, err := bucket.Update(ctx, kvKey, data, expectedRev)
 	if err != nil {
@@ -201,6 +278,7 @@ type MemoryDispatchStore struct {
 	mu             sync.Mutex
 	records        map[string]memoryDispatchEntry
 	failCreateOnce bool
+	onCreate       func()
 }
 
 type memoryDispatchEntry struct {
@@ -213,22 +291,39 @@ func NewMemoryDispatchStore() *MemoryDispatchStore {
 	return &MemoryDispatchStore{records: make(map[string]memoryDispatchEntry)}
 }
 
+// putRaw stores raw JSON bytes directly for corrupt-record recovery tests.
+func (m *MemoryDispatchStore) putRaw(key string, raw []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rev := m.records[key].rev + 1
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	m.records[key] = memoryDispatchEntry{data: cp, rev: rev}
+}
+
 // Create atomically inserts a new record into the memory store.
 func (m *MemoryDispatchStore) Create(_ context.Context, key string, rec DispatchRecord) (uint64, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.failCreateOnce {
 		m.failCreateOnce = false
+		m.mu.Unlock()
 		return 0, errors.New("injected dispatch store create failure")
 	}
 	if _, exists := m.records[key]; exists {
+		m.mu.Unlock()
 		return 0, ErrDispatchExists
 	}
-	data, err := json.Marshal(rec)
+	data, err := marshalDispatchRecord(key, rec)
 	if err != nil {
+		m.mu.Unlock()
 		return 0, err
 	}
 	m.records[key] = memoryDispatchEntry{data: data, rev: 1}
+	hook := m.onCreate
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return 1, nil
 }
 
@@ -240,8 +335,8 @@ func (m *MemoryDispatchStore) Get(_ context.Context, key string) (DispatchRecord
 	if !ok {
 		return DispatchRecord{}, 0, ErrDispatchNotFound
 	}
-	var rec DispatchRecord
-	if err := json.Unmarshal(entry.data, &rec); err != nil {
+	rec, err := decodeDispatchRecord(key, entry.data)
+	if err != nil {
 		return DispatchRecord{}, 0, err
 	}
 	return rec, entry.rev, nil
@@ -258,7 +353,7 @@ func (m *MemoryDispatchStore) Update(_ context.Context, key string, rec Dispatch
 	if entry.rev != expectedRev {
 		return 0, ErrDispatchConflict
 	}
-	data, err := json.Marshal(rec)
+	data, err := marshalDispatchRecord(key, rec)
 	if err != nil {
 		return 0, err
 	}
