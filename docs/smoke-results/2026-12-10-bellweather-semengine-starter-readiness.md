@@ -3,11 +3,11 @@
 ## Result
 
 **Passed.** Token-free workstation readiness rehearsal completed on `SemEngine v0.1.0-alpha.16`
-(NATS `2.15.3-alpine`) at candidate revision `11d7caaf7c0648e0004d840a3a665a3f61360f11` with zero
+(NATS `2.15.3-alpine`) at candidate revision `84f4b2cdd729be05b34447fc6547393dc9e679ee` with zero
 provider credentials and zero API spend.
 
 Commands executed on the workstation (`darwin`, Go 1.26, Docker Desktop, Node/npm, Playwright
-Chromium) at `11d7caaf7c0648e0004d840a3a665a3f61360f11`:
+Chromium) at `84f4b2cdd729be05b34447fc6547393dc9e679ee`:
 
 ```sh
 task play -- --check
@@ -37,14 +37,14 @@ Exited `0` with all six workstation checks green:
 
 ### 2. Action-free real-stack preflight (`task smoke:surface:preflight`)
 
-Exited `0` in `28s` with no provider key and no player action submitted:
+Exited `0` in `27s` with no provider key and no player action submitted:
 
 - `web/tests/prove-gateway-warmup.mjs` passed:
   `OK: real SemEngine graph-gateway to /api/world warmup 503 and permanent 502 classification`.
 - `web/tests/run-bellweather-surface.mjs --preflight` built the SvelteKit adapter-node surface,
   booted a fresh Bellweather engine on `SemEngine v0.1.0-alpha.16` and `nats:2.15.3-alpine`,
   verified unauthenticated projection refusal (`401`), `/play` login, schematic map, unconfigured
-  clock state, latest-result retrieval, and sign-out (`1 passed` in `1.2s`).
+  clock state, latest-result retrieval, and sign-out (`1 passed` in `1.1s`).
 
 Closed checkpoints reached in order:
 
@@ -71,7 +71,7 @@ browser_tests_complete
 
 ### 3. Full CI gate (`task default`)
 
-Exited `0` in `11m32s` at candidate revision `11d7caaf7c0648e0004d840a3a665a3f61360f11`, counting
+Exited `0` in `11m29s` at candidate revision `84f4b2cdd729be05b34447fc6547393dc9e679ee`, counting
 directly toward issue `#12`'s gate at the same revision:
 
 - `ateam:doctor`: passed (`v0.4.16`, `0` violations).
@@ -83,20 +83,22 @@ directly toward issue `#12`'s gate at the same revision:
   and `surface deployment isolation` all passed.
 - `spec:check`: OpenSpec `1.7.0` strict validation passed (`21/21` items) and
   `ateam state spec-check` passed.
-- `test:all-tags`: `3627` test outcomes across `34` packages, `0` skipped (floor `1500`),
+- `test:all-tags`: `3640` test outcomes across `34` packages, `0` skipped (floor `1500`),
   including all Docker real-infrastructure Go lanes, `TestE2E_BellweatherMysteryCompanionAcceptance`,
   protected mystery predicate real-ingest contract proof (upstream write-seam enforcement tracked in
-  `C360Studio/semengine#938`), revision-fenced companion hint resets (including >256 holder lookup
-  prefix pagination, strictly read-only `ValidateBond`, and post-validation retirement of the two
-  reachable interrupted `world-import` -> `companion-hint-ladder` first writes inside mutating
-  ladder methods), and durable KV companion dispatch fencing (`PERSONA_DISPATCH_<world_ns>`, including lease-bounded sends, bounded `CallErr`
-  and lossless SHA-256-verified raw-wire KV chunking bounded by construction to
-  `modelwire.MaxResponseBytes = 8 MiB` for oversized >1 MiB / 4 MiB literal `<`/`>`/`&`
-  multi-tool-call responses preserving exact dispatch order and original usage across restart,
-  600 KiB HTTP 400 / 600 KiB `extra_content` / 600 KiB JSON whitespace handling, strict
-  spend-envelope attribution validation on `Responded`, length-bounded (`<= 128` bytes via `sha_`)
-  exact-emptiness NATS-KV-safe `TaskID` encoding including whitespace-only and 8,000-byte IDs, and
-  alternate-role restart conflict refusal).
+  `C360Studio/semengine#938`), single-source revision-fenced companion hint reconciliation (birth
+  `companion.bond.hint-level` projected under `companion-hint-ladder`, lifetime `world-import`
+  compatibility for already-materialized base worlds, one atomic `ReconcileAt` RPC per transition,
+  `MutationCommitUnknown` resident outcome verification, strictly read-only `ValidateBond`, >256
+  holder lookup prefix pagination, and mixed-source/duplicate rejection), and durable KV companion
+  dispatch fencing (`PERSONA_DISPATCH_<world_ns>` with uniform 64-hex `sha256(taskID)` keys,
+  lease-bounded sends, bounded `CallErr`, and manager-owned SemEngine `ObjectStore` spill under
+  `persona_dispatch/<world_ns>/{resp,rec}/<sha256>` for >512 KiB responses up to
+  `modelwire.MaxResponseBytes = 8 MiB` including 4 MiB literal `<`/`>`/`&` multi-tool-call
+  responses preserving exact dispatch order and original usage across restart as well as
+  broker-admissible >260 KiB `TaskID` metadata records, strict spend-envelope attribution
+  validation, missing/tampered `ErrDispatchCorrupt` vs transient retryable error classification,
+  and alternate-role restart conflict refusal).
 - `frontend:test`: `699/699` server unit tests (`24` files), `36/36` browser component tests
   (`5` files), and `12/12` Playwright E2E tests passed.
 
