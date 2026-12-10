@@ -23,7 +23,7 @@
 ## 5. Verify & Close
 
 - [x] 5.1 Run `task verify`, `task smoke:surface:preflight` (Bellweather), action-free preflight on `fixtures/worlds/starter` with matching config (exercising a valid organization other than `c360` and an alternate `api_key_env` with `GEMINI_API_KEY` absent), and `task play -- --check` in the worktree with zero skips, zero warnings, and zero provider key or spend.
-- [ ] 5.2 Archive `openspec/changes/bellweather-guided-launcher` to `openspec/changes/archive/<date>-bellweather-guided-launcher/` in one docs-only commit after the approving review record and before arming auto-merge.
+- [x] 5.2 Archive `openspec/changes/bellweather-guided-launcher` to `openspec/changes/archive/<date>-bellweather-guided-launcher/` in one docs-only commit after the approving review record and before arming auto-merge.
 
 ## 6. Round-1 Review Fixes (`#issuecomment-7587690206`)
 
