@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -101,7 +103,11 @@ func run(ctx context.Context, opts options) (runErr error) {
 		return fmt.Errorf("load world binding: %w", err)
 	}
 	defer packageRoot.Close() //nolint:errcheck
-	if err := requirePaidOptIn(os.Getenv, requiredAPIKeyEnvVars(cfg)); err != nil {
+	requiredKeys, err := requiredAPIKeyEnvVars(cfg)
+	if err != nil {
+		return fmt.Errorf("validate instance model credentials: %w", err)
+	}
+	if err := requirePaidOptIn(os.Getenv, requiredKeys); err != nil {
 		return err
 	}
 
@@ -299,28 +305,113 @@ func resolveWorldSurfaceMetadata(
 	return locationID, caseID, pkg.Manifest.ID, nil
 }
 
-func requiredAPIKeyEnvVars(cfg boot.Config) []string {
+var validAPIKeyEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// requiredAPIKeyEnvVars extracts every endpoint's verbatim api_key_env name
+// without trimming so startup validation matches semengine model.ResolveEndpoint's
+// verbatim os.Getenv(ep.APIKeyEnv) lookup. Non-empty names containing whitespace
+// or invalid env-var characters fail closed.
+func requiredAPIKeyEnvVars(cfg boot.Config) ([]string, error) {
 	if cfg.Models == nil {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(cfg.Models.Endpoints))
 	names := make([]string, 0, len(cfg.Models.Endpoints))
-	for _, endpoint := range cfg.Models.Endpoints {
-		if endpoint == nil {
+	endpointNames := make([]string, 0, len(cfg.Models.Endpoints))
+	for name := range cfg.Models.Endpoints {
+		endpointNames = append(endpointNames, name)
+	}
+	slices.Sort(endpointNames)
+	for _, endpointName := range endpointNames {
+		endpoint := cfg.Models.Endpoints[endpointName]
+		if endpoint == nil || endpoint.APIKeyEnv == "" {
 			continue
 		}
-		envName := strings.TrimSpace(endpoint.APIKeyEnv)
-		if envName == "" {
+		if !validAPIKeyEnvName.MatchString(endpoint.APIKeyEnv) {
+			return nil, fmt.Errorf("endpoint %q has invalid api_key_env %q", endpointName, endpoint.APIKeyEnv)
+		}
+		if _, exists := seen[endpoint.APIKeyEnv]; exists {
 			continue
 		}
-		if _, exists := seen[envName]; exists {
-			continue
-		}
-		seen[envName] = struct{}{}
-		names = append(names, envName)
+		seen[endpoint.APIKeyEnv] = struct{}{}
+		names = append(names, endpoint.APIKeyEnv)
 	}
 	slices.Sort(names)
-	return names
+	return names, nil
+}
+
+// validateInstanceConfigJSON rejects duplicate or case-colliding keys on the
+// player, model_registry, and endpoint objects so Go's case-insensitive
+// encoding/json decoder cannot silently mask an ambiguous alias that Node's
+// runner also inspects.
+func validateInstanceConfigJSON(raw []byte) error {
+	root, err := decodeUniqueCaseObject(raw, "instance config")
+	if err != nil {
+		return err
+	}
+	if playerRaw, ok := root["player"]; ok && !isJSONNull(playerRaw) {
+		if _, err := decodeUniqueCaseObject(playerRaw, "player"); err != nil {
+			return err
+		}
+	}
+	if registryRaw, ok := root["model_registry"]; ok && !isJSONNull(registryRaw) {
+		registryObj, err := decodeUniqueCaseObject(registryRaw, "model_registry")
+		if err != nil {
+			return err
+		}
+		if endpointsRaw, ok := registryObj["endpoints"]; ok && !isJSONNull(endpointsRaw) {
+			endpointsObj, err := decodeUniqueCaseObject(endpointsRaw, "model_registry.endpoints")
+			if err != nil {
+				return err
+			}
+			for endpointName, epRaw := range endpointsObj {
+				if isJSONNull(epRaw) {
+					continue
+				}
+				if _, err := decodeUniqueCaseObject(epRaw, "model_registry.endpoints."+endpointName); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func decodeUniqueCaseObject(raw []byte, label string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%s is not valid JSON: %w", label, err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, fmt.Errorf("%s must be a JSON object", label)
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%s key malformed: %w", label, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("%s key must be a string", label)
+		}
+		lower := strings.ToLower(key)
+		if _, exists := fields[lower]; exists {
+			return nil, fmt.Errorf("%s contains ambiguous alias for field %q", label, lower)
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("%s.%s malformed: %w", label, key, err)
+		}
+		fields[lower] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return nil, fmt.Errorf("%s is malformed", label)
+	}
+	return fields, nil
 }
 
 func validateOptions(opts options) error {
@@ -353,6 +444,9 @@ func loadConfig(configPath, worldPath string, logger *slog.Logger) (boot.Config,
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		return boot.Config{}, nil, nil, fmt.Errorf("read instance file: %w", err)
+	}
+	if err := validateInstanceConfigJSON(raw); err != nil {
+		return boot.Config{}, nil, nil, err
 	}
 	cfg, err := boot.LoadConfig(raw)
 	if err != nil {

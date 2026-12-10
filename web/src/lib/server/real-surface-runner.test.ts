@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
+import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import nodePath from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { rolledDelivery } from '../player-v1/fixtures';
 import { loadDeploymentConfig } from './deployment-config';
@@ -11,6 +17,7 @@ import {
 	buildBrowserTestEnvironment,
 	buildGoEnvironment,
 	buildPreflightProviderKeys,
+	buildPrerequisiteProbeEnvironment,
 	buildSurfaceEnvironment,
 	buildWebServerEnvironment,
 	checkSurfacePrerequisites,
@@ -18,6 +25,7 @@ import {
 	cleanupOwnedProcessGroups,
 	controlledTerminationSignals,
 	coordinateControlledRun,
+	createHostPrerequisiteProbes,
 	diagnosticObserverFailure,
 	emitSurfaceCheckpoint,
 	formatMissingCredentialsGuidance,
@@ -32,6 +40,7 @@ import {
 	parseInstanceSurfaceConfig,
 	parseStackManifest,
 	requestSpendConsent,
+	requiredPlaywrightExecutables,
 	requireExactHTTPStatus,
 	requirePaidRunnerEnvironment,
 	requireProcessGroupSupport,
@@ -560,6 +569,236 @@ describe('real Bellweather surface runner contracts', () => {
 				write: () => undefined
 			})
 		).resolves.toBe(true);
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('strips default and alternate provider credentials from docker, go, and npm prerequisite probes across check, preflight, and play', async () => {
+		const sensitiveEnv = {
+			PATH: '/usr/bin:/bin',
+			HOME: '/tmp/home',
+			DOCKER_HOST: 'unix:///var/run/docker.sock',
+			PLAYWRIGHT_BROWSERS_PATH: '/tmp/pw-cache',
+			GEMINI_API_KEY: 'default-gemini-secret-canary',
+			CUSTOM_PROVIDER_KEY: 'alternate-provider-secret-canary',
+			UNRELATED_OPENAI_KEY: 'unrelated-provider-secret-canary',
+			SEMMACHINA_PAID_SMOKE: '1',
+			SEMMACHINA_PLAYER_BEARER: 'player-bearer-canary'
+		};
+
+		for (const mode of ['check', 'preflight', 'play'] as const) {
+			const calls: Array<{
+				file: string;
+				args: readonly string[];
+				env: Record<string, string>;
+			}> = [];
+			const probes = createHostPrerequisiteProbes({
+				platform: 'darwin',
+				webRoot: '/tmp/web',
+				environment: sensitiveEnv,
+				requiredKeyEnvVars: ['CUSTOM_PROVIDER_KEY'],
+				mode,
+				execFile: async (file, args, options) => {
+					calls.push({ file, args, env: options.env });
+					if (file === 'go') return { stdout: 'go version go1.26.1 darwin/arm64\n' };
+					return { stdout: 'ok\n' };
+				},
+				access: async () => undefined,
+				isPortFree: async () => true,
+				resolvePlaywrightExecutable: async (name) => `/tmp/pw-cache/${name}`
+			});
+			const report = await checkSurfacePrerequisites(probes);
+			expect(report.ok).toBe(true);
+			expect(calls.map((call) => [call.file, ...call.args])).toEqual([
+				['docker', 'info'],
+				['go', 'version'],
+				['npm', '--version']
+			]);
+			for (const call of calls) {
+				expect(call.env.PATH).toBe('/usr/bin:/bin');
+				expect(call.env.DOCKER_HOST).toBe('unix:///var/run/docker.sock');
+				expect(call.env.PLAYWRIGHT_BROWSERS_PATH).toBe('/tmp/pw-cache');
+				expect(call.env).not.toHaveProperty('GEMINI_API_KEY');
+				expect(call.env).not.toHaveProperty('CUSTOM_PROVIDER_KEY');
+				expect(call.env).not.toHaveProperty('UNRELATED_OPENAI_KEY');
+				expect(call.env).not.toHaveProperty('SEMMACHINA_PAID_SMOKE');
+				expect(call.env).not.toHaveProperty('SEMMACHINA_PLAYER_BEARER');
+			}
+		}
+
+		// Even if a config names an allowlisted key as api_key_env, buildPrerequisiteProbeEnvironment excludes it.
+		const hostileProbeEnv = buildPrerequisiteProbeEnvironment(
+			{ PATH: '/bin', HOME: '/home/u', DOCKER_HOST: 'secret-val' },
+			['DOCKER_HOST']
+		);
+		expect(hostileProbeEnv).not.toHaveProperty('DOCKER_HOST');
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
+	it('aligns case-insensitive config fields, rejects ambiguous aliases and whitespace-padded api_key_env names', () => {
+		const altCase = parseInstanceSurfaceConfig(
+			JSON.stringify({
+				Player: { CREDENTIAL: 'CHANGE-ME-alt-case-bearer' },
+				MODEL_REGISTRY: {
+					ENDPOINTS: {
+						alt: {
+							PROVIDER: 'openai',
+							MODEL: 'm1',
+							API_KEY_ENV: 'REVIEW_SENTINEL'
+						}
+					}
+				}
+			})
+		);
+		expect(altCase).toEqual({
+			playerBearer: 'CHANGE-ME-alt-case-bearer',
+			requiredKeyEnvVars: ['REVIEW_SENTINEL'],
+			modelDescriptions: ['openai/m1']
+		});
+		expect(
+			sanitizeBrowserEnvironment(
+				{ PATH: '/bin', REVIEW_SENTINEL: 'secret' },
+				altCase.requiredKeyEnvVars
+			)
+		).not.toHaveProperty('REVIEW_SENTINEL');
+
+		for (const invalid of [
+			JSON.stringify({
+				player: { credential: 'a' },
+				Player: { credential: 'b' }
+			}),
+			JSON.stringify({
+				player: { credential: 'a', CREDENTIAL: 'b' }
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: { endpoints: {} },
+				MODEL_REGISTRY: { endpoints: {} }
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: {
+					endpoints: {
+						e: { provider: 'openai', model: 'm', api_key_env: 'A', API_KEY_ENV: 'B' }
+					}
+				}
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: {
+					endpoints: { e: { provider: 'openai', model: 'm', api_key_env: ' REVIEW_SENTINEL ' } }
+				}
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: {
+					endpoints: { e: { provider: 'openai', model: 'm', api_key_env: '   ' } }
+				}
+			}),
+			JSON.stringify({
+				player: { credential: 'a' },
+				model_registry: {
+					endpoints: { e: { provider: 'openai', model: 'm', api_key_env: 'BAD=KEY' } }
+				}
+			})
+		]) {
+			expect(() => parseInstanceSurfaceConfig(invalid)).toThrow();
+		}
+	});
+
+	// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+	it('verifies mode-matched Playwright executables with X_OK across partial browser installs', async () => {
+		expect(requiredPlaywrightExecutables('preflight')).toEqual(['chromium-headless-shell']);
+		expect(requiredPlaywrightExecutables('play')).toEqual(['chromium']);
+		expect(requiredPlaywrightExecutables('demo')).toEqual(['chromium']);
+		expect(requiredPlaywrightExecutables('check')).toEqual(['chromium', 'chromium-headless-shell']);
+
+		const tempRoot = await mkdtemp(nodePath.join(tmpdir(), 'semmachina-pw-partial-'));
+		try {
+			const webDir = nodePath.join(tempRoot, 'web');
+			await mkdir(nodePath.join(webDir, 'node_modules'), { recursive: true });
+			const headedBin = nodePath.join(tempRoot, 'chromium-bin');
+			const shellBin = nodePath.join(tempRoot, 'headless-shell-bin');
+
+			const runMode = async (mode: 'preflight' | 'play' | 'check') =>
+				checkSurfacePrerequisites(
+					createHostPrerequisiteProbes({
+						platform: 'darwin',
+						webRoot: webDir,
+						environment: { PATH: '/bin' },
+						requiredKeyEnvVars: ['GEMINI_API_KEY'],
+						mode,
+						execFile: async (file) =>
+							file === 'go' ? { stdout: 'go version go1.26.1 darwin/arm64\n' } : { stdout: 'ok\n' },
+						access,
+						isPortFree: async () => true,
+						resolvePlaywrightExecutable: async (name) =>
+							name === 'chromium' ? headedBin : shellBin
+					})
+				);
+
+			// 1. Headed-only install: preflight fails before services, play passes, check flags missing shell.
+			await writeFile(headedBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+			await chmod(headedBin, 0o755);
+			const headedPreflight = await runMode('preflight');
+			expect(headedPreflight.ok).toBe(false);
+			expect(formatPrerequisiteReport(headedPreflight)).toContain('chromium-headless-shell');
+			expect((await runMode('play')).ok).toBe(true);
+			const headedCheck = await runMode('check');
+			expect(headedCheck.ok).toBe(false);
+			expect(formatPrerequisiteReport(headedCheck)).toContain('chromium-headless-shell');
+
+			// 2. Non-executable headless shell (0o644) fails X_OK check.
+			await writeFile(shellBin, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+			await chmod(shellBin, 0o644);
+			expect((await runMode('preflight')).ok).toBe(false);
+
+			// 3. Full install (both executable 0o755): all modes pass.
+			await chmod(shellBin, 0o755);
+			expect((await runMode('preflight')).ok).toBe(true);
+			expect((await runMode('play')).ok).toBe(true);
+			expect((await runMode('check')).ok).toBe(true);
+
+			// 4. Shell-only install: preflight passes, play fails naming chromium, check fails naming chromium.
+			await rm(headedBin);
+			expect((await runMode('preflight')).ok).toBe(true);
+			const shellPlay = await runMode('play');
+			expect(shellPlay.ok).toBe(false);
+			expect(formatPrerequisiteReport(shellPlay)).toContain('chromium');
+			const shellCheck = await runMode('check');
+			expect(shellCheck.ok).toBe(false);
+			expect(formatPrerequisiteReport(shellCheck)).toContain('chromium');
+
+			// 5. Real runner subprocess fails closed before build/stack when PLAYWRIGHT_BROWSERS_PATH lacks headless shell.
+			const runnerPath = fileURLToPath(
+				new URL('../../../tests/run-bellweather-surface.mjs', import.meta.url)
+			);
+			const emptyCache = nodePath.join(tempRoot, 'empty-pw-cache');
+			await mkdir(emptyCache, { recursive: true });
+			const execAsync = promisify(execFile);
+			let stderr = '';
+			let failed = false;
+			try {
+				await execAsync(process.execPath, [runnerPath, '--preflight'], {
+					cwd: nodePath.dirname(nodePath.dirname(nodePath.dirname(runnerPath))),
+					env: {
+						PATH: process.env.PATH ?? '/usr/bin:/bin',
+						HOME: process.env.HOME ?? tempRoot,
+						PLAYWRIGHT_BROWSERS_PATH: emptyCache
+					},
+					timeout: 20_000
+				});
+			} catch (err) {
+				failed = true;
+				stderr = String((err as { stderr?: string }).stderr ?? '');
+			}
+			expect(failed).toBe(true);
+			expect(stderr).toContain('chromium-headless-shell');
+			expect(stderr).toContain('task frontend:install:browsers');
+			expect(stderr).not.toContain('runner_started');
+		} finally {
+			await rm(tempRoot, { recursive: true, force: true });
+		}
 	});
 
 	it('keeps real discovery out of the default Playwright surface', () => {

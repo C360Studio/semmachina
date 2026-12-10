@@ -15,9 +15,45 @@ export const DEFAULT_PLAYER_BEARER = 'CHANGE-ME-bellweather-local-only-bearer';
 export const REQUIRED_LOCAL_PORTS = Object.freeze([4173, 4181, 43101, 43102, 43103]);
 export const MIN_GO_VERSION = Object.freeze({ major: 1, minor: 26 });
 const COMPONENT_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const API_KEY_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORLD_PREFIX_RE =
 	/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const MAX_ENTITY_ID_BYTES = 256;
+const PREREQUISITE_PROBE_ENV_ALLOWLIST = new Set([
+	'PATH',
+	'HOME',
+	'USER',
+	'LOGNAME',
+	'SHELL',
+	'TERM',
+	'LANG',
+	'LC_ALL',
+	'LC_CTYPE',
+	'TMPDIR',
+	'TMP',
+	'TEMP',
+	'TZ',
+	'XDG_CONFIG_HOME',
+	'XDG_CACHE_HOME',
+	'XDG_DATA_HOME',
+	'XDG_RUNTIME_DIR',
+	'DOCKER_HOST',
+	'DOCKER_CONTEXT',
+	'DOCKER_CONFIG',
+	'DOCKER_TLS_VERIFY',
+	'DOCKER_CERT_PATH',
+	'GOROOT',
+	'GOPATH',
+	'GOTOOLCHAIN',
+	'GOCACHE',
+	'GOMODCACHE',
+	'GOENV',
+	'NVM_DIR',
+	'NODE_EXTRA_CA_CERTS',
+	'SSL_CERT_FILE',
+	'SSL_CERT_DIR',
+	'PLAYWRIGHT_BROWSERS_PATH'
+]);
 const POLL_MS = 30_000;
 const ABSOLUTE_MS = 180_000;
 const ATTEMPT_MS = 3_000;
@@ -348,6 +384,29 @@ export function parseSurfaceRunnerArguments(arguments_) {
 	return Object.freeze({ mode: resolvedMode, worldPath, configPath });
 }
 
+/** @param {Record<string, unknown>} record @param {string} label */
+function rejectAmbiguousObjectKeys(record, label) {
+	const seen = new Set();
+	for (const key of Object.keys(record)) {
+		const folded = key.toLowerCase();
+		if (seen.has(folded)) {
+			throw new Error(`${label} contains ambiguous alias for field ${folded}`);
+		}
+		seen.add(folded);
+	}
+}
+
+/** @param {Record<string, unknown>} record @param {string} fieldName @param {string} label */
+function findUniqueFoldedField(record, fieldName, label) {
+	const target = fieldName.toLowerCase();
+	const matches = Object.keys(record).filter((key) => key.toLowerCase() === target);
+	if (matches.length > 1) {
+		throw new Error(`${label} contains ambiguous alias for field ${target}`);
+	}
+	if (matches.length === 0) return { present: false, value: undefined };
+	return { present: true, value: record[matches[0]] };
+}
+
 /** @param {string} rawJson */
 export function parseInstanceSurfaceConfig(rawJson) {
 	/** @type {unknown} */
@@ -361,29 +420,93 @@ export function parseInstanceSurfaceConfig(rawJson) {
 		throw new Error('instance configuration must be a JSON object');
 	}
 	const record = /** @type {Record<string, unknown>} */ (parsed);
-	const player = record.player;
-	if (player === null || typeof player !== 'object' || Array.isArray(player)) {
+	rejectAmbiguousObjectKeys(record, 'instance configuration');
+
+	const playerField = findUniqueFoldedField(record, 'player', 'instance configuration');
+	const player = playerField.value;
+	if (
+		!playerField.present ||
+		player === null ||
+		typeof player !== 'object' ||
+		Array.isArray(player)
+	) {
 		throw new Error('instance configuration is missing player');
 	}
-	const credential = /** @type {Record<string, unknown>} */ (player).credential;
-	if (typeof credential !== 'string' || credential.trim() === '') {
+	const playerRecord = /** @type {Record<string, unknown>} */ (player);
+	rejectAmbiguousObjectKeys(playerRecord, 'player');
+	const credentialField = findUniqueFoldedField(playerRecord, 'credential', 'player');
+	const credential = credentialField.value;
+	if (!credentialField.present || typeof credential !== 'string' || credential.trim() === '') {
 		throw new Error('instance configuration is missing player.credential');
 	}
 
 	const keySet = new Set();
 	const modelSet = new Set();
-	const registry = record.model_registry;
-	if (registry !== null && typeof registry === 'object' && !Array.isArray(registry)) {
-		const endpoints = /** @type {Record<string, unknown>} */ (registry).endpoints;
-		if (endpoints !== null && typeof endpoints === 'object' && !Array.isArray(endpoints)) {
-			for (const endpoint of Object.values(endpoints)) {
-				if (endpoint === null || typeof endpoint !== 'object' || Array.isArray(endpoint)) continue;
-				const ep = /** @type {Record<string, unknown>} */ (endpoint);
-				if (typeof ep.api_key_env === 'string' && ep.api_key_env.trim() !== '') {
-					keySet.add(ep.api_key_env.trim());
+	const registryField = findUniqueFoldedField(record, 'model_registry', 'instance configuration');
+	if (registryField.present && registryField.value !== null) {
+		if (typeof registryField.value !== 'object' || Array.isArray(registryField.value)) {
+			throw new Error('instance configuration model_registry must be an object');
+		}
+		const registry = /** @type {Record<string, unknown>} */ (registryField.value);
+		rejectAmbiguousObjectKeys(registry, 'model_registry');
+		const endpointsField = findUniqueFoldedField(registry, 'endpoints', 'model_registry');
+		if (endpointsField.present && endpointsField.value !== null) {
+			if (typeof endpointsField.value !== 'object' || Array.isArray(endpointsField.value)) {
+				throw new Error('instance configuration model_registry.endpoints must be an object');
+			}
+			const endpoints = /** @type {Record<string, unknown>} */ (endpointsField.value);
+			rejectAmbiguousObjectKeys(endpoints, 'model_registry.endpoints');
+			for (const [endpointName, endpoint] of Object.entries(endpoints)) {
+				if (endpoint === null) continue;
+				if (typeof endpoint !== 'object' || Array.isArray(endpoint)) {
+					throw new Error(`instance configuration endpoint ${endpointName} must be an object`);
 				}
-				if (typeof ep.provider === 'string' && typeof ep.model === 'string') {
-					modelSet.add(`${ep.provider}/${ep.model}`);
+				const ep = /** @type {Record<string, unknown>} */ (endpoint);
+				const epLabel = `model_registry.endpoints.${endpointName}`;
+				rejectAmbiguousObjectKeys(ep, epLabel);
+
+				const apiKeyEnvField = findUniqueFoldedField(ep, 'api_key_env', epLabel);
+				if (
+					apiKeyEnvField.present &&
+					apiKeyEnvField.value !== null &&
+					apiKeyEnvField.value !== undefined
+				) {
+					if (typeof apiKeyEnvField.value !== 'string') {
+						throw new Error(`endpoint ${endpointName} api_key_env must be a string`);
+					}
+					if (apiKeyEnvField.value !== '') {
+						if (!API_KEY_ENV_NAME_RE.test(apiKeyEnvField.value)) {
+							throw new Error(`endpoint ${endpointName} has invalid api_key_env`);
+						}
+						keySet.add(apiKeyEnvField.value);
+					}
+				}
+
+				const providerField = findUniqueFoldedField(ep, 'provider', epLabel);
+				if (
+					providerField.present &&
+					providerField.value !== null &&
+					providerField.value !== undefined &&
+					typeof providerField.value !== 'string'
+				) {
+					throw new Error(`endpoint ${endpointName} provider must be a string`);
+				}
+				const modelField = findUniqueFoldedField(ep, 'model', epLabel);
+				if (
+					modelField.present &&
+					modelField.value !== null &&
+					modelField.value !== undefined &&
+					typeof modelField.value !== 'string'
+				) {
+					throw new Error(`endpoint ${endpointName} model must be a string`);
+				}
+				if (
+					typeof providerField.value === 'string' &&
+					providerField.value !== '' &&
+					typeof modelField.value === 'string' &&
+					modelField.value !== ''
+				) {
+					modelSet.add(`${providerField.value}/${modelField.value}`);
 				}
 			}
 		}
@@ -394,6 +517,145 @@ export function parseInstanceSurfaceConfig(rawJson) {
 		requiredKeyEnvVars: Object.freeze([...keySet].sort()),
 		modelDescriptions: Object.freeze([...modelSet].sort())
 	});
+}
+
+/**
+ * Build a minimal host/tool environment for prerequisite probe subprocesses
+ * (docker, go, npm) so no provider API key or SemMachina secret ever enters a
+ * prerequisite check child process.
+ *
+ * @param {Record<string, string | undefined>} environment
+ * @param {readonly string[]} [requiredKeyEnvVars]
+ * @returns {Record<string, string>}
+ */
+export function buildPrerequisiteProbeEnvironment(
+	environment,
+	requiredKeyEnvVars = ['GEMINI_API_KEY']
+) {
+	const excluded = new Set(['GEMINI_API_KEY', ...requiredKeyEnvVars]);
+	/** @type {Record<string, string>} */
+	const minimal = {};
+	for (const [key, value] of Object.entries(environment)) {
+		if (typeof value !== 'string') continue;
+		if (excluded.has(key)) continue;
+		if (!PREREQUISITE_PROBE_ENV_ALLOWLIST.has(key)) continue;
+		minimal[key] = value;
+	}
+	return minimal;
+}
+
+/**
+ * Return the Playwright browser executable names required for the runner mode:
+ * - preflight / paid run headless via playwright.real.config.ts (`chromium-headless-shell`)
+ * - play / demo run headed via playwright.demo.config.ts (`chromium`)
+ * - check verifies both headed play and headless preflight executables
+ *
+ * @param {'paid' | 'preflight' | 'demo' | 'play' | 'check'} mode
+ * @returns {readonly ('chromium' | 'chromium-headless-shell')[]}
+ */
+export function requiredPlaywrightExecutables(mode) {
+	if (mode === 'preflight' || mode === 'paid') {
+		return Object.freeze(['chromium-headless-shell']);
+	}
+	if (mode === 'play' || mode === 'demo') {
+		return Object.freeze(['chromium']);
+	}
+	return Object.freeze(['chromium', 'chromium-headless-shell']);
+}
+
+/**
+ * Create production prerequisite probes wired to an explicit credential-free
+ * probe environment and mode-matched Playwright executable checks (X_OK).
+ *
+ * @param {{
+ *   platform?: string,
+ *   webRoot: string,
+ *   environment: Record<string, string | undefined>,
+ *   requiredKeyEnvVars?: readonly string[],
+ *   mode: 'paid' | 'preflight' | 'demo' | 'play' | 'check',
+ *   execFile: (file: string, args: readonly string[], options: {timeout: number, env: Record<string, string>}) => Promise<{stdout?: string}>,
+ *   access: (target: string, mode?: number) => Promise<void>,
+ *   isPortFree: (port: number) => Promise<boolean>,
+ *   resolvePlaywrightExecutable: (name: 'chromium' | 'chromium-headless-shell') => Promise<string | null>
+ * }} dependencies
+ */
+export function createHostPrerequisiteProbes(dependencies) {
+	const platform = dependencies.platform ?? process.platform;
+	const npm = platform === 'win32' ? 'npm.cmd' : 'npm';
+	const probeEnv = buildPrerequisiteProbeEnvironment(
+		dependencies.environment,
+		dependencies.requiredKeyEnvVars ?? ['GEMINI_API_KEY']
+	);
+	const requiredBrowsers = requiredPlaywrightExecutables(dependencies.mode);
+
+	return {
+		platform,
+		async checkDocker() {
+			try {
+				await dependencies.execFile('docker', ['info'], { timeout: 10_000, env: probeEnv });
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		async readGoVersion() {
+			try {
+				const result = await dependencies.execFile('go', ['version'], {
+					timeout: 10_000,
+					env: probeEnv
+				});
+				return typeof result?.stdout === 'string' ? result.stdout : null;
+			} catch {
+				return null;
+			}
+		},
+		async checkNpm() {
+			try {
+				await dependencies.execFile(npm, ['--version'], { timeout: 10_000, env: probeEnv });
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		async checkWebNodeModules() {
+			try {
+				await dependencies.access(nodePath.join(dependencies.webRoot, 'node_modules'));
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		async checkPlaywrightBrowser() {
+			/** @type {string[]} */
+			const missing = [];
+			for (const browserName of requiredBrowsers) {
+				try {
+					const executablePath = await dependencies.resolvePlaywrightExecutable(browserName);
+					if (typeof executablePath !== 'string' || executablePath.trim() === '') {
+						missing.push(browserName);
+						continue;
+					}
+					await dependencies.access(executablePath, fsConstants.X_OK);
+				} catch {
+					missing.push(browserName);
+				}
+			}
+			return Object.freeze({
+				ok: missing.length === 0,
+				required: requiredBrowsers,
+				missing: Object.freeze(missing)
+			});
+		},
+		/** @param {readonly number[]} ports */
+		async checkPorts(ports) {
+			/** @type {number[]} */
+			const busy = [];
+			for (const port of ports) {
+				if (!(await dependencies.isPortFree(port))) busy.push(port);
+			}
+			return busy;
+		}
+	};
 }
 
 /** @param {string} output */
@@ -410,7 +672,7 @@ export function parseGoVersion(output) {
  *   readGoVersion?: () => Promise<string | null>,
  *   checkNpm?: () => Promise<boolean>,
  *   checkWebNodeModules?: () => Promise<boolean>,
- *   checkPlaywrightBrowser?: () => Promise<boolean>,
+ *   checkPlaywrightBrowser?: () => Promise<boolean | {ok: boolean, required: readonly string[], missing: readonly string[]}>,
  *   checkPorts?: (ports: readonly number[]) => Promise<readonly number[]>
  * }} probes
  */
@@ -480,16 +742,25 @@ export async function checkSurfacePrerequisites(probes) {
 				}
 	);
 
-	const playwrightOk = await (probes.checkPlaywrightBrowser
+	const rawPlaywright = await (probes.checkPlaywrightBrowser
 		? probes.checkPlaywrightBrowser()
 		: Promise.resolve(false));
+	const playwrightOk = typeof rawPlaywright === 'boolean' ? rawPlaywright : rawPlaywright.ok;
+	const playwrightRequired =
+		typeof rawPlaywright === 'boolean' ? ['chromium'] : rawPlaywright.required;
+	const playwrightMissing =
+		typeof rawPlaywright === 'boolean' ? ['chromium'] : rawPlaywright.missing;
 	checks.push(
 		playwrightOk
-			? { id: 'playwright', ok: true, message: 'Playwright Chromium browser installed' }
+			? {
+					id: 'playwright',
+					ok: true,
+					message: `Playwright browser executable(s) ready (${playwrightRequired.join(', ')})`
+				}
 			: {
 					id: 'playwright',
 					ok: false,
-					message: 'Playwright Chromium browser is missing',
+					message: `Playwright Chromium executable missing or not executable: ${playwrightMissing.join(', ')}`,
 					fix: 'Install Chromium with: task frontend:install:browsers'
 				}
 	);
@@ -1843,6 +2114,7 @@ export function controlledTerminationSignals(source = process) {
 	};
 }
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import nodePath from 'node:path';

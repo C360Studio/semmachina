@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -90,7 +91,10 @@ func TestRequiredAPIKeyEnvVarsAndPaidOptInHonorSelectedConfig(t *testing.T) {
 			},
 		},
 	}
-	gotKeys := requiredAPIKeyEnvVars(customCfg)
+	gotKeys, err := requiredAPIKeyEnvVars(customCfg)
+	if err != nil {
+		t.Fatalf("requiredAPIKeyEnvVars(customCfg) = %v", err)
+	}
 	if len(gotKeys) != 2 || gotKeys[0] != "ALT_KEY" || gotKeys[1] != "CUSTOM_PROVIDER_KEY" {
 		t.Fatalf("requiredAPIKeyEnvVars() = %v, want [ALT_KEY CUSTOM_PROVIDER_KEY]", gotKeys)
 	}
@@ -115,6 +119,20 @@ func TestRequiredAPIKeyEnvVarsAndPaidOptInHonorSelectedConfig(t *testing.T) {
 		t.Fatalf("requirePaidOptIn(missing ALT_KEY) = %v, want ALT_KEY error", err)
 	}
 
+	// Rejects whitespace-padded, whitespace-only, or malformed api_key_env names without trimming.
+	for _, badEnv := range []string{" CUSTOM_PROVIDER_KEY ", "   ", "BAD=KEY", "BAD-KEY"} {
+		badCfg := boot.Config{
+			Models: &model.Registry{
+				Endpoints: map[string]*model.EndpointConfig{
+					"bad": {Provider: "openai", Model: "m1", APIKeyEnv: badEnv},
+				},
+			},
+		}
+		if _, err := requiredAPIKeyEnvVars(badCfg); err == nil {
+			t.Fatalf("requiredAPIKeyEnvVars(%q) = nil, want error", badEnv)
+		}
+	}
+
 	// Local-only config with no api_key_env succeeds with SEMMACHINA_PAID_SMOKE=1 and zero provider keys.
 	localCfg := boot.Config{
 		Models: &model.Registry{
@@ -123,8 +141,9 @@ func TestRequiredAPIKeyEnvVarsAndPaidOptInHonorSelectedConfig(t *testing.T) {
 			},
 		},
 	}
-	if keys := requiredAPIKeyEnvVars(localCfg); len(keys) != 0 {
-		t.Fatalf("requiredAPIKeyEnvVars(local) = %v, want empty", keys)
+	keys, err := requiredAPIKeyEnvVars(localCfg)
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("requiredAPIKeyEnvVars(local) = (%v, %v), want empty nil", keys, err)
 	}
 	if err := requirePaidOptIn(func(k string) string {
 		if k == "SEMMACHINA_PAID_SMOKE" {
@@ -133,6 +152,184 @@ func TestRequiredAPIKeyEnvVarsAndPaidOptInHonorSelectedConfig(t *testing.T) {
 		return ""
 	}, nil); err != nil {
 		t.Fatalf("requirePaidOptIn(local no-key config) = %v", err)
+	}
+}
+
+// spec: runtime-composition / Read surface derives readiness, required keys, and optional case diagnostics from the loaded world package
+// spec: player-session-surface / A guided local launcher validates prerequisites, configures secrets safely, and requires spend consent
+func TestInstanceConfigParsingParityBetweenGoAndNode(t *testing.T) {
+	contractPath, err := filepath.Abs(filepath.Join("..", "..", "web", "tests", "bellweather-surface-contract.mjs"))
+	if err != nil {
+		t.Fatalf("resolve contract path: %v", err)
+	}
+	nodeScript := `
+import { pathToFileURL } from 'node:url';
+const {
+  parseInstanceSurfaceConfig,
+  sanitizeBrowserEnvironment,
+  buildPrerequisiteProbeEnvironment,
+  buildPreflightProviderKeys
+} = await import(pathToFileURL(process.argv[1]).href);
+try {
+  const parsed = parseInstanceSurfaceConfig(process.argv[2]);
+  const sampleEnv = { PATH: '/bin', GEMINI_API_KEY: 'gem', REVIEW_SENTINEL: 'rev', CUSTOM_KEY: 'cust' };
+  const sanitized = sanitizeBrowserEnvironment(sampleEnv, parsed.requiredKeyEnvVars);
+  const probeEnv = buildPrerequisiteProbeEnvironment(sampleEnv, parsed.requiredKeyEnvVars);
+  const preflightKeys = buildPreflightProviderKeys(parsed.requiredKeyEnvVars);
+  process.stdout.write(JSON.stringify({ ok: true, parsed, sanitized, probeEnv, preflightKeys }));
+} catch (err) {
+  process.stdout.write(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+}
+`
+	runNode := func(t *testing.T, rawJSON string) (bool, []string, string, map[string]string, map[string]string, map[string]string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", nodeScript, contractPath, rawJSON)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node parity harness failed: %v\noutput: %s", err, out)
+		}
+		var res struct {
+			OK     bool `json:"ok"`
+			Parsed struct {
+				PlayerBearer       string   `json:"playerBearer"`
+				RequiredKeyEnvVars []string `json:"requiredKeyEnvVars"`
+			} `json:"parsed"`
+			Sanitized     map[string]string `json:"sanitized"`
+			ProbeEnv      map[string]string `json:"probeEnv"`
+			PreflightKeys map[string]string `json:"preflightKeys"`
+		}
+		if err := json.Unmarshal(out, &res); err != nil {
+			t.Fatalf("decode node parity output %s: %v", out, err)
+		}
+		return res.OK, res.Parsed.RequiredKeyEnvVars, res.Parsed.PlayerBearer, res.Sanitized, res.ProbeEnv, res.PreflightKeys
+	}
+	runGo := func(rawJSON string) (bool, []string, string) {
+		if err := validateInstanceConfigJSON([]byte(rawJSON)); err != nil {
+			return false, nil, ""
+		}
+		cfg, err := boot.LoadConfig([]byte(rawJSON))
+		if err != nil {
+			return false, nil, ""
+		}
+		keys, err := requiredAPIKeyEnvVars(cfg)
+		if err != nil {
+			return false, nil, ""
+		}
+		return true, keys, cfg.Player.Credential
+	}
+
+	validCases := []struct {
+		name       string
+		rawJSON    string
+		wantKeys   []string
+		wantBearer string
+	}{
+		{
+			name: "alternate casing across player, registry, and endpoint fields",
+			rawJSON: `{
+				"org": "acme",
+				"world_ns": "starter-case",
+				"Player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "CREDENTIAL": "alt-case-bearer"},
+				"MODEL_REGISTRY": {
+					"ENDPOINTS": {
+						"alt": {"PROVIDER": "openai", "url": "http://127.0.0.1:11434/v1", "MODEL": "m1", "API_KEY_ENV": "REVIEW_SENTINEL", "max_tokens": 8192}
+					},
+					"defaults": {"model": "alt"}
+				}
+			}`,
+			wantKeys:   []string{"REVIEW_SENTINEL"},
+			wantBearer: "alt-case-bearer",
+		},
+		{
+			name: "canonical lowercase fields",
+			rawJSON: `{
+				"org": "c360",
+				"world_ns": "starter-lower",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "lower-bearer"},
+				"model_registry": {
+					"endpoints": {
+						"custom": {"provider": "openai", "url": "http://127.0.0.1:11434/v1", "model": "m1", "api_key_env": "CUSTOM_KEY", "max_tokens": 8192}
+					},
+					"defaults": {"model": "custom"}
+				}
+			}`,
+			wantKeys:   []string{"CUSTOM_KEY"},
+			wantBearer: "lower-bearer",
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			goOK, goKeys, goBearer := runGo(tc.rawJSON)
+			nodeOK, nodeKeys, nodeBearer, sanitized, probeEnv, preflightKeys := runNode(t, tc.rawJSON)
+			if !goOK || !nodeOK {
+				t.Fatalf("parity mismatch: goOK=%v nodeOK=%v", goOK, nodeOK)
+			}
+			if goBearer != tc.wantBearer || nodeBearer != tc.wantBearer {
+				t.Fatalf("bearer mismatch: go=%q node=%q want=%q", goBearer, nodeBearer, tc.wantBearer)
+			}
+			if !slices.Equal(goKeys, tc.wantKeys) || !slices.Equal(nodeKeys, tc.wantKeys) {
+				t.Fatalf("keys mismatch: go=%v node=%v want=%v", goKeys, nodeKeys, tc.wantKeys)
+			}
+			for _, key := range tc.wantKeys {
+				if _, leaked := sanitized[key]; leaked {
+					t.Fatalf("sanitized non-stack env leaked %s", key)
+				}
+				if _, leaked := probeEnv[key]; leaked {
+					t.Fatalf("probe env leaked %s", key)
+				}
+				if preflightKeys[key] == "" {
+					t.Fatalf("preflight placeholder missing for %s", key)
+				}
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		rawJSON string
+	}{
+		{
+			name: "ambiguous api_key_env alias",
+			rawJSON: `{
+				"org": "c360", "world_ns": "dup",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer"},
+				"model_registry": {"endpoints": {"e": {"provider": "openai", "model": "m", "api_key_env": "A", "API_KEY_ENV": "B"}}, "defaults": {"model": "e"}}
+			}`,
+		},
+		{
+			name: "ambiguous player alias",
+			rawJSON: `{
+				"org": "c360", "world_ns": "dup",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer1"},
+				"Player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer2"},
+				"model_registry": {"endpoints": {"e": {"provider": "openai", "model": "m"}}, "defaults": {"model": "e"}}
+			}`,
+		},
+		{
+			name: "whitespace padded api_key_env",
+			rawJSON: `{
+				"org": "c360", "world_ns": "ws",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer"},
+				"model_registry": {"endpoints": {"e": {"provider": "openai", "model": "m", "api_key_env": " REVIEW_SENTINEL "}}, "defaults": {"model": "e"}}
+			}`,
+		},
+		{
+			name: "whitespace only api_key_env",
+			rawJSON: `{
+				"org": "c360", "world_ns": "ws",
+				"player": {"local_id": "one", "name": "Rowan", "character": "local:rook", "credential": "bearer"},
+				"model_registry": {"endpoints": {"e": {"provider": "openai", "model": "m", "api_key_env": "   "}}, "defaults": {"model": "e"}}
+			}`,
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			goOK, _, _ := runGo(tc.rawJSON)
+			nodeOK, _, _, _, _, _ := runNode(t, tc.rawJSON)
+			if goOK || nodeOK {
+				t.Fatalf("invalid config %s must fail closed in both Go and Node (goOK=%v nodeOK=%v)", tc.name, goOK, nodeOK)
+			}
+		})
 	}
 }
 

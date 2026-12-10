@@ -23,6 +23,7 @@ import {
 	createDemoCloseSignal,
 	createDemoCreatorCredential,
 	createDemoStartupDeadline,
+	createHostPrerequisiteProbes,
 	emitSurfaceCheckpoint,
 	formatMissingCredentialsGuidance,
 	formatPrerequisiteReport,
@@ -103,61 +104,32 @@ async function isPortFree(port) {
 	});
 }
 
-async function runHostPrerequisiteChecks() {
-	const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-	return checkSurfacePrerequisites({
-		platform: process.platform,
-		async checkDocker() {
-			try {
-				await execFileAsync('docker', ['info'], { timeout: 10_000 });
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		async readGoVersion() {
-			try {
-				const { stdout } = await execFileAsync('go', ['version'], { timeout: 10_000 });
-				return stdout;
-			} catch {
-				return null;
-			}
-		},
-		async checkNpm() {
-			try {
-				await execFileAsync(npm, ['--version'], { timeout: 10_000 });
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		async checkWebNodeModules() {
-			try {
-				await access(path.join(webRoot, 'node_modules'));
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		async checkPlaywrightBrowser() {
-			try {
-				const playwright = await import('playwright');
-				const executable = playwright.chromium.executablePath();
-				if (typeof executable !== 'string' || executable.trim() === '') return false;
-				await access(executable);
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		async checkPorts(ports) {
-			const busy = [];
-			for (const port of ports) {
-				if (!(await isPortFree(port))) busy.push(port);
-			}
-			return busy;
-		}
-	});
+/** @param {'chromium' | 'chromium-headless-shell'} browserName */
+async function resolvePlaywrightExecutable(browserName) {
+	try {
+		const coreBundle = await import('playwright-core/lib/coreBundle');
+		const registry = (coreBundle.default ?? coreBundle).registry?.registry;
+		const executable = registry?.findExecutable(browserName)?.executablePath('javascript');
+		return typeof executable === 'string' && executable.trim() !== '' ? executable : null;
+	} catch {
+		return null;
+	}
+}
+
+async function runHostPrerequisiteChecks(mode, requiredKeyEnvVars) {
+	return checkSurfacePrerequisites(
+		createHostPrerequisiteProbes({
+			platform: process.platform,
+			webRoot,
+			environment: process.env,
+			requiredKeyEnvVars,
+			mode,
+			execFile: execFileAsync,
+			access,
+			isPortFree,
+			resolvePlaywrightExecutable
+		})
+	);
 }
 
 async function promptLine(question) {
@@ -231,8 +203,12 @@ async function main() {
 	const demoAutoCloseProof = demo && process.env.SEMMACHINA_DEMO_AUTO_CLOSE_PROOF === '1';
 	const interruptProof = preflight && selection.interruptProof;
 
+	const resolvedConfigPath = path.resolve(repositoryRoot, selection.configPath);
+	const instanceConfig = parseInstanceSurfaceConfig(await readFile(resolvedConfigPath, 'utf8'));
+	const { playerBearer, requiredKeyEnvVars, modelDescriptions } = instanceConfig;
+
 	if (checkOnly || guidedPlay || preflight) {
-		const report = await runHostPrerequisiteChecks();
+		const report = await runHostPrerequisiteChecks(selection.mode, requiredKeyEnvVars);
 		if (!report.ok) {
 			process.stderr.write(`${formatPrerequisiteReport(report)}\n`);
 			throw new Error('surface prerequisites check failed');
@@ -242,10 +218,6 @@ async function main() {
 			return;
 		}
 	}
-
-	const resolvedConfigPath = path.resolve(repositoryRoot, selection.configPath);
-	const instanceConfig = parseInstanceSurfaceConfig(await readFile(resolvedConfigPath, 'utf8'));
-	const { playerBearer, requiredKeyEnvVars, modelDescriptions } = instanceConfig;
 
 	let providerKeys;
 	if (preflight) {
