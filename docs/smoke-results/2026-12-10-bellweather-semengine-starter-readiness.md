@@ -3,11 +3,11 @@
 ## Result
 
 **Passed.** Token-free workstation readiness rehearsal completed on `SemEngine v0.1.0-alpha.16`
-(NATS `2.15.3-alpine`) at candidate revision `7120d22dac8cfd495152a7e138a546fd5ee937ec` with zero
+(NATS `2.15.3-alpine`) at candidate revision `11d7caaf7c0648e0004d840a3a665a3f61360f11` with zero
 provider credentials and zero API spend.
 
 Commands executed on the workstation (`darwin`, Go 1.26, Docker Desktop, Node/npm, Playwright
-Chromium) at `7120d22dac8cfd495152a7e138a546fd5ee937ec`:
+Chromium) at `11d7caaf7c0648e0004d840a3a665a3f61360f11`:
 
 ```sh
 task play -- --check
@@ -44,7 +44,7 @@ Exited `0` in `28s` with no provider key and no player action submitted:
 - `web/tests/run-bellweather-surface.mjs --preflight` built the SvelteKit adapter-node surface,
   booted a fresh Bellweather engine on `SemEngine v0.1.0-alpha.16` and `nats:2.15.3-alpine`,
   verified unauthenticated projection refusal (`401`), `/play` login, schematic map, unconfigured
-  clock state, latest-result retrieval, and sign-out (`1 passed` in `1.1s`).
+  clock state, latest-result retrieval, and sign-out (`1 passed` in `1.2s`).
 
 Closed checkpoints reached in order:
 
@@ -71,7 +71,7 @@ browser_tests_complete
 
 ### 3. Full CI gate (`task default`)
 
-Exited `0` in `11m25s` at candidate revision `7120d22dac8cfd495152a7e138a546fd5ee937ec`, counting
+Exited `0` in `11m32s` at candidate revision `11d7caaf7c0648e0004d840a3a665a3f61360f11`, counting
 directly toward issue `#12`'s gate at the same revision:
 
 - `ateam:doctor`: passed (`v0.4.16`, `0` violations).
@@ -83,13 +83,13 @@ directly toward issue `#12`'s gate at the same revision:
   and `surface deployment isolation` all passed.
 - `spec:check`: OpenSpec `1.7.0` strict validation passed (`21/21` items) and
   `ateam state spec-check` passed.
-- `test:all-tags`: `3620` test outcomes across `34` packages, `0` skipped (floor `1500`),
+- `test:all-tags`: `3627` test outcomes across `34` packages, `0` skipped (floor `1500`),
   including all Docker real-infrastructure Go lanes, `TestE2E_BellweatherMysteryCompanionAcceptance`,
   protected mystery predicate real-ingest contract proof (upstream write-seam enforcement tracked in
   `C360Studio/semengine#938`), revision-fenced companion hint resets (including >256 holder lookup
-  prefix pagination and interrupted `world-import` -> `companion-hint-ladder` source-transition
-  recovery across `ResetHintForKnowledge`, `AdvanceHint`, and `ResetHint`), and durable KV companion
-  dispatch fencing (`PERSONA_DISPATCH_<world_ns>`, including lease-bounded sends, bounded `CallErr`
+  prefix pagination, strictly read-only `ValidateBond`, and post-validation retirement of the two
+  reachable interrupted `world-import` -> `companion-hint-ladder` first writes inside mutating
+  ladder methods), and durable KV companion dispatch fencing (`PERSONA_DISPATCH_<world_ns>`, including lease-bounded sends, bounded `CallErr`
   and lossless SHA-256-verified raw-wire KV chunking bounded by construction to
   `modelwire.MaxResponseBytes = 8 MiB` for oversized >1 MiB / 4 MiB literal `<`/`>`/`&`
   multi-tool-call responses preserving exact dispatch order and original usage across restart,
