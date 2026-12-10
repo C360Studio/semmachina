@@ -2,66 +2,53 @@
 
 ## Context
 
-The archived acceptance intentionally stops at the guarantees the pinned `SemEngine` substrate
-and current `SemMachina` persona runner support. Package validation, import classification,
-world-rule checks, and effect gates protect canonical truth locally. Hint progression is
-deterministic and bounded. Sequential companion redelivery converges on one logical task and
-resolution. The remaining guarantees cross substrate atomicity, revision, or durable dispatch
-fencing boundaries and therefore stay tracked here.
+Verified against `origin/main` (`0e3891d`) and compiled `github.com/c360studio/semengine v0.1.0-alpha.16`:
+- **Canonical truth:** `internal/vocabulary/registration.go:54-94` marks the 4 immutable predicates (`CaseSolutionCulprit`, `CaseSolutionMethod`, `CaseSolutionMotive`, `EvidenceTruthStatusCurrent`) `RuleOpaque`; `internal/world/mystery.go:64-91, 242-253`, `internal/effect/plan.go:364-369`, and `internal/projectioncontract/contracts.go:72-115` exclude them (`internal/graphio/store_integration_test.go:209-278` tests `CaseSolutionCulprit`). In `semengine@v0.1.0-alpha.16`, `vocabulary/registry.go:102-328` has no immutability option, and `processor/graph-ingest/canonical_mutations.go:155-392` + `entity_writes.go:165-301` hardcode immutability only for `EntityIndexingProfile` (`:228-237`), with no domain protected-predicate or operator-write gate.
+- **Hint reset:** `semengine@v0.1.0-alpha.16` ships `pkg/projection.ReconcileMutation.ExpectedRevision` (`mutation_types.go:44-56`), `MutationClient.ReadAuthoritative`/`Reconcile` (`mutation_client.go:168-199, 248-260`), and `graph-ingest` revision CAS (`canonical_mutations.go:268-296`). `internal/graphio/store.go:295-316, 560-596` exposes `GetEntityExact`/`ReconcileAt`. `internal/companion/authority.go:41-45, 134-305` still uses unconditional `Reconcile` (`:265, :296`), omits bond revision/watermark, and `ResetHint` (`:277`; `git log -S ResetHint` → `d6b2d3d`) has zero production callers. `internal/knowledge/granter.go:146-215` commits birth-only grants via `CreateEntity`/`GetEntity`; `internal/knowledge/loader.go:142-146` loads only `actorID` knowledge for shares; `internal/boot/engine.go:750-772` already wires `companion.Authority` into `knowledge.Consumer`.
+- **Dispatch fencing:** `internal/persona/runner.go:68-82, 138, 370-570, 825-930` keeps `pending` in-memory (`// shortcut:` at `:68`) and mints random spend `MsgID`s (`:825-829`). `internal/modelwire/wire.go:12-23` and `client.go:209-224` send no request-idempotency header. `internal/persona/store.go:125-131` establishes world-scoped KV (`PERSONAS_<world_ns>`).
+- **Starter readiness:** `Taskfile.yml:24-33, 257-279`, `README.md:38-103`, `docs/runbooks/creator-surface.md:24-50, 250-271`, and `docs/smoke-results/2026-08-03-bellweather-flash-lite-surface.md` define the token-free preflight/CI and separate operator-authorized paid smoke.
 
 ## Goals / Non-Goals
 
-**Goals:**
-
-- Reject canonical truth mutation through graph-ingest and operator write surfaces.
-- Reset the hint ladder once, and only once, for a newly committed companion knowledge revision.
-- Reuse one durable initial provider request across every companion-task crash window.
-
-**Non-Goals:**
-
-- Change the accepted case, companion, projection, narration, or player protocol contracts.
-- Build local CAS, revision, or request-publication substitutes.
-- Expand active-active or multi-world support beyond the linked guarantees.
+**Goals:** Prove all 4 protected predicates across `SemMachina` projection seams and cleanly split the missing `SemEngine` substrate ask; wire revision-fenced companion hint resets on newly committed companion knowledge; durably fence persona dispatch (`TaskID → LoopID → initial RequestID`) and spend emission across crashes; execute and record the workstation Bellweather starter readiness rehearsal.
+**Non-Goals:** Hand-roll a local `graph-ingest` substitute (M6); alter hint ladder levels, companion voice, or initiative caps; run paid Gemini smoke without explicit owner authorization.
 
 ## Decisions
 
-### D1 — Canonical truth protection closes at the substrate write boundary
+### D1 — Canonical truth protection on `SemEngine v0.1.0-alpha.16`
+- **Option A (Recommended):** Keep `SemMachina`'s domain + `projectioncontract` defenses, add real-ingest integration tests proving all 4 immutable predicates are rejected on every contract seam, keep `mystery-case/spec.md` honest about current enforcement, and file one upstream `SemEngine` issue for `vocabulary` + `graph-ingest` write-seam immutability. *Cost:* small (tests + upstream issue). *Blast radius:* `internal/graphio`, `internal/projectioncontract`, specs. *Forecloses:* claiming raw `graph-ingest`/operator-write rejection on `v0.1.0-alpha.16`.
+- **Option B:** Keep `mystery-companion-hardening` and #12 blocked until an unreleased `SemEngine` tag ships protected-predicate enforcement. *Cost:* zero code now, stalls milestone close. *Blast radius:* blocks #12. *Forecloses:* shipping unblocked D2/D3 hardening and starter readiness now.
+- **Option C (Rejected by M6):** Add a `SemMachina`-local NATS/ingest proxy intercepting writes. *Cost:* medium. *Blast radius:* `internal/boot`, `internal/graphio`. *Forecloses:* M6 compliance and still misses direct `ENTITY` writers.
+- **Adopter seam:** New graph writers must declare a `projectioncontract.Contract` omitting `vocabulary.ImmutablePredicates()`. If a developer bypasses `projectioncontract` via raw `graph.mutation.*` or `ENTITY`, `SemEngine v0.1.0-alpha.16` will not reject writes to resident protected predicates until the upstream ask lands.
 
-SemMachina will continue to register canonical solution and truth-status predicates as protected.
-Once `SemEngine`'s write-seam protected-predicate enforcement (historical `#818`) is wired,
-graph-ingest and authorized operator mutation paths will reject changes to resident protected
-values. Tests will prove the original authored value remains resident after each rejected write
-class.
+### D2 — Revision-fenced knowledge-driven companion hint reset
+- **Option A (Recommended):** Add `companion.bond.hint-reset-revision` (monotonic uint64 watermark of the latest applied runtime companion knowledge `KVRevision`) to `projectioncontract.CompanionBondHint`. Have `companion.Authority` read bonds via `GetEntityExact`, fence both `AdvanceHint` and `ResetHintForKnowledge` with `ReconcileAt` (rereading on `MutationRevisionConflict`), and call `ResetHintForKnowledge` synchronously from `knowledge.Granter` (before writing `turn.knowledge.ref`) only when the recipient is a bonded companion, did not already hold an imported-seed knowledge entity for that evidence, and `grantRev > bond.HintResetRevision`. *Cost:* low-medium. *Blast radius:* `vocabulary`, `projectioncontract`, `companion`, `knowledge`, `boot`. *Forecloses:* automatic resets from hypothetical out-of-band knowledge writers that bypass `knowledge.Granter`.
+- **Option B:** Add an async `ENTITY_STATES` KV-watch consumer watching `*.epistemic.knowledge.*` births. *Cost:* higher (new consumer lifecycle, bootstrap/import filtering). *Blast radius:* `internal/boot`, `internal/companion`. *Forecloses:* synchronous turn-boundary visibility (races against the same turn's companion stage or next hint turn).
+- **Adopter seam:** Any runtime companion knowledge writer must call `Authority.ResetHintForKnowledge(ctx, recipientID, grantRev)` with the grant's exact `KVRevision`. Skipping it leaves the hint ladder unreset; duplicate, stale, or concurrent calls are safely suppressed or retried by the watermark and revision CAS.
 
-### D2 — Knowledge reset is revision-driven and conditional
+### D3 — Crash-safe persona dispatch fencing (`SemMachina` persona layer)
+- **Option A (Recommended):** Persist a world-scoped NATS KV dispatch journal (`PERSONA_DISPATCH_<world_ns>`, file storage, `History: 1`, matching `PERSONAS_<world_ns>`) keyed by `TaskID` recording `{LoopID, InitialRequestID, TaskDigest, State: claimed|responded|completed, Iteration, Messages, Response/CallErr, Spends}` via atomic `Create` + revision-CAS `Update`. Derive deterministic `InitialRequestID` (`sha256("persona-request/v1", taskID, loopID, 1)`) and deterministic spend `MsgID` (`spend/<loopID>/iter-<N>/attempt-<A>`), send `Idempotency-Key`/`X-Request-Id` on `modelwire.ChatCompletionRequest`, reuse persisted responses/spends across crashes, and remove the `// shortcut:` at `internal/persona/runner.go:68`. *Cost:* medium. *Blast radius:* `internal/persona`, `internal/modelwire`, `internal/boot`. *Forecloses:* in-memory-only runner shortcuts; note that provider-side dedup of an already-sent in-flight HTTP request remains provider-dependent.
+- **Option B:** Persist dispatch state in `ObjectStore` blobs. *Cost:* medium. *Blast radius:* `internal/content`, `internal/persona`. *Forecloses:* atomic KV `Create`/CAS claim fencing and mixes operational loop state with content artifacts.
+- **Adopter seam:** `persona.NewRunner` requires a durable dispatch store (`WorldNamespace` / KV) at boot (`internal/boot/engine.go:706-714`); omitting it fails closed at construction rather than silently reverting to in-memory tracking.
 
-The reset trigger will carry or resolve an authoritative knowledge revision. The bond update will
-use an expected-revision condition so a newly committed grant resets once while a duplicate,
-rejected grant, stale delivery, or another actor's grant does not. Process-local locking remains a
-coordination aid, not the authority.
-
-### D3 — Provider dispatch identity is claimed before publication
-
-Companion task handling will durably bind `TaskID → LoopID → initial RequestID` before publishing
-the initial provider request. Recovery will reuse that binding, and request publication will be
-idempotent. The proof will cover every crash boundary between task delivery, identity claim,
-request publication, response processing, and resolution commit.
+### D4 — Workstation Bellweather starter readiness rehearsal
+- **Option A (Recommended):** Run and record the complete token-free workstation rehearsal (`task play -- --check`, `task smoke:surface:preflight`, and `task default` including `smoke:surface:isolation` and all 5 Docker Go lanes) in `docs/smoke-results/<date>-bellweather-semengine-starter-readiness.md`, linked from `README.md` and `docs/runbooks/creator-surface.md`; keep paid Gemini smoke separate under `SEMMACHINA_PAID_SMOKE=1`. *Cost:* low, zero API spend. *Blast radius:* docs only. *Forecloses:* live-provider proof inside #12.
+- **Option B:** Also require an operator-authorized paid Gemini browser run (`SEMMACHINA_PAID_SMOKE=1 task smoke:gemini:surface`) inside #12. *Cost:* live API spend + owner key/approval gate. *Blast radius:* docs + operator workflow. *Forecloses:* token-free milestone completion.
+- **Adopter seam:** Operators run `task play -- --check` and `task smoke:surface:preflight` before supplying credentials; skipping them defers prerequisite errors until a paid session starts.
 
 ## Risks / Trade-offs
 
-- Upstream APIs may differ from the issue sketches; update this design before implementation if
-  their released contracts change the authority boundary.
-- A substrate dependency bump may affect unrelated `SemEngine` integration; run the complete repository gate.
-- Provider-side behavior beyond an idempotently published request remains outside SemMachina's
-  authority unless the provider offers and honors its own idempotency contract.
+- Raw NATS/`ENTITY` writes bypassing `projectioncontract` remain unguarded until the upstream `SemEngine` ask (D1) ships; tracked explicitly so nothing is misstated in specs.
+- In-flight HTTP crash recovery (between `claimed` and `responded`) reuses `InitialRequestID` on `Idempotency-Key`/`X-Request-Id`; non-deduping external providers may still bill a second call if a crash occurs mid-flight before any response bytes arrive.
+- `PERSONA_DISPATCH_<world_ns>` records grow one key per persona task; retention stays aligned with `AGENT` stream bounds in a follow-up if campaigns grow very large (one-world MVP is small).
 
 ## Migration Plan
 
-1. Obtain proposal approval for the write-seam, conditional-reconcile, and persona-layer durable dispatch fencing boundaries.
-2. Add and observe failing domain and integration tests (`RED`, matching Tasks 1.2, 2.2, and 3.2) against each enforcement, revision, and crash-fencing boundary on the unmodified implementation.
-3. Implement the smallest `SemMachina` wiring once at each boundary (`SemEngine` write-seam protected predicates, `pkg/projection` conditional reconcile, and `SemMachina` persona-layer durable dispatch fencing) and verify all tests pass.
-4. Run architecture, code, security, race, deterministic E2E, lint, build, and strict spec gates.
+1. Obtain owner approval on `proposal.md` + `design.md` (single digest covers D1–D4).
+2. Execute Tasks 1–3 TDD-first (`RED` tests on unmodified code, then minimal implementation + `ateam mutate` checks).
+3. Execute Task 4 workstation rehearsal and doc updates, run `task verify` + `task default`, obtain independent cross-provider review, then archive `mystery-companion-hardening`.
 
 ## Open Questions
 
-Proposal approval and wiring sign-off for `SemMachina`'s write-seam protected-predicate enforcement (historical `#818`), conditional-reconcile hint reset (historical `#851`), and persona-layer durable dispatch fencing (historical `#807`) remain open before implementation.
+- **OQ1 (Owner ruling — D1):** Confirm splitting `SemEngine` write-seam protected-predicate enforcement into an upstream `SemEngine` issue so #12 resolves cleanly on `v0.1.0-alpha.16`. **Recommended:** D1 Option A.
+- **OQ2 (Owner ruling — D4):** Confirm the token-free workstation rehearsal suffices for #12's readiness evidence, keeping paid Gemini smoke separate. **Recommended:** D4 Option A.

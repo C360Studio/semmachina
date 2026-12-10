@@ -3,9 +3,9 @@
 ### Requirement: Authored mystery case is complete and protected
 Each mystery package SHALL declare one case with a canonical culprit, method, motive, ordered
 timeline, suspects, and evidence (six suspects and twelve clues or red herrings in Bellweather).
-Package validation and import SHALL classify canonical solution and truth-status predicates as
-immutable, package rules and effect intents SHALL NOT branch on or mutate them, and graph-ingest
-and operator write surfaces SHALL reject post-import mutation of resident values.
+Package validation, import, rules, effects, and every `SemMachina` projection contract SHALL
+classify canonical solution and truth-status predicates as immutable and rule-opaque and reject
+post-import mutation.
 
 #### Scenario: Bellweather package is structurally complete
 - **WHEN** the Bellweather package is validated
@@ -17,7 +17,9 @@ and operator write surfaces SHALL reject post-import mutation of resident values
   canonical solution or truth-status mutation
 - **THEN** the domain gate rejects it before the authored value can change
 
-#### Scenario: Substrate writes cannot rewrite canonical truth
-- **WHEN** graph ingestion or an operator write attempts to change a resident canonical solution
-  or truth-status predicate after import
-- **THEN** the substrate write is rejected and the authored value remains unchanged
+#### Scenario: Projection writers cannot rewrite canonical truth
+- **WHEN** any `SemMachina` projection contract write attempts to mutate any resident protected
+  predicate (`case.solution.culprit`, `case.solution.method`, `case.solution.motive`,
+  `evidence.truth-status.current`) after import against real `SemEngine` `graph-ingest`
+- **THEN** the write is rejected before mutation and the resident authored value remains unchanged;
+  raw non-contract `graph-ingest` rejection remains tracked as an upstream `SemEngine` ask
