@@ -267,6 +267,7 @@ describe('surface session authority', () => {
 		}
 	});
 
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
 	it('invalidates rotation, logout, and expiry for projection and upgrade authorization', async () => {
 		const { authority, response, sessionCookie } = await login();
 		const csrf = (await json(response)).csrf as string;
@@ -282,7 +283,8 @@ describe('surface session authority', () => {
 			})
 		);
 		expect(logout.status).toBe(204);
-		expect(logout.headers.get('set-cookie')).toContain('Max-Age=0');
+		expect(logout.headers.get('cache-control')).toBe('no-store');
+		expect(logout.headers.get('set-cookie')).toBeNull();
 		expect(authority.authorizeProjection(oldRequest)).toBeNull();
 		expect(authority.authorizeUpgrade(exactUpgrade)).toBeNull();
 		expect(logoutAuthorization?.lease.signal.aborted).toBe(true);
@@ -298,6 +300,64 @@ describe('surface session authority', () => {
 			)
 		).toBeNull();
 		expect(fresh.authority.authorizeUpgrade(freshUpgrade)).toBeNull();
+	});
+
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
+	it('revokes session A on logout without clearing the shared cookie name and rejects stale logout against session B', async () => {
+		const first = await login();
+		const firstCsrf = (await json(first.response)).csrf as string;
+
+		const logoutA = await first.authority.handleLogout(
+			request('/api/auth/logout', {
+				method: 'POST',
+				headers: { cookie: first.sessionCookie, 'x-csrf-token': firstCsrf }
+			})
+		);
+		expect(logoutA.status).toBe(204);
+		expect(logoutA.headers.get('cache-control')).toBe('no-store');
+		expect(logoutA.headers.get('set-cookie')).toBeNull();
+		expect(
+			first.authority.authorizeProjection(
+				request('/api/world', { headers: { cookie: first.sessionCookie } })
+			)
+		).toBeNull();
+
+		const nextPreauth = await preauthorize(first);
+		const loginB = await first.authority.handleLogin(
+			request('/api/auth/login', {
+				method: 'POST',
+				headers: {
+					cookie: `${nextPreauth.cookie}; ${first.sessionCookie}`,
+					'content-type': 'application/json'
+				},
+				body: JSON.stringify({
+					credential: environment.SEMMACHINA_CREATOR_CREDENTIAL,
+					csrf: nextPreauth.csrf
+				})
+			})
+		);
+		expect(loginB.status).toBe(200);
+		const sessionBCookie = cookie(loginB, '__Host-semmachina_session');
+		const sessionBCsrf = (await json(loginB)).csrf as string;
+		expect(sessionBCookie).not.toBe(first.sessionCookie);
+
+		// A late logout carrying session A's CSRF against session B's cookie fails closed without revoking B.
+		const staleLogoutAgainstB = await first.authority.handleLogout(
+			request('/api/auth/logout', {
+				method: 'POST',
+				headers: { cookie: sessionBCookie, 'x-csrf-token': firstCsrf }
+			})
+		);
+		expect(staleLogoutAgainstB.status).toBe(401);
+		expect(staleLogoutAgainstB.headers.get('set-cookie')).toBeNull();
+		expect(
+			first.authority.authorizeProjection(
+				request('/api/world', { headers: { cookie: sessionBCookie } })
+			)
+		).not.toBeNull();
+		expect(
+			first.authority.authorizeUpgrade(upgradeRequest(sessionBCookie, sessionBCsrf))
+		).not.toBeNull();
 	});
 
 	it('rotates an existing live session in the same authority', async () => {

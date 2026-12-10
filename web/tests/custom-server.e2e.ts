@@ -403,7 +403,9 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 			response.url().endsWith('/api/auth/logout')
 		);
 		await page.getByRole('button', { name: 'Sign out' }).click();
-		expect((await logoutResponse).status()).toBe(204);
+		const settledLogout = await logoutResponse;
+		expect(settledLogout.status()).toBe(204);
+		expect(settledLogout.headers()['set-cookie']).toBeUndefined();
 		await expect.poll(() => closedSockets.length).toBeGreaterThanOrEqual(1);
 
 		await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
@@ -491,7 +493,9 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 			response.url().endsWith('/api/auth/logout')
 		);
 		await page.getByRole('button', { name: 'Sign out' }).click();
-		expect((await logoutResponse).status()).toBe(204);
+		const settledLogout = await logoutResponse;
+		expect(settledLogout.status()).toBe(204);
+		expect(settledLogout.headers()['set-cookie']).toBeUndefined();
 		await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
 
 		const afterLogout = await request.get(`${baseURL}/api/world`, {
@@ -502,7 +506,7 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		assertBrowserBoundary();
 	});
 
-	test('7.5 delayed logout 204 does not expire the subsequent re-login session cookie', async ({
+	test('7.5 delayed logout 204 arriving after same-tab re-login does not expire the new session cookie', async ({
 		page,
 		request
 	}) => {
@@ -519,58 +523,59 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		const allowLogoutDelivery = new Promise<void>((resolve) => {
 			releaseLogout = resolve;
 		});
-		let loginCountAfterLogout = 0;
-		page.on('request', (intercepted) => {
-			if (new URL(intercepted.url()).pathname === '/api/auth/login') {
-				loginCountAfterLogout += 1;
-			}
-		});
 
 		await page.route('**/api/auth/logout', async (route) => {
-			// Let the real server revoke Session A and mint the real 204 Set-Cookie: Max-Age=0,
-			// then hold delivery to the browser until after Session B's sign-in is submitted.
+			// Let the real server revoke Session A and return 204 (no Set-Cookie),
+			// then hold delivery to the browser until after Session B finishes logging in.
 			const upstreamResponse = await route.fetch();
 			expect(upstreamResponse.status()).toBe(204);
+			expect(upstreamResponse.headers()['set-cookie']).toBeUndefined();
 			signalLogoutHeld();
 			await allowLogoutDelivery;
 			await route.fulfill({ response: upstreamResponse });
 		});
 
 		try {
+			const logoutDelivered = page.waitForResponse((response) =>
+				response.url().endsWith('/api/auth/logout')
+			);
 			await page.getByRole('button', { name: 'Sign out' }).click();
 			await logoutHeld;
 			await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
 
-			// Submit second sign-in while Session A's 204 logout response is still held.
-			loginCountAfterLogout = 0;
+			// Complete Session B sign-in while Session A's 204 logout response is still held.
 			await page.getByLabel('World passphrase').fill(credential);
 			const relogin = page.waitForResponse((response) =>
 				response.url().endsWith('/api/auth/login')
 			);
 			const reworld = page.waitForResponse((response) => response.url().endsWith('/api/world'));
 			await page.getByRole('button', { name: 'Enter world' }).click();
-			await expect(page.getByRole('button', { name: 'Enter world' })).toBeDisabled();
-			await page.waitForTimeout(100);
-			expect(loginCountAfterLogout).toBe(0);
-
-			// Release Session A's 204 so it settles before Session B's login sets its cookie.
-			releaseLogout();
 			expect((await relogin).status()).toBe(200);
 			expect((await reworld).status()).toBe(200);
 			await expect(page.getByRole('region', { name: 'World topology' })).toBeVisible();
 			await expect(page.getByRole('textbox', { name: 'What do you do?' })).toBeEnabled();
 
-			// Verify Session A's cookie was revoked on the server while Session B's cookie works.
+			// Deliver Session A's delayed 204 AFTER Session B's login has already set its cookie.
+			releaseLogout();
+			expect((await logoutDelivered).status()).toBe(204);
+
+			// Session B's own browser cookie jar must still authorize /api/world with 200.
+			const browserWorldAfterDelayedLogout = await page.evaluate(async () => {
+				const response = await fetch('/api/world', {
+					credentials: 'same-origin',
+					cache: 'no-store'
+				});
+				return response.status;
+			});
+			expect(browserWorldAfterDelayedLogout).toBe(200);
+
+			// Isolated replay of Session A's retained cookie still receives 401 while Session B is distinct.
 			const sessionAWorld = await request.get(`${baseURL}/api/world`, {
 				headers: { ...proxyHeaders, cookie: retainedSessionACookie }
 			});
 			expect(sessionAWorld.status()).toBe(401);
 			const sessionBCookie = await retainedSessionCookie(page);
 			expect(sessionBCookie).not.toBe(retainedSessionACookie);
-			const sessionBWorld = await request.get(`${baseURL}/api/world`, {
-				headers: { ...proxyHeaders, cookie: sessionBCookie }
-			});
-			expect(sessionBWorld.status()).toBe(200);
 		} finally {
 			releaseLogout();
 			await page.unroute('**/api/auth/logout');
@@ -578,7 +583,7 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		assertBrowserBoundary();
 	});
 
-	test('7.6 cross-tab delayed logout on /play does not expire a concurrent login on /creator', async ({
+	test('7.6 cross-tab delayed logout on /play arriving after /creator login does not expire /creator session', async ({
 		context,
 		page,
 		request
@@ -598,16 +603,11 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		const allowLogoutDelivery = new Promise<void>((resolve) => {
 			releaseLogout = resolve;
 		});
-		let page2LoginRequests = 0;
-		page2.on('request', (intercepted) => {
-			if (new URL(intercepted.url()).pathname === '/api/auth/login') {
-				page2LoginRequests += 1;
-			}
-		});
 
 		await page.route('**/api/auth/logout', async (route) => {
 			const upstreamResponse = await route.fetch();
 			expect(upstreamResponse.status()).toBe(204);
+			expect(upstreamResponse.headers()['set-cookie']).toBeUndefined();
 			signalLogoutHeld();
 			await allowLogoutDelivery;
 			await route.fulfill({ response: upstreamResponse });
@@ -617,31 +617,40 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 			await page2.goto(`${browserURL}/creator`);
 			await expect(page2.getByRole('form', { name: 'World sign-in' })).toBeVisible();
 
-			// Sign out in Tab 1 (/play) and hold its real 204 Set-Cookie: Max-Age=0 response.
+			// Sign out in Tab 1 (/play) and hold its real 204 logout response.
+			const page1LogoutDelivered = page.waitForResponse((response) =>
+				response.url().endsWith('/api/auth/logout')
+			);
 			await page.getByRole('button', { name: 'Sign out' }).click();
 			await logoutHeld;
 			await expect(page.getByRole('form', { name: 'World sign-in' })).toBeVisible();
 
-			// Sign in from Tab 2 (/creator) while Tab 1's logout is still in flight.
+			// Complete sign-in in Tab 2 (/creator) while Tab 1's 204 is still held.
 			await page2.getByLabel('World passphrase').fill(credential);
 			const page2Login = page2.waitForResponse((response) =>
 				response.url().endsWith('/api/auth/login')
 			);
 			const page2World = page2.waitForResponse((response) => response.url().endsWith('/api/world'));
 			await page2.getByRole('button', { name: 'Enter world' }).click();
-			await expect(page2.getByRole('button', { name: 'Enter world' })).toBeDisabled();
-			await page2.waitForTimeout(100);
-			expect(page2LoginRequests).toBe(0);
-
-			// Release Tab 1's 204; Tab 2's login then sets Session B's cookie and
-			// Tab 2's own /api/world load succeeds with 200.
-			releaseLogout();
 			expect((await page2Login).status()).toBe(200);
 			expect((await page2World).status()).toBe(200);
 			await expect(page2.getByRole('region', { name: 'World topology' })).toBeVisible();
 			await expect(page2.getByText('Clock not configured.', { exact: true })).toBeVisible();
 			await expect(page2.getByRole('textbox', { name: 'What do you do?' })).toBeEnabled();
 			await expect(page2.getByRole('group', { name: 'Presentation' })).toBeVisible();
+
+			// Deliver Tab 1's delayed 204 AFTER Tab 2's login set Session B's cookie, then verify
+			// Tab 2's own browser /api/world request still returns 200.
+			releaseLogout();
+			expect((await page1LogoutDelivered).status()).toBe(204);
+			const page2WorldAfterDelayedLogout = await page2.evaluate(async () => {
+				const response = await fetch('/api/world', {
+					credentials: 'same-origin',
+					cache: 'no-store'
+				});
+				return response.status;
+			});
+			expect(page2WorldAfterDelayedLogout).toBe(200);
 
 			// Confirm Session A's cookie is revoked on the server while Session B is distinct.
 			const sessionAWorld = await request.get(`${baseURL}/api/world`, {
@@ -659,7 +668,7 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		}
 	});
 
-	test('7.7 cross-tab delayed logout on /play does not expire a concurrent login on /creator when navigator.locks is unavailable', async ({
+	test('7.7 cross-tab delayed logout on /play arriving after /creator login succeeds even when navigator.locks is unavailable', async ({
 		browser,
 		request
 	}) => {
@@ -684,16 +693,11 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 		const allowLogoutDelivery = new Promise<void>((resolve) => {
 			releaseLogout = resolve;
 		});
-		let page2LoginRequests = 0;
-		page2.on('request', (intercepted) => {
-			if (new URL(intercepted.url()).pathname === '/api/auth/login') {
-				page2LoginRequests += 1;
-			}
-		});
 
 		await page1.route('**/api/auth/logout', async (route) => {
 			const upstreamResponse = await route.fetch();
 			expect(upstreamResponse.status()).toBe(204);
+			expect(upstreamResponse.headers()['set-cookie']).toBeUndefined();
 			signalLogoutHeld();
 			await allowLogoutDelivery;
 			await route.fulfill({ response: upstreamResponse });
@@ -708,25 +712,21 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 			expect(await page2.evaluate(() => navigator.locks === undefined)).toBe(true);
 			await expect(page2.getByRole('form', { name: 'World sign-in' })).toBeVisible();
 
-			// Sign out in Tab 1 (/play) and hold its real 204 Set-Cookie: Max-Age=0 response.
+			// Sign out in Tab 1 (/play) and hold its real 204 logout response.
+			const page1LogoutDelivered = page1.waitForResponse((response) =>
+				response.url().endsWith('/api/auth/logout')
+			);
 			await page1.getByRole('button', { name: 'Sign out' }).click();
 			await logoutHeld;
 			await expect(page1.getByRole('form', { name: 'World sign-in' })).toBeVisible();
 
-			// Sign in from Tab 2 (/creator) while Tab 1's logout is still held and navigator.locks is absent.
+			// Complete sign-in in Tab 2 (/creator) while Tab 1's 204 is held and navigator.locks is absent.
 			await page2.getByLabel('World passphrase').fill(credential);
 			const page2Login = page2.waitForResponse((response) =>
 				response.url().endsWith('/api/auth/login')
 			);
 			const page2World = page2.waitForResponse((response) => response.url().endsWith('/api/world'));
 			await page2.getByRole('button', { name: 'Enter world' }).click();
-			await expect(page2.getByRole('button', { name: 'Enter world' })).toBeDisabled();
-			await page2.waitForTimeout(100);
-			expect(page2LoginRequests).toBe(0);
-
-			// Release Tab 1's 204; Tab 2's login then sets Session B's cookie and
-			// Tab 2's own /api/world request returns 200.
-			releaseLogout();
 			expect((await page2Login).status()).toBe(200);
 			expect((await page2World).status()).toBe(200);
 			await expect(page2.getByRole('region', { name: 'World topology' })).toBeVisible();
@@ -734,7 +734,20 @@ test.describe.serial('Group 7 deterministic creator acceptance', () => {
 			await expect(page2.getByRole('textbox', { name: 'What do you do?' })).toBeEnabled();
 			await expect(page2.getByRole('group', { name: 'Presentation' })).toBeVisible();
 
-			// Confirm Session A is revoked, Session B is distinct, and no lock leases remain in localStorage.
+			// Deliver Tab 1's delayed 204 AFTER Tab 2's login set Session B's cookie, then confirm
+			// Tab 2's own browser /api/world request still returns 200 with zero localStorage usage.
+			releaseLogout();
+			expect((await page1LogoutDelivered).status()).toBe(204);
+			const page2WorldAfterDelayedLogout = await page2.evaluate(async () => {
+				const response = await fetch('/api/world', {
+					credentials: 'same-origin',
+					cache: 'no-store'
+				});
+				return response.status;
+			});
+			expect(page2WorldAfterDelayedLogout).toBe(200);
+
+			// Confirm Session A is revoked, Session B is distinct, and localStorage remained untouched.
 			const sessionAWorld = await request.get(`${baseURL}/api/world`, {
 				headers: { ...proxyHeaders, cookie: retainedSessionACookie }
 			});
