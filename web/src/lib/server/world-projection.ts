@@ -625,10 +625,14 @@ function extractGraphQLField(document: unknown, field: string): unknown {
 	if ('errors' in root && (!Array.isArray(root.errors) || root.errors.length > 0)) {
 		if (
 			Array.isArray(root.errors) &&
-			root.errors.some((value) => {
+			root.errors.length > 0 &&
+			root.errors.every((value) => {
 				const error = record(value);
 				const extensions = record(error?.extensions);
-				return extensions?.code === 'index_not_ready';
+				return (
+					extensions?.code === 'index_not_ready' &&
+					(extensions.class === undefined || extensions.class === 'transient')
+				);
 			})
 		) {
 			throw new ProjectionError('index_not_ready');

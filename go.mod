@@ -3,7 +3,7 @@ module github.com/c360studio/semmachina
 go 1.26.11
 
 require (
-	github.com/c360studio/semengine v0.1.0-alpha.15
+	github.com/c360studio/semengine v0.1.0-alpha.16
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/nats-io/nats.go v1.56.0
 	github.com/testcontainers/testcontainers-go v0.45.0

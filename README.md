@@ -11,7 +11,7 @@ graph. Secondary product: the chronicler/writer loop — a running prose
 collection during play, replayable into long-form manuscript.
 
 **Status:** Stage 3, the template/place proof, the minimal creator surface, and the SemEngine
-substrate cutover are complete. The repository targets SemEngine `v0.1.0-alpha.15` on NATS `2.15.3`
+substrate cutover are complete. The repository targets SemEngine `v0.1.0-alpha.16` on NATS `2.15.3`
 and contains a bootable turn-loop engine, durable world import and restart gates, mystery and
 companion proofs, and one immutable world package that can select different bounded voice and
 mechanics overlays while engine sequencing remains fixed. The creator surface adds a one-world,

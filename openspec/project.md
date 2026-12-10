@@ -4,7 +4,7 @@
 
 SemMachina is a **fiction-first AI RPG** (PbtA-style: narrative positioning dictates
 mechanics) built **framework-native on C360's graph and durable-execution substrate**:
-`SemEngine` (`github.com/c360studio/semengine v0.1.0-alpha.15` on NATS `2.15.3`; boundary in
+`SemEngine` (`github.com/c360studio/semengine v0.1.0-alpha.16` on NATS `2.15.3`; boundary in
 `docs/adr/001-semengine-and-persona-boundary.md`, cutover runbook in
 `docs/runbooks/semengine-cutover.md`). The substrate is the connective
 tissue between the LLM (storyteller) and authoritative game state (facts).
@@ -275,7 +275,7 @@ vision but are NOT on the active MVP path.
 
 ## Standing Technical Conventions
 
-- Go 1.26+; depends on `github.com/c360studio/semengine v0.1.0-alpha.15` on NATS
+- Go 1.26+; depends on `github.com/c360studio/semengine v0.1.0-alpha.16` on NATS
   `2.15.3` (`nats:2.15.3-alpine`). Verify substrate behavior in
   `$(go env GOMODCACHE)` at the pinned tag, and file upstream issues in `semengine`
   rather than working around gaps.

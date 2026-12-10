@@ -275,4 +275,5 @@ tasks:
   smoke:surface:preflight:
     desc: Action-free real-stack browser preflight; never invokes a model provider
     cmds:
+      - node web/tests/prove-gateway-warmup.mjs
       - exec node web/tests/run-bellweather-surface.mjs --preflight

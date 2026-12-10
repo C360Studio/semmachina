@@ -188,6 +188,183 @@ describe('world projection route', () => {
 		expect(await response.json()).toEqual({ error: { code: 'index_not_ready' } });
 	});
 
+	// spec: world-graph-projection / Transient index readiness has an accessible explicit retry
+	it('returns retryable 503 on SemEngine graph-gateway pathSearch index_not_ready and recovers on retry', async () => {
+		const route = assembleWorldProjectionRoute({
+			environment,
+			fetcher: queuedFetch([
+				jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A, 'Green')]) } }),
+				jsonResponse({
+					data: { pathSearch: null },
+					errors: [
+						{
+							message: 'index warming up',
+							path: ['pathSearch'],
+							extensions: { class: 'transient', code: 'index_not_ready' }
+						}
+					]
+				}),
+				jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A, 'Green')]) } }),
+				jsonResponse({ data: { pathSearch: pathSearchResult(LOCATION_A) } })
+			]),
+			authorize: async (_request, config) => issueProjectionPrincipal(config)
+		});
+
+		const warmup = await route(new Request('https://surface.test/api/world'));
+		expect(warmup.status).toBe(503);
+		expect(await warmup.json()).toEqual({ error: { code: 'index_not_ready' } });
+
+		const recovered = await route(new Request('https://surface.test/api/world'));
+		expect(recovered.status).toBe(200);
+		expect(await recovered.json()).toEqual({
+			places: [{ id: LOCATION_A, label: 'Green', connections: [] }],
+			clock: { state: 'not_configured' }
+		});
+	});
+
+	// spec: world-graph-projection / Transient index readiness has an accessible explicit retry
+	it.each([
+		{
+			name: 'permanent invalid_request refusal',
+			response: jsonResponse({
+				data: { pathSearch: null },
+				errors: [
+					{
+						message: 'invalid pathSearch argument canary',
+						path: ['pathSearch'],
+						extensions: { class: 'invalid', code: 'invalid_request' }
+					}
+				]
+			}),
+			expectedCode: 'invalid_upstream'
+		},
+		{
+			name: 'permanent entity_not_found refusal',
+			response: jsonResponse({
+				data: { pathSearch: null },
+				errors: [
+					{
+						message: 'entity not found canary',
+						path: ['pathSearch'],
+						extensions: { class: 'invalid', code: 'entity_not_found' }
+					}
+				]
+			}),
+			expectedCode: 'invalid_upstream'
+		},
+		{
+			name: 'gateway internal refusal',
+			response: jsonResponse({
+				data: { pathSearch: null },
+				errors: [
+					{
+						message: 'request to graph.query.pathSearch failed',
+						path: ['pathSearch'],
+						extensions: { class: 'transient', code: 'internal' }
+					}
+				]
+			}),
+			expectedCode: 'invalid_upstream'
+		},
+		{
+			name: 'gateway unclassified fatal refusal without code',
+			response: jsonResponse({
+				data: { pathSearch: null },
+				errors: [
+					{
+						message: 'request to graph.query.pathSearch failed',
+						path: ['pathSearch'],
+						extensions: { class: 'fatal' }
+					}
+				]
+			}),
+			expectedCode: 'invalid_upstream'
+		},
+		{
+			name: 'non-transient class paired with index_not_ready code',
+			response: jsonResponse({
+				data: { pathSearch: null },
+				errors: [
+					{
+						message: 'misclassified permanent failure canary',
+						path: ['pathSearch'],
+						extensions: { class: 'invalid', code: 'index_not_ready' }
+					}
+				]
+			}),
+			expectedCode: 'invalid_upstream'
+		},
+		{
+			name: 'mixed index_not_ready and permanent error',
+			response: jsonResponse({
+				data: { pathSearch: null },
+				errors: [
+					{
+						message: 'index warming up',
+						path: ['pathSearch'],
+						extensions: { class: 'transient', code: 'index_not_ready' }
+					},
+					{
+						message: 'permanent error canary',
+						path: ['pathSearch'],
+						extensions: { class: 'invalid', code: 'invalid_request' }
+					}
+				]
+			}),
+			expectedCode: 'invalid_upstream'
+		},
+		{
+			name: 'gateway HTTP 500 no-responder failure',
+			response: jsonResponse(
+				{
+					data: { pathSearch: null },
+					errors: [
+						{
+							message: 'request to graph.query.pathSearch: no responders',
+							path: ['pathSearch'],
+							extensions: { class: 'transient', code: 'internal' }
+						}
+					]
+				},
+				500
+			),
+			expectedCode: 'upstream_unavailable'
+		},
+		{
+			name: 'gateway HTTP 504 timeout failure',
+			response: jsonResponse(
+				{
+					data: { pathSearch: null },
+					errors: [
+						{
+							message: 'request timeout',
+							path: ['pathSearch'],
+							extensions: { class: 'transient', code: 'internal' }
+						}
+					]
+				},
+				504
+			),
+			expectedCode: 'upstream_unavailable'
+		}
+	])('keeps $name non-retryable HTTP 502 without leaking detail', async (testCase) => {
+		const route = assembleWorldProjectionRoute({
+			environment,
+			fetcher: queuedFetch([
+				jsonResponse({ data: { entitiesByPrefix: entityPage([entity(LOCATION_A, 'Green')]) } }),
+				testCase.response
+			]),
+			authorize: async (_request, config) => issueProjectionPrincipal(config)
+		});
+
+		const response = await route(new Request('https://surface.test/api/world'));
+		const text = await response.text();
+		expect(response.status).toBe(502);
+		expect(JSON.parse(text)).toEqual({ error: { code: testCase.expectedCode } });
+		expect(text).not.toContain('canary');
+		expect(text).not.toContain('graph.query.pathSearch');
+	});
+
 	it('validates deployment configuration eagerly while retaining default-deny assembly', async () => {
 		const fetcher = vi.fn<typeof fetch>();
 		expect(() =>

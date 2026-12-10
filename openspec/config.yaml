@@ -4,7 +4,7 @@ schema: spec-driven
 # openspec/project.md (Purpose + Product Boundary + Conventions) and AGENTS.md.
 context: |
   SemMachina is a fiction-first AI RPG built on SemEngine
-  (github.com/c360studio/semengine v0.1.0-alpha.15 — Go 1.26+, NATS 2.15.3
+  (github.com/c360studio/semengine v0.1.0-alpha.16 — Go 1.26+, NATS 2.15.3
   JetStream KV/ObjectStore). SemMachina owns game domain semantics (agentic
   personas, rule packs, game components, lifecycle workflows); SemEngine owns
   the Tier 0/1 substrate and stays out of agentic runtime business. SemMachina
