@@ -137,11 +137,11 @@ function freeLoopbackPort() {
 /**
  * @param {number} upstreamPort
  * @param {number} proxyPort
- * @returns {Promise<https.Server>}
+ * @returns {https.Server}
  */
-function startTlsProxy(upstreamPort, proxyPort) {
+function createTlsProxy(upstreamPort, proxyPort) {
 	const proxyHost = `127.0.0.1:${proxyPort}`;
-	const proxy = https.createServer({ key, cert }, (incoming, outgoing) => {
+	return https.createServer({ key, cert }, (incoming, outgoing) => {
 		const upstream = http.request(
 			{
 				host: '127.0.0.1',
@@ -165,9 +165,17 @@ function startTlsProxy(upstreamPort, proxyPort) {
 		});
 		incoming.pipe(upstream);
 	});
+}
+
+/**
+ * @param {https.Server} proxy
+ * @param {number} proxyPort
+ * @returns {Promise<void>}
+ */
+function listenTlsProxy(proxy, proxyPort) {
 	return new Promise((resolve, reject) => {
 		proxy.once('error', reject);
-		proxy.listen(proxyPort, '127.0.0.1', () => resolve(proxy));
+		proxy.listen(proxyPort, '127.0.0.1', () => resolve());
 	});
 }
 
@@ -314,35 +322,131 @@ async function closeProxyServer(proxy) {
 	]);
 }
 
-async function main() {
-	const { holdAt } = parseWarmupProofArguments(process.argv.slice(2));
+/**
+ * @typedef {{
+ *   pid?: number,
+ *   exitCode: number | null,
+ *   signalCode: NodeJS.Signals | null,
+ *   stdout?: { on: (event: 'data', listener: (chunk: Buffer) => void) => unknown } | null,
+ *   stderr?: { on: (event: 'data', listener: (chunk: Buffer) => void) => unknown } | null,
+ *   kill: (signal?: NodeJS.Signals) => boolean,
+ *   once: Function,
+ *   off: Function
+ * }} OwnedChildProcess
+ */
+
+/**
+ * @typedef {{
+ *   argv?: readonly string[],
+ *   environment?: Record<string, string | undefined>,
+ *   scrubProcessEnv?: boolean,
+ *   readFile?: (filePath: string, encoding: 'utf8') => Promise<string>,
+ *   access?: (filePath: string) => Promise<void>,
+ *   mkdtemp?: (prefix: string) => Promise<string>,
+ *   rm?: (targetPath: string, options: {recursive: boolean, force: boolean}) => Promise<void>,
+ *   freePort?: () => Promise<number>,
+ *   spawnProcess?: (
+ *     command: string,
+ *     args: readonly string[],
+ *     options: {
+ *       cwd: string,
+ *       env: Record<string, string | undefined>,
+ *       stdio: 'inherit' | ['ignore', 'pipe', 'pipe'],
+ *       detached: boolean
+ *     }
+ *   ) => OwnedChildProcess,
+ *   signalSource?: {
+ *     once: (signal: NodeJS.Signals, listener: () => void) => unknown,
+ *     off: (signal: NodeJS.Signals, listener: () => void) => unknown
+ *   },
+ *   cleanupGroups?: (children: readonly ReturnType<typeof watchOwnedProcess>[]) => Promise<void>,
+ *   waitForHandoffFn?: (
+ *     handoffPath: string,
+ *     isInterrupted: () => boolean
+ *   ) => Promise<{graphql_url: string, control_url: string}>,
+ *   writeStdout?: (chunk: string) => unknown,
+ *   writeStderr?: (chunk: string) => unknown
+ * }} WarmupProofDependencies
+ */
+
+/** @param {WarmupProofDependencies} [dependencies] */
+export async function runGatewayWarmupProof(dependencies = {}) {
+	const { holdAt } = parseWarmupProofArguments(dependencies.argv ?? process.argv.slice(2));
 	requireProcessGroupSupport();
+
+	const readFileFn = dependencies.readFile ?? readFile;
+	const accessFn = dependencies.access ?? access;
+	const mkdtempFn = dependencies.mkdtemp ?? mkdtemp;
+	const rmFn = dependencies.rm ?? rm;
+	const freePortFn = dependencies.freePort ?? freeLoopbackPort;
+	const spawnFn =
+		dependencies.spawnProcess ??
+		((command, args, options) =>
+			/** @type {OwnedChildProcess} */ (/** @type {unknown} */ (spawn(command, args, options))));
+	const cleanupGroupsFn = dependencies.cleanupGroups ?? cleanupOwnedProcessGroups;
+	const waitForHandoffFn = dependencies.waitForHandoffFn ?? waitForHandoff;
+	const writeStdout = dependencies.writeStdout ?? ((chunk) => process.stdout.write(chunk));
+	const writeStderr = dependencies.writeStderr ?? ((chunk) => process.stderr.write(chunk));
+	const sourceEnvironment = dependencies.environment ?? process.env;
+	const scrubProcessEnv = dependencies.scrubProcessEnv ?? dependencies.environment === undefined;
 
 	const defaultConfigPath = path.resolve(repositoryRoot, DEFAULT_CONFIG_PATH);
 	const { requiredKeyEnvVars } = parseInstanceSurfaceConfig(
-		await readFile(defaultConfigPath, 'utf8')
+		await readFileFn(defaultConfigPath, 'utf8')
 	);
-	const cleanEnvironment = sanitizeWarmupEnvironment(process.env, requiredKeyEnvVars);
-	for (const envKey of Object.keys(process.env)) {
-		if (!Object.prototype.hasOwnProperty.call(cleanEnvironment, envKey)) {
-			delete process.env[envKey];
+	const cleanEnvironment = sanitizeWarmupEnvironment(sourceEnvironment, requiredKeyEnvVars);
+	if (scrubProcessEnv) {
+		for (const envKey of Object.keys(process.env)) {
+			if (!Object.prototype.hasOwnProperty.call(cleanEnvironment, envKey)) {
+				delete process.env[envKey];
+			}
 		}
 	}
 
-	const tempDir = await mkdtemp(path.join(os.tmpdir(), 'semmachina-gateway-warmup-'));
+	const tempDir = await mkdtempFn(path.join(os.tmpdir(), 'semmachina-gateway-warmup-'));
 	const handoffPath = path.join(tempDir, `handoff-${randomBytes(6).toString('hex')}.json`);
-	const surfacePort = await freeLoopbackPort();
-	const proxyPort = await freeLoopbackPort();
-	const unusedPlayerPort = await freeLoopbackPort();
+	const surfacePort = await freePortFn();
+	const proxyPort = await freePortFn();
+	const unusedPlayerPort = await freePortFn();
 
-	const signals = controlledTerminationSignals();
+	const signals = controlledTerminationSignals(dependencies.signalSource ?? process);
 	/** @type {ReturnType<typeof watchOwnedProcess>[]} */
 	const owned = [];
 	const detached = useDetachedProcessGroup();
+	let cleanupStarted = false;
 	let controlUrl = '';
 	let goLogs = '';
 	/** @type {https.Server | undefined} */
 	let proxy;
+
+	const assertCanStartOwned = () => {
+		if (cleanupStarted || signals.isInterrupted()) {
+			throw new Error('gateway warmup proof interrupted');
+		}
+	};
+
+	/**
+	 * Synchronously checks interruption/cleanup state immediately before spawning
+	 * and registering an owned detached child process, leaving zero await boundaries
+	 * between the guard, spawn(), and owned.push().
+	 *
+	 * @param {string} name
+	 * @param {string} label
+	 * @param {string} command
+	 * @param {readonly string[]} args
+	 * @param {{
+	 *   cwd: string,
+	 *   env: Record<string, string | undefined>,
+	 *   stdio: 'inherit' | ['ignore', 'pipe', 'pipe']
+	 * }} options
+	 */
+	const spawnOwned = (name, label, command, args, options) => {
+		assertCanStartOwned();
+		const child = spawnFn(command, args, { ...options, detached });
+		const watched = watchOwnedProcess(name, label, child);
+		owned.push(watched);
+		return { child, watched };
+	};
 
 	try {
 		await coordinateControlledRun(
@@ -357,26 +461,22 @@ async function main() {
 				});
 
 				const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-				const build = watchOwnedProcess(
-					'build',
-					'surface build',
-					spawn(npm, ['run', 'build'], {
-						cwd: webRoot,
-						env: initialEnvs.buildEnv,
-						stdio: 'inherit',
-						detached
-					})
-				);
-				owned.push(build);
+				const { watched: build } = spawnOwned('build', 'surface build', npm, ['run', 'build'], {
+					cwd: webRoot,
+					env: initialEnvs.buildEnv,
+					stdio: 'inherit'
+				});
 				const { code: buildCode, signal: buildSignal } = await superviseOwnedStage(build.exit, []);
 				if (buildCode !== 0) {
 					throw new Error(`surface build failed (${buildCode ?? buildSignal})`);
 				}
-				if (signals.isInterrupted()) throw new Error('gateway warmup proof interrupted');
+				assertCanStartOwned();
 
-				await access(path.join(webRoot, '.server-build/server.js'));
+				await accessFn(path.join(webRoot, '.server-build/server.js'));
 
-				const goChild = spawn(
+				const { child: goChild, watched: goProcess } = spawnOwned(
+					'go_gateway',
+					'Go gateway integration harness',
 					'go',
 					[
 						'test',
@@ -389,36 +489,29 @@ async function main() {
 					{
 						cwd: repositoryRoot,
 						env: initialEnvs.goEnv,
-						stdio: ['ignore', 'pipe', 'pipe'],
-						detached
+						stdio: ['ignore', 'pipe', 'pipe']
 					}
 				);
-				const goProcess = watchOwnedProcess(
-					'go_gateway',
-					'Go gateway integration harness',
-					goChild
-				);
-				owned.push(goProcess);
-				goChild.stdout.on('data', (/** @type {Buffer} */ chunk) => {
+				goChild.stdout?.on('data', (/** @type {Buffer} */ chunk) => {
 					goLogs += chunk.toString('utf8');
 				});
-				goChild.stderr.on('data', (/** @type {Buffer} */ chunk) => {
+				goChild.stderr?.on('data', (/** @type {Buffer} */ chunk) => {
 					goLogs += chunk.toString('utf8');
 				});
 
 				const handoff = await superviseOwnedStage(
-					waitForHandoff(handoffPath, signals.isInterrupted),
+					waitForHandoffFn(handoffPath, () => cleanupStarted || signals.isInterrupted()),
 					[goProcess]
 				);
+				assertCanStartOwned();
 				controlUrl = handoff.control_url;
-				process.stdout.write(
+				writeStdout(
 					`[gateway-warmup] handoff_ready ${JSON.stringify({
 						go_pid: goProcess.child.pid,
 						graphql_url: handoff.graphql_url,
 						control_url: handoff.control_url
 					})}\n`
 				);
-				if (signals.isInterrupted()) throw new Error('gateway warmup proof interrupted');
 				if (holdAt === 'handoff') {
 					await superviseOwnedStage(new Promise(() => undefined), [goProcess]);
 				}
@@ -431,23 +524,30 @@ async function main() {
 					unusedPlayerPort,
 					requiredKeyEnvVars
 				});
-				const surface = watchOwnedProcess(
+				const { watched: surface } = spawnOwned(
 					'surface',
 					'SvelteKit surface server',
-					spawn(process.execPath, surfaceServerCommandArguments(), {
+					process.execPath,
+					surfaceServerCommandArguments(),
+					{
 						cwd: webRoot,
 						env: runtimeEnvs.surfaceEnv,
-						stdio: 'inherit',
-						detached
-					})
+						stdio: 'inherit'
+					}
 				);
-				owned.push(surface);
-				proxy = await startTlsProxy(surfacePort, proxyPort);
-				await superviseOwnedStage(waitForSurfaceReady(proxyPort, signals.isInterrupted), [
-					goProcess,
-					surface
-				]);
-				process.stdout.write(
+				assertCanStartOwned();
+				proxy = createTlsProxy(surfacePort, proxyPort);
+				await superviseOwnedStage(listenTlsProxy(proxy, proxyPort), [goProcess, surface]);
+				if (cleanupStarted || signals.isInterrupted()) {
+					await closeProxyServer(proxy);
+					throw new Error('gateway warmup proof interrupted');
+				}
+				await superviseOwnedStage(
+					waitForSurfaceReady(proxyPort, () => cleanupStarted || signals.isInterrupted()),
+					[goProcess, surface]
+				);
+				assertCanStartOwned();
+				writeStdout(
 					`[gateway-warmup] surface_ready ${JSON.stringify({
 						go_pid: goProcess.child.pid,
 						surface_pid: surface.child.pid,
@@ -457,7 +557,6 @@ async function main() {
 						control_url: handoff.control_url
 					})}\n`
 				);
-				if (signals.isInterrupted()) throw new Error('gateway warmup proof interrupted');
 				if (holdAt === 'surface') {
 					await superviseOwnedStage(new Promise(() => undefined), [goProcess, surface]);
 				}
@@ -534,11 +633,12 @@ async function main() {
 					0,
 					`Go gateway integration harness failed (code=${goExit} signal=${goSignal}):\n${goLogs}`
 				);
-				process.stdout.write(
+				writeStdout(
 					'OK: real SemEngine graph-gateway to /api/world warmup 503 and permanent 502 classification\n'
 				);
 			},
 			async () => {
+				cleanupStarted = true;
 				const errors = [];
 				if (controlUrl !== '') {
 					await fetch(`${controlUrl}/done`, {
@@ -552,12 +652,12 @@ async function main() {
 					errors.push(error);
 				}
 				try {
-					await cleanupOwnedProcessGroups([...owned].reverse());
+					await cleanupGroupsFn([...owned].reverse());
 				} catch (error) {
 					errors.push(error);
 				}
 				try {
-					await rm(tempDir, { recursive: true, force: true });
+					await rmFn(tempDir, { recursive: true, force: true });
 				} catch (error) {
 					errors.push(error);
 				}
@@ -569,7 +669,7 @@ async function main() {
 			signals.interruption
 		);
 	} catch (error) {
-		if (goLogs !== '' && !signals.isInterrupted()) process.stderr.write(goLogs);
+		if (goLogs !== '' && !signals.isInterrupted()) writeStderr(goLogs);
 		throw error;
 	} finally {
 		signals.dispose();
@@ -581,5 +681,5 @@ const isEntrypoint =
 	pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
 if (isEntrypoint) {
-	await main();
+	await runGatewayWarmupProof();
 }

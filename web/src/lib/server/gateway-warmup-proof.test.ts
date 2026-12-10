@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,12 +7,54 @@ import { describe, expect, it } from 'vitest';
 import {
 	buildWarmupChildEnvironments,
 	parseWarmupProofArguments,
+	runGatewayWarmupProof,
 	sanitizeWarmupEnvironment
 } from '../../../tests/prove-gateway-warmup.mjs';
 import { loadDeploymentConfig } from './deployment-config';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../../../..');
+const defaultInstanceConfigJson = readFileSync(
+	path.join(repoRoot, 'configs/instance.gemini35-flash-lite.bellweather.example.json'),
+	'utf8'
+);
+
+interface MockChildProcess extends EventEmitter {
+	pid: number;
+	exitCode: number | null;
+	signalCode: NodeJS.Signals | null;
+	stdout: EventEmitter;
+	stderr: EventEmitter;
+	kill: (signal?: NodeJS.Signals) => boolean;
+}
+
+function createMockChild(pid: number, exitAfterTick?: number): MockChildProcess {
+	const child = Object.assign(new EventEmitter(), {
+		pid,
+		exitCode: null as number | null,
+		signalCode: null as NodeJS.Signals | null,
+		stdout: new EventEmitter(),
+		stderr: new EventEmitter(),
+		kill: () => true
+	});
+	if (exitAfterTick !== undefined) {
+		queueMicrotask(() => {
+			child.exitCode = exitAfterTick;
+			child.emit('exit', exitAfterTick, null);
+		});
+	}
+	return child;
+}
+
+function deferred<T>() {
+	let resolve!: (value: T | PromiseLike<T>) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
 
 describe('gateway warmup proof environment and contract', () => {
 	// spec: world-graph-projection / Graph transport has one trusted server-only destination
@@ -138,5 +181,117 @@ describe('gateway warmup proof environment and contract', () => {
 			'exec node web/tests/run-bellweather-surface.mjs --preflight'
 		);
 		expect(preflightSection).not.toContain('frontend:build');
+	});
+
+	// spec: world-graph-projection / Transient index readiness has an accessible explicit retry
+	it('does not spawn the Go gateway harness if SIGTERM arrives while post-build access() is pending', async () => {
+		const signalSource = new EventEmitter();
+		const spawnedCommands: string[] = [];
+		const cleanedUpNames: string[][] = [];
+		const accessEntered = deferred<void>();
+		const accessGate = deferred<void>();
+		let nextPort = 45_100;
+		let nextPid = 91_000;
+
+		const runPromise = runGatewayWarmupProof({
+			argv: [],
+			environment: { PATH: '/usr/bin:/bin', HOME: '/tmp/home' },
+			scrubProcessEnv: false,
+			readFile: async () => defaultInstanceConfigJson,
+			mkdtemp: async () => '/tmp/semmachina-warmup-unit-access-race',
+			freePort: async () => nextPort++,
+			signalSource,
+			spawnProcess: (command) => {
+				spawnedCommands.push(command);
+				const pid = nextPid++;
+				if (command === 'npm' || command === 'npm.cmd') {
+					return createMockChild(pid, 0);
+				}
+				return createMockChild(pid);
+			},
+			access: async () => {
+				accessEntered.resolve();
+				await accessGate.promise;
+			},
+			cleanupGroups: async (children) => {
+				cleanedUpNames.push(children.map((child) => child.name));
+			},
+			rm: async () => {
+				// Simulate access() resolving after cleanupGroups() has already snapshotted owned[].
+				accessGate.resolve();
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			},
+			writeStdout: () => undefined,
+			writeStderr: () => undefined
+		});
+
+		await accessEntered.promise;
+		signalSource.emit('SIGTERM');
+
+		await expect(runPromise).rejects.toThrow('surface acceptance interrupted');
+		// Allow any resumed post-access coroutine to run if unguarded.
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(spawnedCommands).toEqual([process.platform === 'win32' ? 'npm.cmd' : 'npm']);
+		expect(spawnedCommands).not.toContain('go');
+		expect(spawnedCommands).not.toContain(process.execPath);
+		expect(cleanedUpNames).toEqual([['build']]);
+	});
+
+	// spec: world-graph-projection / Transient index readiness has an accessible explicit retry
+	it('does not spawn the SvelteKit surface server if SIGTERM arrives while waiting for Go handoff', async () => {
+		const signalSource = new EventEmitter();
+		const spawnedCommands: string[] = [];
+		const cleanedUpNames: string[][] = [];
+		const handoffEntered = deferred<void>();
+		const handoffGate = deferred<{ graphql_url: string; control_url: string }>();
+		let nextPort = 45_200;
+		let nextPid = 92_000;
+
+		const runPromise = runGatewayWarmupProof({
+			argv: [],
+			environment: { PATH: '/usr/bin:/bin', HOME: '/tmp/home' },
+			scrubProcessEnv: false,
+			readFile: async () => defaultInstanceConfigJson,
+			mkdtemp: async () => '/tmp/semmachina-warmup-unit-handoff-race',
+			freePort: async () => nextPort++,
+			signalSource,
+			spawnProcess: (command) => {
+				spawnedCommands.push(command);
+				const pid = nextPid++;
+				if (command === 'npm' || command === 'npm.cmd') {
+					return createMockChild(pid, 0);
+				}
+				return createMockChild(pid);
+			},
+			access: async () => undefined,
+			waitForHandoffFn: async () => {
+				handoffEntered.resolve();
+				return handoffGate.promise;
+			},
+			cleanupGroups: async (children) => {
+				cleanedUpNames.push(children.map((child) => child.name));
+			},
+			rm: async () => {
+				// Simulate waitForHandoff resolving after cleanupGroups() has already snapshotted owned[].
+				handoffGate.resolve({
+					graphql_url: 'http://127.0.0.1:45290/graphql',
+					control_url: 'http://127.0.0.1:45291'
+				});
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			},
+			writeStdout: () => undefined,
+			writeStderr: () => undefined
+		});
+
+		await handoffEntered.promise;
+		signalSource.emit('SIGTERM');
+
+		await expect(runPromise).rejects.toThrow('surface acceptance interrupted');
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		expect(spawnedCommands).toEqual([process.platform === 'win32' ? 'npm.cmd' : 'npm', 'go']);
+		expect(spawnedCommands).not.toContain(process.execPath);
+		expect(cleanedUpNames).toEqual([['go_gateway', 'build']]);
 	});
 });
