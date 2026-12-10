@@ -16,8 +16,8 @@
 
 ## 4. Bellweather Starter Readiness Rehearsal & Docs
 
-- [ ] 4.1 At the candidate revision, run `task play -- --check`, action-free `task smoke:surface:preflight`, and `task default` (`Taskfile.yml:24-33, 257-279`) on the workstation and record the candidate revision, actual outcomes, and teardown proof in `docs/smoke-results/<date>-bellweather-semengine-starter-readiness.md`; acceptance: all commands exit 0 with clean teardown and zero secrets/billing data recorded (counting that passing `task default` run toward #12's gate at the same revision).
-- [ ] 4.2 Link the dated `SemEngine v0.1.0-alpha.16` readiness record from `README.md:38-103` and `docs/runbooks/creator-surface.md:24-50, 250-271`, keeping preflight described as action-free and paid Gemini acceptance explicitly separate under operator authorization; acceptance: links resolve and docs match verified commands.
+- [x] 4.1 At the candidate revision, run `task play -- --check`, action-free `task smoke:surface:preflight`, and `task default` (`Taskfile.yml:24-33, 257-279`) on the workstation and record the candidate revision, actual outcomes, and teardown proof in `docs/smoke-results/<date>-bellweather-semengine-starter-readiness.md`; acceptance: all commands exit 0 with clean teardown and zero secrets/billing data recorded (counting that passing `task default` run toward #12's gate at the same revision).
+- [x] 4.2 Link the dated `SemEngine v0.1.0-alpha.16` readiness record from `README.md:38-103` and `docs/runbooks/creator-surface.md:24-50, 250-271`, keeping preflight described as action-free and paid Gemini acceptance explicitly separate under operator authorization; acceptance: links resolve and docs match verified commands.
 
 ## 5. Quality Gates & Archive
 
