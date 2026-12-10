@@ -770,11 +770,29 @@ describe('real Bellweather surface runner contracts', () => {
 			expect(formatPrerequisiteReport(shellCheck)).toContain('chromium');
 
 			// 5. Real runner subprocess fails closed before build/stack when PLAYWRIGHT_BROWSERS_PATH lacks headless shell.
+			// Stub docker/go/npm so the subprocess stays fast and deterministic in unit CI while exercising
+			// the real runner, real playwright-core registry lookup, and real X_OK executable check.
 			const runnerPath = fileURLToPath(
 				new URL('../../../tests/run-bellweather-surface.mjs', import.meta.url)
 			);
 			const emptyCache = nodePath.join(tempRoot, 'empty-pw-cache');
+			const stubBin = nodePath.join(tempRoot, 'bin');
 			await mkdir(emptyCache, { recursive: true });
+			await mkdir(stubBin, { recursive: true });
+			await writeFile(nodePath.join(stubBin, 'docker'), '#!/bin/sh\necho "27.0.0"\n', {
+				mode: 0o755
+			});
+			await writeFile(
+				nodePath.join(stubBin, 'go'),
+				'#!/bin/sh\necho "go version go1.26.1 linux/amd64"\n',
+				{ mode: 0o755 }
+			);
+			await writeFile(nodePath.join(stubBin, 'npm'), '#!/bin/sh\necho "10.0.0"\n', { mode: 0o755 });
+			await Promise.all([
+				chmod(nodePath.join(stubBin, 'docker'), 0o755),
+				chmod(nodePath.join(stubBin, 'go'), 0o755),
+				chmod(nodePath.join(stubBin, 'npm'), 0o755)
+			]);
 			const execAsync = promisify(execFile);
 			let stderr = '';
 			let failed = false;
@@ -782,24 +800,27 @@ describe('real Bellweather surface runner contracts', () => {
 				await execAsync(process.execPath, [runnerPath, '--preflight'], {
 					cwd: nodePath.dirname(nodePath.dirname(nodePath.dirname(runnerPath))),
 					env: {
-						PATH: process.env.PATH ?? '/usr/bin:/bin',
-						HOME: process.env.HOME ?? tempRoot,
+						PATH: `${stubBin}:${nodePath.dirname(process.execPath)}:/usr/bin:/bin`,
+						HOME: tempRoot,
 						PLAYWRIGHT_BROWSERS_PATH: emptyCache
 					},
-					timeout: 20_000
+					timeout: 10_000
 				});
 			} catch (err) {
 				failed = true;
 				stderr = String((err as { stderr?: string }).stderr ?? '');
 			}
 			expect(failed).toBe(true);
+			expect(stderr).toContain('[ok] docker:');
+			expect(stderr).toContain('[ok] go:');
+			expect(stderr).toContain('[fail] playwright:');
 			expect(stderr).toContain('chromium-headless-shell');
 			expect(stderr).toContain('task frontend:install:browsers');
 			expect(stderr).not.toContain('runner_started');
 		} finally {
 			await rm(tempRoot, { recursive: true, force: true });
 		}
-	});
+	}, 15_000);
 
 	it('keeps real discovery out of the default Playwright surface', () => {
 		expect(isDefaultBrowserTest('tests/custom-server.e2e.ts')).toBe(true);
