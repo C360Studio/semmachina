@@ -34,6 +34,7 @@ const (
 	warmupWorldOrg       = "c360"
 	warmupWorldPlatform  = "dep1"
 	warmupWorldNamespace = "warmup"
+	warmupTemplateID     = "bellweather-maze"
 	warmupLocationLocal  = "fete-green-place"
 	warmupLocationLabel  = "Bellweather Fete Green Place"
 )
@@ -190,7 +191,7 @@ func materializeWarmupLocation(t *testing.T, harness *testinfra.Harness, locatio
 	entity := &payload.WorldEntity{
 		ID:       locationID,
 		Kind:     vocabulary.EntityKindLocation,
-		Template: payload.TemplateRef{ID: templateID, Version: "test", LocalID: warmupLocationLocal},
+		Template: payload.TemplateRef{ID: warmupTemplateID, Version: "test", LocalID: warmupLocationLocal},
 		Facts: []payload.WorldFact{
 			{Predicate: vocabulary.WorldEntityName, Object: label},
 		},
