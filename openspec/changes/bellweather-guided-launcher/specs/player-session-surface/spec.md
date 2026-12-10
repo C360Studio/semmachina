@@ -9,20 +9,22 @@ require explicit spend consent before paid play, open `/play`, and clean up chil
 
 #### Scenario: Action-free prerequisite check and preflight succeed without a provider key or spend
 - **WHEN** a user runs `--check` or action-free `--preflight` on Bellweather or `starter` (including
-  a config declaring a non-Gemini `api_key_env` with `GEMINI_API_KEY` absent) and with no
-  `SEMMACHINA_PAID_SMOKE` set
-- **THEN** prerequisite checks validate POSIX host support, Docker daemon reachability, Go version,
-  Node/npm and installed web dependencies, Playwright Chromium availability, and free loopback ports,
-  and the action-free browser journey on Bellweather and `starter` proves login, projection of the
-  selected world's location (preserving Bellweather's five-location assertions in their existing
-  lane), sign-out, and full child-process teardown without invoking any model provider or prompting
-  for spend consent
+  a config declaring a non-Gemini `api_key_env` with `GEMINI_API_KEY` absent, or a valid
+  organization other than `c360`) and with no `SEMMACHINA_PAID_SMOKE` set
+- **THEN** both modes check prerequisites without a provider key or spend (POSIX host support,
+  Docker daemon reachability, Go version, Node/npm and installed web dependencies, Playwright
+  Chromium availability, and free loopback ports); check-only exits after reporting the result; on
+  successful preflight, the runner starts the stack and runs the action-free browser journey on
+  Bellweather and `starter` (passing the manifest-validated organization, platform, and namespace to
+  the web server and presenter, preserving Bellweather's five-location assertions in their existing
+  lane) verifying login, projection of the selected world's location, sign-out, and full teardown
+  without invoking any model provider or prompting for spend consent
 
 #### Scenario: Missing or unavailable prerequisites report actionable diagnostics without starting services
 - **WHEN** `node` is absent when invoking `task play`, or Docker is unreachable, Go/npm/Playwright/web
   dependencies are missing, or a required loopback port (`4173`, `4181`, `43101`–`43103`) is occupied
-- **THEN** execution fails closed before building or starting child processes and prints the
-  specific failed prerequisite(s) with exact remediation commands
+- **THEN** on prerequisite failure, print the fix before building or starting services (lightweight
+  read-only prerequisite probes such as `docker` or `go` are allowed) and exit non-zero
 
 #### Scenario: Selected-config credentials are guided safely via .env and isolated from non-stack children
 - **WHEN** guided play inspects the selected instance config's required `api_key_env` names
