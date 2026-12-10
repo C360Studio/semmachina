@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/storage/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/mockmodel"
@@ -1946,12 +1948,27 @@ func readSpendEventsForTask(
 	return out
 }
 
-func mustKVDispatchStore(t *testing.T, seClient *natsclient.Client, worldNS string) *persona.KVDispatchStore {
+func mustKVDispatchStoreWithBlobs(t *testing.T, seClient *natsclient.Client, worldNS string) (*persona.KVDispatchStore, *objectstore.Store) {
 	t.Helper()
-	ds, err := persona.NewKVDispatchStore(seClient, worldNS)
+	sum := sha256.Sum256([]byte(worldNS))
+	bucketName := "DISPATCH_" + hex.EncodeToString(sum[:8])
+	objStore, err := objectstore.NewStoreWithConfig(t.Context(), seClient, objectstore.Config{
+		BucketName:   bucketName,
+		InstanceName: bucketName,
+	})
+	if err != nil {
+		t.Fatalf("NewStoreWithConfig(%q): %v", bucketName, err)
+	}
+	ds, err := persona.NewKVDispatchStore(seClient, worldNS, objStore)
 	if err != nil {
 		t.Fatalf("NewKVDispatchStore(%q): %v", worldNS, err)
 	}
+	return ds, objStore
+}
+
+func mustKVDispatchStore(t *testing.T, seClient *natsclient.Client, worldNS string) *persona.KVDispatchStore {
+	t.Helper()
+	ds, _ := mustKVDispatchStoreWithBlobs(t, seClient, worldNS)
 	return ds
 }
 
@@ -2769,7 +2786,7 @@ func TestRunner_CompanionKVDispatchFencing_ChunkedMultiToolCallsAndWhitespaceTas
 			t.Fatalf("Upsert %s: %v", rec.ID, err)
 		}
 	}
-	dispatch := mustKVDispatchStore(t, seClient, worldNS)
+	dispatch, objStore := mustKVDispatchStoreWithBlobs(t, seClient, worldNS)
 
 	newCompanionTask := func(suffix, overrideTaskID string) *payload.TaskMessage {
 		t.Helper()
@@ -3132,4 +3149,222 @@ func TestRunner_CompanionKVDispatchFencing_ChunkedMultiToolCallsAndWhitespaceTas
 			}
 		}
 	})
+
+	t.Run("260 KiB TaskID spills metadata to real ObjectStore and missing/tampered vs transient faults classify accurately", func(t *testing.T) {
+		var posts atomic.Int32
+		var serveNarr atomic.Bool
+		narrBody := []byte(fmt.Sprintf(`{
+			"id": "narr-260k",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-n260", "type": "function",
+					"function": {"name": %q, "arguments": "{\"prose\":\"Lamps flicker along the wall.\"}"}}]}}],
+			"usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+		}`, persona.Narrator().Tool.Name))
+		compBody := []byte(fmt.Sprintf(`{
+			"id": "comp-260k",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-c260", "type": "function",
+					"function": {"name": %q, "arguments": "{\"kind\":\"silent\",\"evidence_refs\":[]}"}}]}}],
+			"usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+		}`, persona.Companion().Tool.Name))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if serveNarr.Load() {
+				_, _ = w.Write(narrBody)
+				return
+			}
+			_, _ = w.Write(compBody)
+		}))
+		defer srv.Close()
+
+		// 280 KiB TaskID: TaskID + LoopID alone exceeds 512 KiB KV cap, spilling Reserved/Responded/Completed
+		// metadata into real JetStream ObjectStore while remaining broker-admissible (< 1 MiB JetStream message).
+		hugeTaskID := strings.Repeat("huge-meta/", 28000)
+
+		// 1. Ordinary narrator delivery succeeds against populated KV + ObjectStore.
+		serveNarr.Store(true)
+		narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+		compTool := &transientOnceTool{def: persona.Companion().Tool, failNext: 1}
+		narrTask, err := persona.Narrator().Task(persona.TaskRequest{
+			Identity: uniqueIdentity("huge-narr"), Band: vocabulary.BandAuto, Prompt: "Narrate.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		narrTask.TaskID = hugeTaskID
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, &narrTask); err != nil {
+			t.Fatalf("280 KiB narrator failed: %v", err)
+		}
+		if narrTool.callCount() != 1 {
+			t.Fatalf("280 KiB narrator tool calls = %d, want 1", narrTool.callCount())
+		}
+
+		// 2. Companion with 280 KiB TaskID spills Reserved + Responded + Completed into real ObjectStore,
+		// replays across restart with 1 POST and 1 ok spend, and refuses conflicting roles/digests with 0 POSTs.
+		serveNarr.Store(false)
+		postsBefore := posts.Load()
+		compTask := newCompanionTask("huge-meta-comp", hugeTaskID)
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err == nil {
+			t.Fatal("expected transient tool error on runner 1")
+		}
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+			t.Fatalf("280 KiB companion restart replay failed: %v", err)
+		}
+		if posts.Load()-postsBefore != 1 || compTool.callCount() != 2 {
+			t.Fatalf("280 KiB companion posts=%d calls=%d, want 1/2", posts.Load()-postsBefore, compTool.callCount())
+		}
+		spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, hugeTaskID)
+		if len(spends) != 1 || spends[0].Status != "ok" || spends[0].TotalTokens != 30 {
+			t.Fatalf("280 KiB companion spends = %+v, want 1 ok spend (30 tokens)", spends)
+		}
+		conflictComp := newCompanionTask("huge-meta-comp-conflict", hugeTaskID)
+		postsBeforeConflict := posts.Load()
+		for _, alt := range []*payload.TaskMessage{&narrTask, conflictComp} {
+			err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, alt)
+			var permErr *natsclient.PermanentDeliveryError
+			if !errors.As(err, &permErr) {
+				t.Fatalf("280 KiB conflict role %s err = %v, want PermanentDeliveryError", alt.Role, err)
+			}
+		}
+		if posts.Load() != postsBeforeConflict {
+			t.Fatalf("280 KiB conflicts sent %d extra POSTs, want 0", posts.Load()-postsBeforeConflict)
+		}
+
+		// 3. Real JetStream ObjectStore fault classification on spilled response:
+		// transient Open error -> retryable (0 POSTs); tampered bytes -> ErrDispatchCorrupt (0 POSTs);
+		// deleted object -> ErrDispatchCorrupt (0 POSTs).
+		var faultOpen atomic.Bool
+		faultBlobs := &faultableBlobStore{inner: objStore, failOpen: &faultOpen}
+		faultDispatch, err := persona.NewKVDispatchStore(seClient, worldNS, faultBlobs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newFaultRunner := func(tool persona.ToolExecutor) *persona.Runner {
+			tools := persona.NewToolRegistry()
+			if err := tools.RegisterExecutor(tool); err != nil {
+				t.Fatal(err)
+			}
+			models := &model.Registry{
+				Endpoints: map[string]*model.EndpointConfig{
+					"mock": {Provider: "openai", URL: srv.URL + "/v1", Model: "mock", SupportsTools: true},
+				},
+				Capabilities: map[string]*model.CapabilityConfig{
+					persona.CapabilityCompanion: {Preferred: []string{"mock"}, RequiresTools: true},
+				},
+				Defaults: model.DefaultsConfig{Model: "mock"},
+			}
+			r, err := persona.NewRunner(persona.RunnerConfig{
+				Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+				Dispatch: faultDispatch,
+				ModelClientFactory: func(res *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+					return modelwire.NewClient(res, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}
+
+		bigRespBody, err := json.Marshal(map[string]any{
+			"id": "comp-obj-fault",
+			"choices": []map[string]any{{
+				"index": 0, "finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{
+						{"id": "tc-ok", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": `{"kind":"silent","evidence_refs":[]}`}},
+						{"id": "tc-pad", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": `{"kind":"silent","padding":"` + strings.Repeat("z", 600*1024) + `"}`}},
+					},
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var faultPosts atomic.Int32
+		faultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			faultPosts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(bigRespBody)
+		}))
+		defer faultSrv.Close()
+		origURL := srv.URL
+		srv.URL = faultSrv.URL
+		defer func() { srv.URL = origURL }()
+
+		// Seed Responded record pointing to real ObjectStore object, stopping before Completed.
+		faultTask := newCompanionTask("obj-fault-classify", "")
+		faultTool := &transientOnceTool{def: persona.Companion().Tool, failNext: 1}
+		if err := newFaultRunner(faultTool).ExecuteTask(ctx, faultTask); err == nil {
+			t.Fatal("expected initial transient tool failure to keep record in Responded")
+		}
+		if faultPosts.Load() != 1 {
+			t.Fatalf("faultPosts after seed = %d, want 1", faultPosts.Load())
+		}
+		// Compute the exact spilled response object key.
+		respSum := sha256.Sum256(bigRespBody)
+		respObjKey := "persona_dispatch/" + worldNS + "/resp/" + hex.EncodeToString(respSum[:])
+
+		// 3a. Transient ObjectStore error stays retryable (not PermanentDeliveryError) with 0 extra POSTs.
+		faultOpen.Store(true)
+		err = newFaultRunner(faultTool).ExecuteTask(ctx, faultTask)
+		faultOpen.Store(false)
+		var permErr *natsclient.PermanentDeliveryError
+		if err == nil || errors.As(err, &permErr) || errors.Is(err, persona.ErrDispatchCorrupt) {
+			t.Fatalf("transient ObjectStore error = %v, want retryable non-corrupt error", err)
+		}
+		if faultPosts.Load() != 1 {
+			t.Fatalf("transient ObjectStore error resent HTTP POST: posts=%d", faultPosts.Load())
+		}
+
+		// 3b. Tampered ObjectStore bytes (valid wire JSON of the exact same length, mutated payload byte)
+		// fails permanently with ErrDispatchCorrupt and 0 POSTs.
+		tampered := bytes.Clone(bigRespBody)
+		idx := bytes.Index(tampered, []byte("zzzz"))
+		if idx < 0 {
+			t.Fatal("padding marker missing from bigRespBody")
+		}
+		tampered[idx] = 'y'
+		if err := objStore.Put(ctx, respObjKey, tampered); err != nil {
+			t.Fatalf("tamper real ObjectStore object: %v", err)
+		}
+		err = newFaultRunner(faultTool).ExecuteTask(ctx, faultTask)
+		if !errors.As(err, &permErr) || !errors.Is(err, persona.ErrDispatchCorrupt) {
+			t.Fatalf("tampered ObjectStore object err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
+		}
+		if faultPosts.Load() != 1 {
+			t.Fatalf("tampered ObjectStore object resent HTTP POST: posts=%d", faultPosts.Load())
+		}
+
+		// 3c. Definitively deleted ObjectStore object fails permanently with ErrDispatchCorrupt and 0 POSTs.
+		if err := objStore.Delete(ctx, respObjKey); err != nil {
+			t.Fatalf("delete real ObjectStore object: %v", err)
+		}
+		err = newFaultRunner(faultTool).ExecuteTask(ctx, faultTask)
+		if !errors.As(err, &permErr) || !errors.Is(err, persona.ErrDispatchCorrupt) {
+			t.Fatalf("deleted ObjectStore object err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
+		}
+		if faultPosts.Load() != 1 {
+			t.Fatalf("deleted ObjectStore object resent HTTP POST: posts=%d", faultPosts.Load())
+		}
+	})
+}
+
+type faultableBlobStore struct {
+	inner    persona.DispatchBlobStore
+	failOpen *atomic.Bool
+}
+
+func (f *faultableBlobStore) Put(ctx context.Context, key string, data []byte) error {
+	return f.inner.Put(ctx, key, data)
+}
+
+func (f *faultableBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	if f.failOpen.Load() {
+		return nil, errors.New("injected transient objectstore open error")
+	}
+	return f.inner.Open(ctx, key)
 }

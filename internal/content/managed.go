@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/c360studio/semengine/component"
@@ -88,6 +89,17 @@ func (b *ManagedBackend) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, err
 	}
 	return store.Get(ctx, key)
+}
+
+// Open streams key from the current manager-owned object store without
+// buffering the whole object up front. Callers must bound reads and close the
+// returned reader. Missing objects report storage.ErrObjectNotFound.
+func (b *ManagedBackend) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	store, err := b.providerStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.Open(ctx, key)
 }
 
 func (b *ManagedBackend) exactClaims(ctx context.Context) (jetstream.KeyValue, error) {

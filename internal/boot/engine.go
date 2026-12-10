@@ -116,6 +116,7 @@ type Engine struct {
 	durable        *graphio.DurableConsumer
 	shutdownClient clientShutdown
 	graph          *graphio.Store
+	contentBackend *content.ManagedBackend
 	content        *content.Store
 	recorder       *turn.Recorder
 	gate           *campaign.Gate
@@ -703,7 +704,7 @@ func (e *Engine) startAgenticLoop(ctx context.Context) error {
 	if err := e.startManager(ctx, "agentic", e.agenticManager); err != nil {
 		return err
 	}
-	dispatchStore, err := persona.NewKVDispatchStore(e.client, e.cfg.WorldNS)
+	dispatchStore, err := persona.NewKVDispatchStore(e.client, e.cfg.WorldNS, e.contentBackend)
 	if err != nil {
 		return fmt.Errorf("build persona dispatch store: %w", err)
 	}

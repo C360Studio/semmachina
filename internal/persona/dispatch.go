@@ -1,13 +1,14 @@
 package persona
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/storage"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/modelwire"
@@ -23,31 +25,25 @@ import (
 )
 
 const (
-	dispatchBucketPrefix     = "PERSONA_DISPATCH_"
-	encodedDispatchKeyPrefix = "enc_"
-	blobDispatchKeyPrefix    = "blob_"
-	hashedDispatchKeyPrefix  = "sha_"
-	// maxDispatchKVKeyBytes bounds physical NATS KV keys well below NATS's
-	// control-line / subject limits so arbitrarily long valid TaskIDs never
-	// fail or close the broker connection.
-	maxDispatchKVKeyBytes = 128
+	dispatchBucketPrefix       = "PERSONA_DISPATCH_"
+	dispatchObjectKeyNamespace = "persona_dispatch/"
 	// DispatchPersistMargin reserves post-HTTP time inside a companion
-	// reservation lease so the owner can persist its outcome to KV before
-	// another runner may treat the reservation as abandoned.
+	// reservation lease so the owner can persist its outcome before another
+	// runner may treat the reservation as abandoned.
 	DispatchPersistMargin = 3 * time.Second
 	// dispatchInlineMaxBytes keeps every single NATS KV value comfortably below
-	// stock NATS 2.15.3's 1 MiB message payload limit; larger compact responses
-	// spill automatically into immutable SHA-256-verified KV chunks in the same
-	// bucket before the atomic CAS update of the task record.
-	dispatchInlineMaxBytes       = 512 * 1024
-	dispatchChunkBytes           = 512 * 1024
-	dispatchRespBlobFormatLegacy = ""
-	dispatchRespBlobFormatWireV1 = "wire_v1"
-	// maxDispatchBlobBytes equals modelwire.MaxResponseBytes (8 MiB, at most
-	// 16 x 512 KiB chunks) so every accepted wire response fits by construction.
-	maxDispatchBlobBytes    = modelwire.MaxResponseBytes
-	maxDispatchBlobChunks   = (maxDispatchBlobBytes + dispatchChunkBytes - 1) / dispatchChunkBytes
-	maxDispatchCallErrBytes = 2048
+	// stock NATS 2.15.3's 1 MiB message payload limit. Larger wire responses or
+	// oversized metadata records spill automatically into the manager-owned
+	// SemEngine ObjectStore before the atomic KV Create or CAS Update.
+	dispatchInlineMaxBytes = 512 * 1024
+	// maxDispatchRespBlobBytes matches modelwire.MaxResponseBytes (8 MiB) so
+	// every accepted wire response persists and hydrates by construction.
+	maxDispatchRespBlobBytes = modelwire.MaxResponseBytes
+	// maxDispatchRecordBlobBytes bounds an ObjectStore-spilled logical metadata
+	// DispatchRecord (e.g. a broker-admissible very large TaskID repeated across
+	// TaskID, LoopID, and spend payloads) independently of the 512 KiB KV cap.
+	maxDispatchRecordBlobBytes = 8 * 1024 * 1024
+	maxDispatchCallErrBytes    = 2048
 )
 
 var spendEnvelopeDecoder = newSpendEnvelopeDecoder()
@@ -85,16 +81,25 @@ const (
 	DispatchStateCompleted DispatchState = "completed"
 )
 
-// DispatchRespBlob references an oversized completion response stored across
-// immutable SHA-256-verified chunks in the same KV bucket. Format "" decodes as
-// a legacy ChatCompletionResponse JSON object; Format "wire_v1" stores the raw
-// accepted modelwire HTTP response JSON (<= modelwire.MaxResponseBytes by
-// construction) and decodes via modelwire.DecodeChatCompletionResponse.
-type DispatchRespBlob struct {
-	Format string `json:"format,omitempty"`
+// DispatchBlobStore is the narrow raw-object persistence surface used when a
+// dispatch response or logical metadata record exceeds the inline NATS KV
+// budget. Production borrows the ComponentManager-owned SemEngine ObjectStore
+// via content.ManagedBackend.
+type DispatchBlobStore interface {
+	Put(ctx context.Context, key string, data []byte) error
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+}
+
+// DispatchBlobRef points to an immutable SHA-256-verified object stored in the
+// manager-owned ObjectStore under a world-scoped dispatch key.
+type DispatchBlobRef struct {
+	Key    string `json:"key"`
 	SHA256 string `json:"sha256"`
-	Chunks int    `json:"chunks"`
 	Bytes  int    `json:"bytes"`
+}
+
+type dispatchKVEnvelope struct {
+	RecordRef *DispatchBlobRef `json:"record_ref,omitempty"`
 }
 
 // DispatchRecord is the minimal durable recovery record persisted per TaskID in
@@ -109,7 +114,7 @@ type DispatchRecord struct {
 	LeaseUntil     time.Time                         `json:"lease_until,omitempty"`
 	Iteration      int                               `json:"iteration"`
 	Resp           *modelwire.ChatCompletionResponse `json:"resp,omitempty"`
-	RespBlob       *DispatchRespBlob                 `json:"resp_blob,omitempty"`
+	RespRef        *DispatchBlobRef                  `json:"resp_ref,omitempty"`
 	RawRespJSON    []byte                            `json:"-"`
 	CallErr        string                            `json:"call_err,omitempty"`
 	CallErrTimeout bool                              `json:"call_err_timeout,omitempty"`
@@ -137,8 +142,8 @@ func (r DispatchRecord) Validate(expectedKey string) error {
 	if r.Iteration < 1 {
 		return fmt.Errorf("invalid iteration %d: %w", r.Iteration, ErrDispatchCorrupt)
 	}
-	if r.RespBlob != nil {
-		return fmt.Errorf("unhydrated resp_blob reference: %w", ErrDispatchCorrupt)
+	if r.RespRef != nil {
+		return fmt.Errorf("unhydrated resp_ref reference: %w", ErrDispatchCorrupt)
 	}
 	for i, sp := range r.Spends {
 		if err := validatePendingSpend(sp, r.TaskID, r.LoopID, r.Role); err != nil {
@@ -188,31 +193,88 @@ func validatePendingSpend(sp pendingSpend, expectedTaskID, expectedLoopID, expec
 	return nil
 }
 
-func blobChunkKey(digest string, index int) string {
-	return fmt.Sprintf("%s%s_%d", blobDispatchKeyPrefix, digest, index)
+func dispatchRespObjectPrefix(worldNS string) string {
+	return dispatchObjectKeyNamespace + worldNS + "/resp/"
 }
 
-func validateRespBlobRef(ref *DispatchRespBlob) error {
+func dispatchRecordObjectPrefix(worldNS string) string {
+	return dispatchObjectKeyNamespace + worldNS + "/rec/"
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateDispatchBlobRef(ref *DispatchBlobRef, wantPrefix string, maxBytes int) error {
 	if ref == nil {
-		return nil
+		return fmt.Errorf("missing dispatch object reference: %w", ErrDispatchCorrupt)
 	}
-	if ref.Format != dispatchRespBlobFormatLegacy && ref.Format != dispatchRespBlobFormatWireV1 {
-		return fmt.Errorf("unknown resp_blob format %q: %w", ref.Format, ErrDispatchCorrupt)
+	if !isLowerHex64(ref.SHA256) {
+		return fmt.Errorf("invalid dispatch object sha256 %q: %w", ref.SHA256, ErrDispatchCorrupt)
 	}
-	if len(ref.SHA256) != 64 {
-		return fmt.Errorf("invalid resp_blob sha256 length %d: %w", len(ref.SHA256), ErrDispatchCorrupt)
+	if ref.Key != wantPrefix+ref.SHA256 {
+		return fmt.Errorf("dispatch object key %q does not match canonical world-scoped digest key: %w",
+			ref.Key, ErrDispatchCorrupt)
 	}
-	if _, err := hex.DecodeString(ref.SHA256); err != nil {
-		return fmt.Errorf("invalid resp_blob sha256 hex: %w: %w", ErrDispatchCorrupt, err)
-	}
-	if ref.Bytes <= 0 || ref.Bytes > maxDispatchBlobBytes {
-		return fmt.Errorf("invalid resp_blob byte length %d: %w", ref.Bytes, ErrDispatchCorrupt)
-	}
-	expectedChunks := (ref.Bytes + dispatchChunkBytes - 1) / dispatchChunkBytes
-	if ref.Chunks < 1 || ref.Chunks > maxDispatchBlobChunks || ref.Chunks != expectedChunks {
-		return fmt.Errorf("invalid resp_blob chunk count %d (want %d): %w", ref.Chunks, expectedChunks, ErrDispatchCorrupt)
+	if ref.Bytes <= 0 || ref.Bytes > maxBytes {
+		return fmt.Errorf("invalid dispatch object byte length %d (limit %d): %w",
+			ref.Bytes, maxBytes, ErrDispatchCorrupt)
 	}
 	return nil
+}
+
+func putVerifiedBlob(
+	ctx context.Context, blobs DispatchBlobStore, prefix string, maxBytes int, data []byte,
+) (*DispatchBlobRef, error) {
+	if len(data) == 0 || len(data) > maxBytes {
+		return nil, fmt.Errorf("dispatch object size %d outside allowed range 1..%d", len(data), maxBytes)
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	objKey := prefix + digest
+	if err := blobs.Put(ctx, objKey, data); err != nil {
+		return nil, fmt.Errorf("persist dispatch object %q: %w", objKey, err)
+	}
+	return &DispatchBlobRef{Key: objKey, SHA256: digest, Bytes: len(data)}, nil
+}
+
+func readVerifiedBlob(
+	ctx context.Context, blobs DispatchBlobStore, ref *DispatchBlobRef, wantPrefix string, maxBytes int,
+) ([]byte, error) {
+	if err := validateDispatchBlobRef(ref, wantPrefix, maxBytes); err != nil {
+		return nil, err
+	}
+	rc, err := blobs.Open(ctx, ref.Key)
+	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotFound) || errors.Is(err, jetstream.ErrObjectNotFound) {
+			return nil, fmt.Errorf("missing dispatch object %q: %w", ref.Key, ErrDispatchCorrupt)
+		}
+		return nil, fmt.Errorf("open dispatch object %q: %w", ref.Key, err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(rc, int64(ref.Bytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("read dispatch object %q: %w", ref.Key, err)
+	}
+	if len(data) != ref.Bytes {
+		return nil, fmt.Errorf("dispatch object %q byte length %d does not match expected %d: %w",
+			ref.Key, len(data), ref.Bytes, ErrDispatchCorrupt)
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != ref.SHA256 {
+		return nil, fmt.Errorf("dispatch object %q sha256 mismatch: %w", ref.Key, ErrDispatchCorrupt)
+	}
+	return data, nil
 }
 
 func estimateRespRawBytes(resp *modelwire.ChatCompletionResponse) int {
@@ -232,127 +294,126 @@ func estimateRespRawBytes(resp *modelwire.ChatCompletionResponse) int {
 	return total
 }
 
-func marshalDispatchBlob(key string, rec DispatchRecord) ([]byte, string, error) {
-	if len(rec.RawRespJSON) > 0 {
-		return rec.RawRespJSON, dispatchRespBlobFormatWireV1, nil
-	}
-	respBytes, err := json.Marshal(rec.Resp)
-	if err != nil {
-		return nil, "", fmt.Errorf("encode dispatch response blob %q: %w", key, err)
-	}
-	return respBytes, dispatchRespBlobFormatLegacy, nil
-}
-
-func decodeRespBlob(key string, format string, joined []byte) (*modelwire.ChatCompletionResponse, error) {
-	switch format {
-	case dispatchRespBlobFormatWireV1:
-		resp, err := modelwire.DecodeChatCompletionResponse(joined)
-		if err != nil {
-			return nil, fmt.Errorf("decode wire resp_blob for %q: %w: %w", key, ErrDispatchCorrupt, err)
-		}
-		return resp, nil
-	case dispatchRespBlobFormatLegacy:
-		var resp modelwire.ChatCompletionResponse
-		if err := json.Unmarshal(joined, &resp); err != nil {
-			return nil, fmt.Errorf("decode resp_blob for %q: %w: %w", key, ErrDispatchCorrupt, err)
-		}
-		return &resp, nil
-	default:
-		return nil, fmt.Errorf("unknown resp_blob format %q for %q: %w", format, key, ErrDispatchCorrupt)
-	}
-}
-
-func prepareDispatchPayload(
-	key string, rec DispatchRecord, putChunk func(chunkKey string, data []byte) error,
+func prepareDispatchKVValue(
+	ctx context.Context, worldNS, key string, rec DispatchRecord, blobs DispatchBlobStore,
 ) ([]byte, error) {
 	if err := rec.Validate(key); err != nil {
 		return nil, err
 	}
-	if rec.Resp == nil || len(rec.RawRespJSON) == 0 || estimateRespRawBytes(rec.Resp) <= dispatchInlineMaxBytes {
-		data, err := json.Marshal(rec)
+	var recordJSON []byte
+	if rec.Resp != nil {
+		// Fast inline path when the record fits inside the 512 KiB KV budget.
+		if len(rec.RawRespJSON) == 0 || estimateRespRawBytes(rec.Resp) <= dispatchInlineMaxBytes {
+			data, err := json.Marshal(rec)
+			if err != nil {
+				return nil, fmt.Errorf("encode dispatch record %q: %w", key, err)
+			}
+			if len(data) <= dispatchInlineMaxBytes {
+				return data, nil
+			}
+		}
+		// Spill the wire-bounded provider response to ObjectStore before KV write.
+		respBytes := rec.RawRespJSON
+		if len(respBytes) == 0 {
+			var err error
+			respBytes, err = json.Marshal(rec.Resp)
+			if err != nil {
+				return nil, fmt.Errorf("encode dispatch response %q: %w", key, err)
+			}
+		}
+		respRef, err := putVerifiedBlob(ctx, blobs, dispatchRespObjectPrefix(worldNS), maxDispatchRespBlobBytes, respBytes)
+		if err != nil {
+			return nil, err
+		}
+		header := rec
+		header.Resp = nil
+		header.RawRespJSON = nil
+		header.RespRef = respRef
+		recordJSON, err = json.Marshal(header)
+		if err != nil {
+			return nil, fmt.Errorf("encode dispatch header %q: %w", key, err)
+		}
+		if len(recordJSON) <= dispatchInlineMaxBytes {
+			return recordJSON, nil
+		}
+	} else {
+		var err error
+		recordJSON, err = json.Marshal(rec)
 		if err != nil {
 			return nil, fmt.Errorf("encode dispatch record %q: %w", key, err)
 		}
-		if len(data) <= dispatchInlineMaxBytes {
-			return data, nil
-		}
-		if rec.Resp == nil {
-			return nil, fmt.Errorf("dispatch record %q size %d exceeds inline limit %d bytes", key, len(data), dispatchInlineMaxBytes)
+		if len(recordJSON) <= dispatchInlineMaxBytes {
+			return recordJSON, nil
 		}
 	}
-	blobBytes, blobFormat, err := marshalDispatchBlob(key, rec)
+
+	// Metadata itself overflowed the 512 KiB KV cap (for example a very large
+	// broker-admissible TaskID repeated across TaskID, LoopID, and Spends):
+	// spill the full logical record to ObjectStore and store a tiny KV pointer.
+	recordRef, err := putVerifiedBlob(ctx, blobs, dispatchRecordObjectPrefix(worldNS), maxDispatchRecordBlobBytes, recordJSON)
 	if err != nil {
 		return nil, err
 	}
-	if len(blobBytes) > maxDispatchBlobBytes {
-		return nil, fmt.Errorf("dispatch response blob %q size %d exceeds limit %d bytes", key, len(blobBytes), maxDispatchBlobBytes)
-	}
-	sum := sha256.Sum256(blobBytes)
-	digest := hex.EncodeToString(sum[:])
-	chunks := (len(blobBytes) + dispatchChunkBytes - 1) / dispatchChunkBytes
-	for i := range chunks {
-		start := i * dispatchChunkBytes
-		end := min(start+dispatchChunkBytes, len(blobBytes))
-		if err := putChunk(blobChunkKey(digest, i), blobBytes[start:end]); err != nil {
-			return nil, fmt.Errorf("persist dispatch response chunk %d/%d for %q: %w", i+1, chunks, key, err)
-		}
-	}
-	header := rec
-	header.Resp = nil
-	header.RawRespJSON = nil
-	header.RespBlob = &DispatchRespBlob{Format: blobFormat, SHA256: digest, Chunks: chunks, Bytes: len(blobBytes)}
-	headerData, err := json.Marshal(header)
+	envData, err := json.Marshal(dispatchKVEnvelope{RecordRef: recordRef})
 	if err != nil {
-		return nil, fmt.Errorf("encode dispatch header %q: %w", key, err)
+		return nil, fmt.Errorf("encode dispatch record envelope %q: %w", key, err)
 	}
-	if len(headerData) > dispatchInlineMaxBytes {
-		return nil, fmt.Errorf("dispatch header %q size %d exceeds inline limit %d bytes", key, len(headerData), dispatchInlineMaxBytes)
-	}
-	return headerData, nil
+	return envData, nil
 }
 
-func loadDispatchRecord(
-	key string, raw []byte, getChunk func(chunkKey string) ([]byte, error),
+func loadDispatchKVValue(
+	ctx context.Context, worldNS, key string, raw []byte, blobs DispatchBlobStore,
 ) (DispatchRecord, error) {
-	var rec DispatchRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	var wrapper struct {
+		DispatchRecord
+		RecordRef *DispatchBlobRef `json:"record_ref,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err != nil {
 		return DispatchRecord{}, fmt.Errorf("decode dispatch record %q: %w: %w", key, ErrDispatchCorrupt, err)
 	}
-	if rec.RespBlob != nil {
-		if rec.Resp != nil {
-			return DispatchRecord{}, fmt.Errorf("invalid dispatch record %q: both inline resp and resp_blob set: %w", key, ErrDispatchCorrupt)
+	var rec DispatchRecord
+	if wrapper.RecordRef != nil {
+		if wrapper.TaskID != "" || wrapper.LoopID != "" || wrapper.Role != "" || wrapper.State != "" ||
+			wrapper.Resp != nil || wrapper.RespRef != nil || len(wrapper.Spends) > 0 {
+			return DispatchRecord{}, fmt.Errorf("invalid dispatch envelope %q: mixed inline fields and record_ref: %w",
+				key, ErrDispatchCorrupt)
 		}
-		if err := validateRespBlobRef(rec.RespBlob); err != nil {
-			return DispatchRecord{}, fmt.Errorf("invalid dispatch record %q: %w", key, err)
-		}
-		joined := make([]byte, 0, rec.RespBlob.Bytes)
-		for i := range rec.RespBlob.Chunks {
-			chunk, err := getChunk(blobChunkKey(rec.RespBlob.SHA256, i))
-			if err != nil {
-				if errors.Is(err, ErrDispatchNotFound) {
-					return DispatchRecord{}, fmt.Errorf("missing resp_blob chunk %d for %q: %w", i, key, ErrDispatchCorrupt)
-				}
-				return DispatchRecord{}, fmt.Errorf("read resp_blob chunk %d for %q: %w", i, key, err)
-			}
-			if len(joined)+len(chunk) > rec.RespBlob.Bytes {
-				return DispatchRecord{}, fmt.Errorf("oversized resp_blob chunk %d for %q: %w", i, key, ErrDispatchCorrupt)
-			}
-			joined = append(joined, chunk...)
-		}
-		if len(joined) != rec.RespBlob.Bytes {
-			return DispatchRecord{}, fmt.Errorf("resp_blob byte count mismatch for %q (%d != %d): %w", key, len(joined), rec.RespBlob.Bytes, ErrDispatchCorrupt)
-		}
-		sum := sha256.Sum256(joined)
-		if hex.EncodeToString(sum[:]) != rec.RespBlob.SHA256 {
-			return DispatchRecord{}, fmt.Errorf("resp_blob sha256 mismatch for %q: %w", key, ErrDispatchCorrupt)
-		}
-		resp, err := decodeRespBlob(key, rec.RespBlob.Format, joined)
+		recBytes, err := readVerifiedBlob(ctx, blobs, wrapper.RecordRef, dispatchRecordObjectPrefix(worldNS), maxDispatchRecordBlobBytes)
 		if err != nil {
 			return DispatchRecord{}, err
 		}
-		rec.Resp = resp
-		rec.RespBlob = nil
+		var inner struct {
+			DispatchRecord
+			RecordRef *DispatchBlobRef `json:"record_ref,omitempty"`
+		}
+		if err := json.Unmarshal(recBytes, &inner); err != nil {
+			return DispatchRecord{}, fmt.Errorf("decode spilled dispatch record %q: %w: %w", key, ErrDispatchCorrupt, err)
+		}
+		if inner.RecordRef != nil {
+			return DispatchRecord{}, fmt.Errorf("invalid spilled dispatch record %q: nested record_ref: %w", key, ErrDispatchCorrupt)
+		}
+		rec = inner.DispatchRecord
+	} else {
+		rec = wrapper.DispatchRecord
 	}
+
+	if rec.RespRef != nil {
+		if rec.Resp != nil {
+			return DispatchRecord{}, fmt.Errorf("invalid dispatch record %q: both inline resp and resp_ref set: %w",
+				key, ErrDispatchCorrupt)
+		}
+		respBytes, err := readVerifiedBlob(ctx, blobs, rec.RespRef, dispatchRespObjectPrefix(worldNS), maxDispatchRespBlobBytes)
+		if err != nil {
+			return DispatchRecord{}, err
+		}
+		resp, err := modelwire.DecodeChatCompletionResponse(respBytes)
+		if err != nil {
+			return DispatchRecord{}, fmt.Errorf("decode dispatch resp_ref for %q: %w: %w", key, ErrDispatchCorrupt, err)
+		}
+		rec.Resp = resp
+		rec.RespRef = nil
+	}
+
 	if err := rec.Validate(key); err != nil {
 		return DispatchRecord{}, fmt.Errorf("invalid dispatch record %q: %w", key, err)
 	}
@@ -375,23 +436,42 @@ func DispatchBucketName(worldNS string) (string, error) {
 	return dispatchBucketPrefix + worldNS, nil
 }
 
-// KVDispatchStore persists persona dispatch records in a world-scoped NATS KV
-// bucket (PERSONA_DISPATCH_<world_ns>) using atomic Create and revision CAS.
-type KVDispatchStore struct {
-	client *natsclient.Client
-	bucket string
+// dispatchKVKey maps every non-empty logical TaskID uniformly to its 64-char
+// lowercase SHA-256 hex digest. Full logical identity lives in DispatchRecord
+// and is verified on every read.
+func dispatchKVKey(taskID string) (string, error) {
+	if taskID == "" {
+		return "", errors.New("persona dispatch key requires non-empty task_id")
+	}
+	sum := sha256.Sum256([]byte(taskID))
+	return hex.EncodeToString(sum[:]), nil
 }
 
-// NewKVDispatchStore builds a durable dispatch store bound to PERSONA_DISPATCH_<worldNS>.
-func NewKVDispatchStore(client *natsclient.Client, worldNS string) (*KVDispatchStore, error) {
+// KVDispatchStore persists persona dispatch records in a world-scoped NATS KV
+// bucket (PERSONA_DISPATCH_<world_ns>) using atomic Create and revision CAS,
+// spilling oversized responses or metadata records to the manager-owned
+// SemEngine ObjectStore before the KV write.
+type KVDispatchStore struct {
+	client  *natsclient.Client
+	worldNS string
+	bucket  string
+	blobs   DispatchBlobStore
+}
+
+// NewKVDispatchStore builds a durable dispatch store bound to
+// PERSONA_DISPATCH_<worldNS> backed by blobs for oversized spills.
+func NewKVDispatchStore(client *natsclient.Client, worldNS string, blobs DispatchBlobStore) (*KVDispatchStore, error) {
 	if client == nil {
 		return nil, errors.New("persona dispatch store requires a NATS client")
+	}
+	if blobs == nil {
+		return nil, errors.New("persona dispatch store requires an ObjectStore blob backend")
 	}
 	bucket, err := DispatchBucketName(worldNS)
 	if err != nil {
 		return nil, err
 	}
-	return &KVDispatchStore{client: client, bucket: bucket}, nil
+	return &KVDispatchStore{client: client, worldNS: worldNS, bucket: bucket, blobs: blobs}, nil
 }
 
 // BucketName returns the world-scoped dispatch KV bucket name.
@@ -406,41 +486,6 @@ func (s *KVDispatchStore) openBucket(ctx context.Context) (jetstream.KeyValue, e
 	})
 }
 
-func isPlainKVKey(s string) bool {
-	if len(s) == 0 || len(s) > maxDispatchKVKeyBytes || s[0] == '.' || s[len(s)-1] == '.' || strings.Contains(s, "..") {
-		return false
-	}
-	if strings.HasPrefix(s, encodedDispatchKeyPrefix) ||
-		strings.HasPrefix(s, blobDispatchKeyPrefix) ||
-		strings.HasPrefix(s, hashedDispatchKeyPrefix) {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		isPunct := c == '-' || c == '/' || c == '_' || c == '=' || c == '.'
-		if !isAlphaNum && !isPunct {
-			return false
-		}
-	}
-	return true
-}
-
-func dispatchKVKey(taskID string) (string, error) {
-	if taskID == "" {
-		return "", errors.New("persona dispatch key requires non-empty task_id")
-	}
-	if isPlainKVKey(taskID) {
-		return taskID, nil
-	}
-	encoded := encodedDispatchKeyPrefix + base64.RawURLEncoding.EncodeToString([]byte(taskID))
-	if len(encoded) <= maxDispatchKVKeyBytes {
-		return encoded, nil
-	}
-	sum := sha256.Sum256([]byte(taskID))
-	return hashedDispatchKeyPrefix + hex.EncodeToString(sum[:]), nil
-}
-
 // Create atomically creates a new dispatch record; fails with ErrDispatchExists if present.
 func (s *KVDispatchStore) Create(ctx context.Context, key string, rec DispatchRecord) (uint64, error) {
 	kvKey, err := dispatchKVKey(key)
@@ -451,10 +496,7 @@ func (s *KVDispatchStore) Create(ctx context.Context, key string, rec DispatchRe
 	if err != nil {
 		return 0, fmt.Errorf("open dispatch bucket %s: %w", s.bucket, err)
 	}
-	data, err := prepareDispatchPayload(key, rec, func(chunkKey string, chunk []byte) error {
-		_, putErr := bucket.Put(ctx, chunkKey, chunk)
-		return putErr
-	})
+	data, err := prepareDispatchKVValue(ctx, s.worldNS, key, rec, s.blobs)
 	if err != nil {
 		return 0, err
 	}
@@ -488,16 +530,7 @@ func (s *KVDispatchStore) Get(ctx context.Context, key string) (DispatchRecord, 
 		}
 		return DispatchRecord{}, 0, fmt.Errorf("read dispatch record %q from %s: %w", key, s.bucket, err)
 	}
-	rec, err := loadDispatchRecord(key, entry.Value(), func(chunkKey string) ([]byte, error) {
-		ce, getErr := bucket.Get(ctx, chunkKey)
-		if getErr != nil {
-			if natsclient.IsKVNotFoundError(getErr) {
-				return nil, ErrDispatchNotFound
-			}
-			return nil, getErr
-		}
-		return ce.Value(), nil
-	})
+	rec, err := loadDispatchKVValue(ctx, s.worldNS, key, entry.Value(), s.blobs)
 	if err != nil {
 		return DispatchRecord{}, 0, err
 	}
@@ -514,10 +547,7 @@ func (s *KVDispatchStore) Update(ctx context.Context, key string, rec DispatchRe
 	if err != nil {
 		return 0, fmt.Errorf("open dispatch bucket %s: %w", s.bucket, err)
 	}
-	data, err := prepareDispatchPayload(key, rec, func(chunkKey string, chunk []byte) error {
-		_, putErr := bucket.Put(ctx, chunkKey, chunk)
-		return putErr
-	})
+	data, err := prepareDispatchKVValue(ctx, s.worldNS, key, rec, s.blobs)
 	if err != nil {
 		return 0, err
 	}
@@ -536,12 +566,69 @@ func (s *KVDispatchStore) Update(ctx context.Context, key string, rec DispatchRe
 
 var _ DispatchStore = (*KVDispatchStore)(nil)
 
+type memoryBlobStore struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	openErr func(key string) error
+	putHook func(key string, data []byte) error
+}
+
+func newMemoryBlobStore() *memoryBlobStore {
+	return &memoryBlobStore{objects: make(map[string][]byte)}
+}
+
+func (b *memoryBlobStore) Put(_ context.Context, key string, data []byte) error {
+	b.mu.Lock()
+	hook := b.putHook
+	b.mu.Unlock()
+	if hook != nil {
+		if err := hook(key, data); err != nil {
+			return err
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.objects[key] = bytes.Clone(data)
+	return nil
+}
+
+func (b *memoryBlobStore) Open(_ context.Context, key string) (io.ReadCloser, error) {
+	b.mu.Lock()
+	errHook := b.openErr
+	data, ok := b.objects[key]
+	b.mu.Unlock()
+	if errHook != nil {
+		if err := errHook(key); err != nil {
+			return nil, err
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("memory blob %q: %w", key, storage.ErrObjectNotFound)
+	}
+	return io.NopCloser(bytes.NewReader(bytes.Clone(data))), nil
+}
+
+func (b *memoryBlobStore) deleteObject(key string) {
+	b.mu.Lock()
+	delete(b.objects, key)
+	b.mu.Unlock()
+}
+
+func (b *memoryBlobStore) putRawObject(key string, raw []byte) {
+	b.mu.Lock()
+	b.objects[key] = bytes.Clone(raw)
+	b.mu.Unlock()
+}
+
 // MemoryDispatchStore is an in-process revision-fenced DispatchStore for unit tests.
 type MemoryDispatchStore struct {
 	mu             sync.Mutex
+	worldNS        string
 	records        map[string]memoryDispatchEntry
-	blobs          map[string][]byte
+	memBlobs       *memoryBlobStore
+	blobs          DispatchBlobStore
 	failCreateOnce bool
+	failUpdateOnce bool
 	onCreate       func()
 }
 
@@ -552,9 +639,12 @@ type memoryDispatchEntry struct {
 
 // NewMemoryDispatchStore builds an empty in-memory DispatchStore for unit tests.
 func NewMemoryDispatchStore() *MemoryDispatchStore {
+	mb := newMemoryBlobStore()
 	return &MemoryDispatchStore{
-		records: make(map[string]memoryDispatchEntry),
-		blobs:   make(map[string][]byte),
+		worldNS:  "testworld",
+		records:  make(map[string]memoryDispatchEntry),
+		memBlobs: mb,
+		blobs:    mb,
 	}
 }
 
@@ -567,23 +657,30 @@ func (m *MemoryDispatchStore) putRaw(key string, raw []byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rev := m.records[kvKey].rev + 1
-	cp := make([]byte, len(raw))
-	copy(cp, raw)
-	m.records[kvKey] = memoryDispatchEntry{data: cp, rev: rev}
+	m.records[kvKey] = memoryDispatchEntry{data: bytes.Clone(raw), rev: rev}
 }
 
-// putRawChunk stores raw chunk bytes directly for corrupt-blob recovery tests.
-func (m *MemoryDispatchStore) putRawChunk(chunkKey string, raw []byte) {
+func (m *MemoryDispatchStore) rawKV(key string) ([]byte, bool) {
+	kvKey, err := dispatchKVKey(key)
+	if err != nil {
+		return nil, false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cp := make([]byte, len(raw))
-	copy(cp, raw)
-	m.blobs[chunkKey] = cp
+	entry, ok := m.records[kvKey]
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(entry.data), true
 }
 
 // Create atomically inserts a new record into the memory store.
-func (m *MemoryDispatchStore) Create(_ context.Context, key string, rec DispatchRecord) (uint64, error) {
+func (m *MemoryDispatchStore) Create(ctx context.Context, key string, rec DispatchRecord) (uint64, error) {
 	kvKey, err := dispatchKVKey(key)
+	if err != nil {
+		return 0, err
+	}
+	data, err := prepareDispatchKVValue(ctx, m.worldNS, key, rec, m.blobs)
 	if err != nil {
 		return 0, err
 	}
@@ -597,16 +694,6 @@ func (m *MemoryDispatchStore) Create(_ context.Context, key string, rec Dispatch
 		m.mu.Unlock()
 		return 0, ErrDispatchExists
 	}
-	data, err := prepareDispatchPayload(key, rec, func(chunkKey string, chunk []byte) error {
-		cp := make([]byte, len(chunk))
-		copy(cp, chunk)
-		m.blobs[chunkKey] = cp
-		return nil
-	})
-	if err != nil {
-		m.mu.Unlock()
-		return 0, err
-	}
 	m.records[kvKey] = memoryDispatchEntry{data: data, rev: 1}
 	hook := m.onCreate
 	m.mu.Unlock()
@@ -617,26 +704,18 @@ func (m *MemoryDispatchStore) Create(_ context.Context, key string, rec Dispatch
 }
 
 // Get returns the stored record and revision.
-func (m *MemoryDispatchStore) Get(_ context.Context, key string) (DispatchRecord, uint64, error) {
+func (m *MemoryDispatchStore) Get(ctx context.Context, key string) (DispatchRecord, uint64, error) {
 	kvKey, err := dispatchKVKey(key)
 	if err != nil {
 		return DispatchRecord{}, 0, err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	entry, ok := m.records[kvKey]
+	m.mu.Unlock()
 	if !ok {
 		return DispatchRecord{}, 0, ErrDispatchNotFound
 	}
-	rec, err := loadDispatchRecord(key, entry.data, func(chunkKey string) ([]byte, error) {
-		chunk, exists := m.blobs[chunkKey]
-		if !exists {
-			return nil, ErrDispatchNotFound
-		}
-		cp := make([]byte, len(chunk))
-		copy(cp, chunk)
-		return cp, nil
-	})
+	rec, err := loadDispatchKVValue(ctx, m.worldNS, key, entry.data, m.blobs)
 	if err != nil {
 		return DispatchRecord{}, 0, err
 	}
@@ -644,28 +723,27 @@ func (m *MemoryDispatchStore) Get(_ context.Context, key string) (DispatchRecord
 }
 
 // Update replaces an existing record only at expectedRev.
-func (m *MemoryDispatchStore) Update(_ context.Context, key string, rec DispatchRecord, expectedRev uint64) (uint64, error) {
+func (m *MemoryDispatchStore) Update(ctx context.Context, key string, rec DispatchRecord, expectedRev uint64) (uint64, error) {
 	kvKey, err := dispatchKVKey(key)
+	if err != nil {
+		return 0, err
+	}
+	data, err := prepareDispatchKVValue(ctx, m.worldNS, key, rec, m.blobs)
 	if err != nil {
 		return 0, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failUpdateOnce {
+		m.failUpdateOnce = false
+		return 0, errors.New("injected dispatch store update failure")
+	}
 	entry, ok := m.records[kvKey]
 	if !ok {
 		return 0, ErrDispatchNotFound
 	}
 	if entry.rev != expectedRev {
 		return 0, ErrDispatchConflict
-	}
-	data, err := prepareDispatchPayload(key, rec, func(chunkKey string, chunk []byte) error {
-		cp := make([]byte, len(chunk))
-		copy(cp, chunk)
-		m.blobs[chunkKey] = cp
-		return nil
-	})
-	if err != nil {
-		return 0, err
 	}
 	nextRev := entry.rev + 1
 	m.records[kvKey] = memoryDispatchEntry{data: data, rev: nextRev}

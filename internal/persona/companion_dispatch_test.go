@@ -826,30 +826,47 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 			State: DispatchStateResponded, Iteration: 1, CallErr: "err",
 			Spends: []pendingSpend{{MsgID: "spend-1", Data: nil}},
 		})},
-		{name: "responded resp_blob missing chunk", raw: mustJSON(DispatchRecord{
+		{name: "responded resp_ref missing object", raw: mustJSON(DispatchRecord{
 			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
 			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
-			RespBlob: &DispatchRespBlob{SHA256: strings.Repeat("a", 64), Chunks: 1, Bytes: 128},
+			RespRef: &DispatchBlobRef{
+				Key: dispatchRespObjectPrefix("testworld") + strings.Repeat("a", 64), SHA256: strings.Repeat("a", 64), Bytes: 128,
+			},
 		})},
-		{name: "responded dual inline resp and resp_blob", raw: mustJSON(DispatchRecord{
+		{name: "responded dual inline resp and resp_ref", raw: mustJSON(DispatchRecord{
 			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
 			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
-			Resp:     validToolResp,
-			RespBlob: &DispatchRespBlob{SHA256: strings.Repeat("b", 64), Chunks: 1, Bytes: 128},
+			Resp: validToolResp,
+			RespRef: &DispatchBlobRef{
+				Key: dispatchRespObjectPrefix("testworld") + strings.Repeat("b", 64), SHA256: strings.Repeat("b", 64), Bytes: 128,
+			},
 		})},
-		{name: "responded resp_blob unknown format", raw: mustJSON(DispatchRecord{
+		{name: "responded resp_ref wrong world prefix", raw: mustJSON(DispatchRecord{
 			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
 			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
-			RespBlob: &DispatchRespBlob{Format: "unknown_v9", SHA256: strings.Repeat("d", 64), Chunks: 1, Bytes: 128},
+			RespRef: &DispatchBlobRef{
+				Key: dispatchRespObjectPrefix("otherworld") + strings.Repeat("d", 64), SHA256: strings.Repeat("d", 64), Bytes: 128,
+			},
 		})},
-		{name: "responded wire_v1 resp_blob exceeds max wire bytes", raw: mustJSON(DispatchRecord{
+		{name: "responded resp_ref exceeds max wire bytes", raw: mustJSON(DispatchRecord{
 			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
 			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
-			RespBlob: &DispatchRespBlob{Format: dispatchRespBlobFormatWireV1, SHA256: strings.Repeat("e", 64), Chunks: 17, Bytes: modelwire.MaxResponseBytes + 1},
+			RespRef: &DispatchBlobRef{
+				Key: dispatchRespObjectPrefix("testworld") + strings.Repeat("e", 64), SHA256: strings.Repeat("e", 64), Bytes: modelwire.MaxResponseBytes + 1,
+			},
 		})},
+		{name: "record_ref missing object", raw: mustJSON(dispatchKVEnvelope{
+			RecordRef: &DispatchBlobRef{
+				Key: dispatchRecordObjectPrefix("testworld") + strings.Repeat("f", 64), SHA256: strings.Repeat("f", 64), Bytes: 256,
+			},
+		})},
+		{name: "record_ref mixed with inline fields", raw: []byte(fmt.Sprintf(
+			`{"task_id":%q,"record_ref":{"key":%q,"sha256":%q,"bytes":128}}`,
+			task.TaskID, dispatchRecordObjectPrefix("testworld")+strings.Repeat("1", 64), strings.Repeat("1", 64),
+		))},
 	}
 
-	t.Run("responded wire_v1 resp_blob invalid modelwire JSON", func(t *testing.T) {
+	t.Run("responded resp_ref invalid modelwire JSON", func(t *testing.T) {
 		var posts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			posts.Add(1)
@@ -860,12 +877,13 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 		badWire := []byte(`{"id":"bad","choices":[]}`)
 		sum := sha256.Sum256(badWire)
 		blobDigest := hex.EncodeToString(sum[:])
+		objKey := dispatchRespObjectPrefix("testworld") + blobDigest
 		dispatch := NewMemoryDispatchStore()
-		dispatch.putRawChunk(blobChunkKey(blobDigest, 0), badWire)
+		dispatch.memBlobs.putRawObject(objKey, badWire)
 		dispatch.putRaw(task.TaskID, mustJSON(DispatchRecord{
 			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
 			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
-			RespBlob: &DispatchRespBlob{Format: dispatchRespBlobFormatWireV1, SHA256: blobDigest, Chunks: 1, Bytes: len(badWire)},
+			RespRef: &DispatchBlobRef{Key: objKey, SHA256: blobDigest, Bytes: len(badWire)},
 		}))
 		pub := &recordingPublisher{failNext: map[string]int{}}
 		tool := &controllableTool{def: Companion().Tool}
@@ -873,15 +891,15 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 		err := runner.ExecuteTask(t.Context(), task)
 		var permErr *natsclient.PermanentDeliveryError
 		if !errors.As(err, &permErr) || !errors.Is(err, ErrDispatchCorrupt) {
-			t.Fatalf("bad wire_v1 blob err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
+			t.Fatalf("bad wire object err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
 		}
 		if posts.Load() != 0 || tool.callCount() != 0 || len(pub.byPrefix(SpendSubjectPrefix)) != 0 {
-			t.Fatalf("side effects on bad wire_v1 blob: posts=%d tools=%d spends=%d",
+			t.Fatalf("side effects on bad wire object: posts=%d tools=%d spends=%d",
 				posts.Load(), tool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
 		}
 	})
 
-	t.Run("responded resp_blob sha256 mismatch", func(t *testing.T) {
+	t.Run("responded resp_ref sha256 mismatch and truncated/oversized object", func(t *testing.T) {
 		var posts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			posts.Add(1)
@@ -890,24 +908,79 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 		defer srv.Close()
 
 		digestHexBlob := strings.Repeat("c", 64)
+		objKey := dispatchRespObjectPrefix("testworld") + digestHexBlob
+		validWireBody := companionToolSuccessJSON()
+		for _, tc := range []struct {
+			name     string
+			stored   []byte
+			refBytes int
+		}{
+			{name: "sha256 mismatch on valid wire JSON", stored: validWireBody, refBytes: len(validWireBody)},
+			{name: "truncated", stored: []byte(`{"short":1}`), refBytes: 64},
+			{name: "oversized", stored: []byte(`{"longer_than_declared":true}`), refBytes: 8},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dispatch := NewMemoryDispatchStore()
+				dispatch.memBlobs.putRawObject(objKey, tc.stored)
+				dispatch.putRaw(task.TaskID, mustJSON(DispatchRecord{
+					TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+					State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+					RespRef: &DispatchBlobRef{Key: objKey, SHA256: digestHexBlob, Bytes: tc.refBytes},
+				}))
+				pub := &recordingPublisher{failNext: map[string]int{}}
+				tool := &controllableTool{def: Companion().Tool}
+				runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+				err := runner.ExecuteTask(t.Context(), task)
+				var permErr *natsclient.PermanentDeliveryError
+				if !errors.As(err, &permErr) || !errors.Is(err, ErrDispatchCorrupt) {
+					t.Fatalf("%s err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", tc.name, err)
+				}
+				if posts.Load() != 0 || tool.callCount() != 0 || len(pub.byPrefix(SpendSubjectPrefix)) != 0 {
+					t.Fatalf("side effects on %s: posts=%d tools=%d spends=%d",
+						tc.name, posts.Load(), tool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
+				}
+			})
+		}
+	})
+
+	t.Run("transient ObjectStore open error is retryable without resending", func(t *testing.T) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		rawWire := companionToolSuccessJSON()
+		sum := sha256.Sum256(rawWire)
+		blobDigest := hex.EncodeToString(sum[:])
+		objKey := dispatchRespObjectPrefix("testworld") + blobDigest
 		dispatch := NewMemoryDispatchStore()
-		dispatch.putRawChunk(blobChunkKey(digestHexBlob, 0), []byte(`{"tampered":true}`))
+		dispatch.memBlobs.putRawObject(objKey, rawWire)
+		dispatch.memBlobs.openErr = func(string) error { return errors.New("temporary objectstore network blip") }
 		dispatch.putRaw(task.TaskID, mustJSON(DispatchRecord{
 			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
 			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
-			RespBlob: &DispatchRespBlob{SHA256: digestHexBlob, Chunks: 1, Bytes: len(`{"tampered":true}`)},
+			RespRef: &DispatchBlobRef{Key: objKey, SHA256: blobDigest, Bytes: len(rawWire)},
 		}))
 		pub := &recordingPublisher{failNext: map[string]int{}}
 		tool := &controllableTool{def: Companion().Tool}
 		runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
 		err := runner.ExecuteTask(t.Context(), task)
-		var permErr *natsclient.PermanentDeliveryError
-		if !errors.As(err, &permErr) || !errors.Is(err, ErrDispatchCorrupt) {
-			t.Fatalf("tampered blob err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
+		if err == nil {
+			t.Fatal("expected retryable error on transient ObjectStore failure")
 		}
-		if posts.Load() != 0 || tool.callCount() != 0 || len(pub.byPrefix(SpendSubjectPrefix)) != 0 {
-			t.Fatalf("side effects on tampered blob: posts=%d tools=%d spends=%d",
-				posts.Load(), tool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
+		var permErr *natsclient.PermanentDeliveryError
+		if errors.As(err, &permErr) || errors.Is(err, ErrDispatchCorrupt) {
+			t.Fatalf("transient ObjectStore error must stay retryable, got %v", err)
+		}
+		// Clear transient fault and retry: completes cleanly with 0 HTTP POSTs.
+		dispatch.memBlobs.openErr = nil
+		if err := runner.ExecuteTask(t.Context(), task); err != nil {
+			t.Fatalf("retry after transient ObjectStore fault: %v", err)
+		}
+		if posts.Load() != 0 || tool.callCount() != 1 || len(pub.byPrefix(SpendSubjectPrefix)) != 1 {
+			t.Fatalf("posts=%d tools=%d spends=%d, want 0/1/1", posts.Load(), tool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
 		}
 	})
 
@@ -1249,9 +1322,9 @@ func TestDispatchKVKey_BijectiveAndSafeForAllTaskIDs(t *testing.T) {
 	longPlain := strings.Repeat("abcd", 2000)
 	longSlash := strings.Repeat("abc/", 2000)
 	longNonKV := strings.Repeat("a:b ", 2000)
+	hugeID := strings.Repeat("huge-id/", 35000) // ~280 KiB
 	longPlainSum := sha256.Sum256([]byte(longPlain))
-	literalMatchingSha := hashedDispatchKeyPrefix + hex.EncodeToString(longPlainSum[:])
-	literalLongSha := hashedDispatchKeyPrefix + strings.Repeat("f", 200)
+	literalMatchingHex := hex.EncodeToString(longPlainSum[:])
 
 	ids := []string{
 		"companion-turn-1",
@@ -1267,14 +1340,14 @@ func TestDispatchKVKey_BijectiveAndSafeForAllTaskIDs(t *testing.T) {
 		"trailing-dot.",
 		"double..dot",
 		"wild*card>key",
-		"enc_bmFycmF0b3I6cm91bmQy", // literal matching encoded form of "narrator:round2"
-		"blob_abcd_0",              // literal matching blob chunk prefix
-		"sha_short",                // literal matching sha prefix
-		literalMatchingSha,         // literal matching hashed form of longPlain
-		literalLongSha,             // long literal matching sha prefix
-		longPlain,                  // 8,000-byte plain key
-		longSlash,                  // 8,000-byte slash key
-		longNonKV,                  // 8,000-byte non-KV-alphabet key
+		"enc_bmFycmF0b3I6cm91bmQy",
+		"blob_abcd_0",
+		"sha_short",
+		literalMatchingHex,
+		longPlain,
+		longSlash,
+		longNonKV,
+		hugeID,
 	}
 	seen := make(map[string]string, len(ids))
 	for _, id := range ids {
@@ -1282,37 +1355,139 @@ func TestDispatchKVKey_BijectiveAndSafeForAllTaskIDs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dispatchKVKey(%q): %v", clip(id, 40), err)
 		}
-		if len(kvKey) > maxDispatchKVKeyBytes {
-			t.Fatalf("dispatchKVKey(%q) length = %d, exceeds bound %d", clip(id, 40), len(kvKey), maxDispatchKVKeyBytes)
+		if !isLowerHex64(kvKey) {
+			t.Fatalf("dispatchKVKey(%q) = %q, want 64-char lowercase hex sha256", clip(id, 40), kvKey)
 		}
 		if prev, dup := seen[kvKey]; dup {
 			t.Fatalf("dispatchKVKey collision: %q and %q both mapped to %q", clip(prev, 40), clip(id, 40), kvKey)
 		}
 		seen[kvKey] = id
-		if kvKey == "" || kvKey[0] == '.' || kvKey[len(kvKey)-1] == '.' || strings.Contains(kvKey, "..") {
-			t.Fatalf("dispatchKVKey(%q) = %q violates NATS KV dot rules", clip(id, 40), kvKey)
+	}
+	if _, err := dispatchKVKey(""); err == nil {
+		t.Fatal("dispatchKVKey(\"\") succeeded, want error")
+	}
+	if got := sanitizeSubjectToken(hugeID); len(got) > maxSubjectTokenBytes {
+		t.Fatalf("sanitizeSubjectToken(hugeID) len = %d, exceeds %d", len(got), maxSubjectTokenBytes)
+	}
+	if got := boundedMsgIDToken(hugeID); len(got) > maxSubjectTokenBytes {
+		t.Fatalf("boundedMsgIDToken(hugeID) len = %d, exceeds %d", len(got), maxSubjectTokenBytes)
+	}
+	if got := boundedMsgIDToken("line1\r\nline2"); strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("boundedMsgIDToken allowed CR/LF: %q", got)
+	}
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestDispatchStore_ObjectStoreSpillBoundariesAndCrashOrdering(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("inline vs ObjectStore spill across 512 KiB boundary and unreferenced object on failed CAS", func(t *testing.T) {
+		dispatch := NewMemoryDispatchStore()
+		task := validCompanionTaskForDispatchTest(t, "boundary-inline")
+		digest, err := taskMessageDigest(task)
+		if err != nil {
+			t.Fatal(err)
 		}
-		for i := 0; i < len(kvKey); i++ {
-			c := kvKey[i]
-			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-				c == '-' || c == '/' || c == '_' || c == '=' || c == '.'
-			if !ok {
-				t.Fatalf("dispatchKVKey(%q) = %q contains illegal NATS KV char %q", clip(id, 40), kvKey, c)
-			}
+		digestHex := encodeDigest(digest)
+		spends := []pendingSpend{makeValidPendingSpendForTest(t, task.TaskID, task.TaskID, task.Role)}
+
+		// 1. Just below 512 KiB stays inline in KV with 0 ObjectStore objects.
+		smallArgs := `{"kind":"silent","pad":"` + strings.Repeat("a", 200*1024) + `"}`
+		smallRec := DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			OwnerID: "r1", State: DispatchStateResponded, Iteration: 1, Spends: spends,
+			Resp: &modelwire.ChatCompletionResponse{
+				ID: "small", Choices: []modelwire.Choice{{Index: 0, Message: &modelwire.Message{
+					Role: "assistant", ToolCalls: []modelwire.ToolCall{{
+						ID: "tc1", Type: "function", Function: modelwire.Function{Name: Companion().Tool.Name, Arguments: smallArgs},
+					}},
+				}}},
+			},
 		}
-	}
-	if got, _ := dispatchKVKey("companion-turn-1"); got != "companion-turn-1" {
-		t.Fatalf("plain KV-safe key changed: got %q, want companion-turn-1", got)
-	}
-	if got, _ := dispatchKVKey(longPlain); !strings.HasPrefix(got, hashedDispatchKeyPrefix) || len(got) != 68 {
-		t.Fatalf("longPlain key = %q (len=%d), want 68-byte sha_ digest", got, len(got))
-	}
-	if got, _ := dispatchKVKey(literalMatchingSha); !strings.HasPrefix(got, encodedDispatchKeyPrefix) {
-		t.Fatalf("literalMatchingSha key = %q, want enc_-prefixed disjoint key", got)
-	}
-	if got := sanitizeSubjectToken(longSlash); len(got) > maxDispatchKVKeyBytes {
-		t.Fatalf("sanitizeSubjectToken(longSlash) len = %d, exceeds %d", len(got), maxDispatchKVKeyBytes)
-	}
+		rev, err := dispatch.Create(ctx, task.TaskID, smallRec)
+		if err != nil {
+			t.Fatalf("Create inline record: %v", err)
+		}
+		if len(dispatch.memBlobs.objects) != 0 {
+			t.Fatalf("inline record wrote %d objects to ObjectStore, want 0", len(dispatch.memBlobs.objects))
+		}
+
+		// 2. Just above 512 KiB spills response to ObjectStore before KV CAS Update.
+		// Simulate crash between ObjectStore.Put and KV CAS Update (failUpdateOnce):
+		// ObjectStore gets the unreferenced object, KV stays at rev, proving no durable outcome alone.
+		bigArgs := `{"kind":"silent","pad":"` + strings.Repeat("b", 530*1024) + `"}`
+		bigRec := smallRec
+		bigRec.Resp = &modelwire.ChatCompletionResponse{
+			ID: "big", Choices: []modelwire.Choice{{Index: 0, Message: &modelwire.Message{
+				Role: "assistant", ToolCalls: []modelwire.ToolCall{{
+					ID: "tc2", Type: "function", Function: modelwire.Function{Name: Companion().Tool.Name, Arguments: bigArgs},
+				}},
+			}}},
+		}
+		dispatch.failUpdateOnce = true
+		if _, err := dispatch.Update(ctx, task.TaskID, bigRec, rev); err == nil {
+			t.Fatal("expected injected KV update failure after ObjectStore.Put")
+		}
+		if len(dispatch.memBlobs.objects) != 1 {
+			t.Fatalf("ObjectStore objects after pre-CAS crash = %d, want 1 unreferenced object", len(dispatch.memBlobs.objects))
+		}
+		loadedBefore, revBefore, err := dispatch.Get(ctx, task.TaskID)
+		if err != nil || revBefore != rev || loadedBefore.Resp.ID != "small" {
+			t.Fatalf("KV state mutated despite failed CAS: rev=%d/%d id=%q err=%v", revBefore, rev, loadedBefore.Resp.ID, err)
+		}
+
+		// Retry CAS Update succeeds and KV value holds a small RespRef header (< 512 KiB).
+		if _, err := dispatch.Update(ctx, task.TaskID, bigRec, rev); err != nil {
+			t.Fatalf("retry Update big record: %v", err)
+		}
+		rawKV, ok := dispatch.rawKV(task.TaskID)
+		if !ok || len(rawKV) > dispatchInlineMaxBytes {
+			t.Fatalf("spilled KV header size = %d (ok=%t), want <= %d", len(rawKV), ok, dispatchInlineMaxBytes)
+		}
+		loadedAfter, _, err := dispatch.Get(ctx, task.TaskID)
+		if err != nil || loadedAfter.Resp == nil || loadedAfter.Resp.Choices[0].Message.ToolCalls[0].ID != "tc2" {
+			t.Fatalf("loaded spilled record = %+v err=%v", loadedAfter, err)
+		}
+	})
+
+	t.Run("huge 280 KiB TaskID spills Reserved, Responded, and Completed metadata to ObjectStore", func(t *testing.T) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(companionToolSuccessJSON())
+		}))
+		defer srv.Close()
+
+		hugeTaskID := strings.Repeat("huge-task-id/", 22000) // ~286 KiB -> TaskID+LoopID > 512 KiB
+		task := validCompanionTaskForDispatchTest(t, "huge-meta")
+		task.TaskID = hugeTaskID
+		dispatch := NewMemoryDispatchStore()
+		pub := &recordingPublisher{failNext: map[string]int{}}
+		tool := &controllableTool{def: Companion().Tool, failNext: 1}
+
+		// Runner 1: spills Reserved & Responded metadata to ObjectStore, fails tool once before Completed.
+		r1, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+		if err := r1.ExecuteTask(ctx, task); err == nil {
+			t.Fatal("expected transient tool error on runner 1")
+		}
+		rawKV, ok := dispatch.rawKV(hugeTaskID)
+		if !ok || len(rawKV) > 512 {
+			t.Fatalf("spilled metadata KV pointer size = %d (ok=%t), want tiny pointer <= 512 bytes", len(rawKV), ok)
+		}
+		// Runner 2: replays from ObjectStore without a second POST and spills Completed metadata cleanly.
+		r2, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+		if err := r2.ExecuteTask(ctx, task); err != nil {
+			t.Fatalf("runner 2 replay on huge TaskID: %v", err)
+		}
+		if posts.Load() != 1 || tool.callCount() != 2 || len(pub.byPrefix(SpendSubjectPrefix)) != 2 {
+			t.Fatalf("posts=%d tools=%d spends=%d", posts.Load(), tool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
+		}
+		rec, _, err := dispatch.Get(ctx, hugeTaskID)
+		if err != nil || rec.State != DispatchStateCompleted || rec.TaskID != hugeTaskID {
+			t.Fatalf("final huge record state=%s taskIDMatch=%t err=%v", rec.State, rec.TaskID == hugeTaskID, err)
+		}
+	})
 }
 
 // spec: companion-support / Companion initiative is capped and idempotent

@@ -115,6 +115,12 @@ func (b *ObjectBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	return b.store.Get(ctx, key)
 }
 
+// Open streams one object from the underlying ObjectStore without buffering the
+// whole payload up front. Missing objects report storage.ErrObjectNotFound.
+func (b *ObjectBackend) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	return b.store.Open(ctx, key)
+}
+
 // List exposes the existing integration diagnostic surface without making it
 // part of the production Backend contract.
 func (b *ObjectBackend) List(ctx context.Context, prefix string) ([]string, error) {

@@ -360,27 +360,35 @@ func TestIntegration_RevisionFencedCompanionHintResetAndWatermarkPersistence(t *
 	}
 }
 
-type interruptingMutationClient struct {
-	inner           graphio.MutationClient
-	interruptSource string
-	interrupted     atomic.Bool
+type countingMutationClient struct {
+	inner             graphio.MutationClient
+	hintReconciles    atomic.Int32
+	dropNextHintReply atomic.Bool
 }
 
-func (c *interruptingMutationClient) Create(ctx context.Context, mut projection.CreateMutation) (projection.MutationReceipt, error) {
+func (c *countingMutationClient) Create(ctx context.Context, mut projection.CreateMutation) (projection.MutationReceipt, error) {
 	return c.inner.Create(ctx, mut)
 }
 
-func (c *interruptingMutationClient) Reconcile(ctx context.Context, mut projection.ReconcileMutation) (projection.MutationReceipt, error) {
+func (c *countingMutationClient) Reconcile(ctx context.Context, mut projection.ReconcileMutation) (projection.MutationReceipt, error) {
 	if mut.Contract == projectioncontract.CompanionBondHint.Contract &&
-		mut.Group == projectioncontract.CompanionBondHint.Group &&
-		mut.Metadata.Source == c.interruptSource &&
-		c.interrupted.CompareAndSwap(false, true) {
-		return projection.MutationReceipt{}, errors.New("simulated crash between source-partitioned reconcile RPCs")
+		mut.Group == projectioncontract.CompanionBondHint.Group {
+		c.hintReconciles.Add(1)
+		receipt, err := c.inner.Reconcile(ctx, mut)
+		if err == nil && c.dropNextHintReply.CompareAndSwap(true, false) {
+			return projection.MutationReceipt{}, &projection.MutationError{
+				Operation: projection.MutationOperationReconcile,
+				Kind:      projection.MutationCommitUnknown,
+				Commit:    projection.CommitUnknown,
+				Err:       errors.New("simulated lost reply after real SemEngine hint reconcile"),
+			}
+		}
+		return receipt, err
 	}
 	return c.inner.Reconcile(ctx, mut)
 }
 
-func (c *interruptingMutationClient) ReadAuthoritative(ctx context.Context, entityID string) (*graph.ExactEntity, error) {
+func (c *countingMutationClient) ReadAuthoritative(ctx context.Context, entityID string) (*graph.ExactEntity, error) {
 	return c.inner.ReadAuthoritative(ctx, entityID)
 }
 
@@ -396,29 +404,32 @@ func countPredicateTriples(state *graph.EntityState, pred vocabulary.Predicate) 
 }
 
 // spec: companion-support / Hint ladder is deterministic and bounded
-func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAndSiblingOps(t *testing.T) {
+func TestIntegration_SingleSourceHintReconciliationAndBaseWorldCompatibility(t *testing.T) {
 	ctx := t.Context()
 	harness := testinfra.Require(t)
 	harness.RequireIndex(t)
 
-	newInterruptingStore := func(t *testing.T) (*graphio.Store, *interruptingMutationClient) {
+	newCountingStore := func(t *testing.T) (*graphio.Store, *countingMutationClient, graphio.MutationClient) {
 		t.Helper()
+		if err := vocabulary.RegisterPredicates(); err != nil {
+			t.Fatalf("RegisterPredicates: %v", err)
+		}
 		baseMut, err := projection.NewMutationClient(projection.MutationClientConfig{
 			NATS: harness.Client, Contracts: projectioncontract.Contracts(), Timeout: graphio.DefaultTimeout,
 		})
 		if err != nil {
 			t.Fatalf("NewMutationClient: %v", err)
 		}
-		wrapper := &interruptingMutationClient{inner: baseMut, interruptSource: payload.WorldImportSource}
+		wrapper := &countingMutationClient{inner: baseMut}
 		store, err := graphio.NewStoreWithMutationClient(harness.Client, wrapper)
 		if err != nil {
 			t.Fatalf("NewStoreWithMutationClient: %v", err)
 		}
-		return store, wrapper
+		return store, wrapper, baseMut
 	}
 
-	t.Run("first knowledge reset interrupted between source writes recovers on replay through granter receipt", func(t *testing.T) {
-		namespace := fmt.Sprintf("hintcrash%d", time.Now().UnixNano())
+	t.Run("fresh Bellweather import projects companion-hint-ladder at birth and executes every transition in one RPC", func(t *testing.T) {
+		namespace := fmt.Sprintf("hintsingle%d", time.Now().UnixNano())
 		fsys, err := fixtures.BellweatherMaze()
 		if err != nil {
 			t.Fatal(err)
@@ -467,11 +478,9 @@ func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAn
 				caseID = e.ID
 			}
 		}
-		normalGraph, err := graphio.NewStore(harness.Client)
-		if err != nil {
-			t.Fatal(err)
-		}
-		gate, err := campaign.NewGate(normalGraph, campaign.Identity{
+
+		countingGraph, counter, _ := newCountingStore(t)
+		gate, err := campaign.NewGate(countingGraph, campaign.Identity{
 			Org: "c360", Platform: "dep1", WorldNS: namespace, Template: pkg.Manifest.ID,
 		})
 		if err != nil {
@@ -480,19 +489,71 @@ func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAn
 		if _, err := gate.Claim(ctx, campaign.Experience{PersonaPack: "voices", MechanicsPack: "core-rules"}); err != nil {
 			t.Fatalf("Claim: %v", err)
 		}
-		normalAuthority, err := companion.NewAuthority(normalGraph)
+		authority, err := companion.NewAuthority(countingGraph)
 		if err != nil {
 			t.Fatal(err)
 		}
-		awaitBondAuthority(t, normalAuthority, companionPlanIDs{
-			player: playerID, companion: companionID, bond: bondID, scene: sceneID,
-		})
-		artifacts := liveArtifacts(t, harness, namespace)
-		accepted := acceptCompanionAction(t, normalGraph, artifacts, namespace, pkg.Manifest.ID, companionPlanIDs{
+		awaitBondAuthority(t, authority, companionPlanIDs{
 			player: playerID, companion: companionID, bond: bondID, scene: sceneID,
 		})
 
-		// Attach Bellweather case lifecycle at discovery phase so evidence-mud is eligible.
+		// Direct graph read verifies birth hint-level uses companion-hint-ladder while other facts keep world-import.
+		birthState, birthRev, err := countingGraph.GetEntityExact(ctx, bondID)
+		if err != nil {
+			t.Fatalf("GetEntityExact birth bond: %v", err)
+		}
+		totalLevels, bySource := countPredicateTriples(birthState, vocabulary.CompanionBondHintLevel)
+		if totalLevels != 1 || bySource[payload.CompanionHintLadderSource] != 1 {
+			t.Fatalf("birth hint-level = total:%d bySource:%v, want 1 companion-hint-ladder", totalLevels, bySource)
+		}
+		if _, playerBySrc := countPredicateTriples(birthState, vocabulary.CompanionBondPlayer); playerBySrc[payload.WorldImportSource] != 1 {
+			t.Fatalf("birth bond player source = %v, want world-import", playerBySrc)
+		}
+
+		// ValidateBond (valid and wrong caller) is strictly read-only (0 RPCs).
+		if _, err := authority.ValidateBond(ctx, bondID, "c360.dep1."+namespace+".world.player.wrong", companionID); !errors.Is(err, companion.ErrBondIntegrity) {
+			t.Fatalf("ValidateBond(wrong player) = %v, want ErrBondIntegrity", err)
+		}
+		if _, revAfterRead, err := countingGraph.GetEntityExact(ctx, bondID); err != nil || revAfterRead != birthRev || counter.hintReconciles.Load() != 0 {
+			t.Fatalf("ValidateBond mutated graph: rev=%d/%d rpcs=%d err=%v", revAfterRead, birthRev, counter.hintReconciles.Load(), err)
+		}
+
+		// Climb nudge -> connect -> next-step -> next-step (ceiling), injecting a lost reply
+		// (MutationCommitUnknown) on the second advance to verify recovery with exactly 1 RPC per step.
+		for i, want := range []vocabulary.HintLevel{vocabulary.HintLevelNudge, vocabulary.HintLevelConnect} {
+			before := counter.hintReconciles.Load()
+			if i == 1 {
+				counter.dropNextHintReply.Store(true)
+			}
+			if err := authority.WithBondTransaction(ctx, bondID, playerID, companionID, func(tx *companion.LadderTransaction) error {
+				if tx.Bond().HintLevel != want {
+					t.Fatalf("level = %s, want %s", tx.Bond().HintLevel, want)
+				}
+				_, advErr := tx.AdvanceHint(ctx, want)
+				return advErr
+			}); err != nil {
+				t.Fatalf("AdvanceHint(%s): %v", want, err)
+			}
+			if got := counter.hintReconciles.Load() - before; got != 1 {
+				t.Fatalf("AdvanceHint(%s) issued %d hint RPCs, want 1", want, got)
+			}
+		}
+		beforeCeiling := counter.hintReconciles.Load()
+		if err := authority.WithBondTransaction(ctx, bondID, playerID, companionID, func(tx *companion.LadderTransaction) error {
+			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNextStep)
+			return advErr
+		}); err != nil {
+			t.Fatalf("AdvanceHint(next-step ceiling): %v", err)
+		}
+		if counter.hintReconciles.Load() != beforeCeiling {
+			t.Fatalf("ceiling AdvanceHint issued %d RPCs, want 0", counter.hintReconciles.Load()-beforeCeiling)
+		}
+
+		// Run real knowledge.Granter to reset from next-step -> nudge + grant watermark in 1 RPC and publish turn.knowledge.ref.
+		artifacts := liveArtifacts(t, harness, namespace)
+		accepted := acceptCompanionAction(t, countingGraph, artifacts, namespace, pkg.Manifest.ID, companionPlanIDs{
+			player: playerID, companion: companionID, bond: bondID, scene: sceneID,
+		})
 		lcManager := lifecycle.NewManager(harness.Client, nil)
 		if err := lcManager.Register(caseflow.Workflow()); err != nil {
 			t.Fatalf("register caseflow workflow: %v", err)
@@ -504,17 +565,9 @@ func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAn
 			string(vocabulary.CasePhaseDiscovery), lifecycle.TransitionSourceComponent, "test setup"); err != nil {
 			t.Fatalf("transition case to discovery: %v", err)
 		}
-
-		// Store a real case decision artifact + turn ref so knowledge.Loader produces
-		// a complete authoritative Preflight from real graph state.
 		decision := &payload.CaseDecision{
-			TurnID:     accepted.TurnID,
-			ActionID:   "companion-act",
-			CaseID:     caseID,
-			ActorID:    actorID,
-			Kind:       payload.CaseDecisionObserve,
-			TargetRefs: []string{sceneID, locationID},
-			RevealRefs: []string{evidenceID},
+			TurnID: accepted.TurnID, ActionID: "companion-act", CaseID: caseID, ActorID: actorID,
+			Kind: payload.CaseDecisionObserve, TargetRefs: []string{sceneID, locationID}, RevealRefs: []string{evidenceID},
 		}
 		decision.DecisionID = payload.CaseDecisionID(decision.TurnID, decision.ActionID, decision.CaseID, decision.ActorID)
 		decRef, err := artifacts.PutCaseDecisionRecord(ctx, accepted.TurnEntityID, &payload.CaseDecisionRecord{
@@ -524,13 +577,13 @@ func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAn
 		if err != nil {
 			t.Fatalf("PutCaseDecisionRecord: %v", err)
 		}
-		if _, err := normalGraph.Reconcile(ctx, projectioncontract.TurnCaseDecision, accepted.TurnEntityID, []message.Triple{{
+		if _, err := countingGraph.Reconcile(ctx, projectioncontract.TurnCaseDecision, accepted.TurnEntityID, []message.Triple{{
 			Subject: accepted.TurnEntityID, Predicate: vocabulary.TurnCaseDecisionRef.String(),
 			Object: decRef.String(), Source: "test-casekeeper", Timestamp: time.Now().UTC(), Confidence: 1,
 		}}); err != nil {
 			t.Fatalf("Reconcile TurnCaseDecision: %v", err)
 		}
-		loader, err := knowledge.NewLoader(normalGraph, artifacts, caseID)
+		loader, err := knowledge.NewLoader(countingGraph, artifacts, caseID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -538,250 +591,161 @@ func TestIntegration_InterruptedWorldImportHintTransitionRecoversAcrossGranterAn
 		if err != nil || !loaded.Applicable {
 			t.Fatalf("Loader.Load = (%+v, %v), want applicable preflight", loaded, err)
 		}
-		preflight := loaded.Preflight
-
-		// Interrupt right after companion-hint-ladder commits, before world-import retires.
-		crashingGraph, wrapper := newInterruptingStore(t)
-		crashingAuthority, err := companion.NewAuthority(crashingGraph)
+		granter, err := knowledge.NewGranter(countingGraph, artifacts, knowledge.WithCompanionHintResetter(authority))
 		if err != nil {
 			t.Fatal(err)
 		}
-		crashingGranter, err := knowledge.NewGranter(crashingGraph, artifacts, knowledge.WithCompanionHintResetter(crashingAuthority))
-		if err != nil {
-			t.Fatal(err)
+		beforeGrant := counter.hintReconciles.Load()
+		if _, err := granter.GrantWithWitnesses(ctx, accepted.TurnEntityID, loaded.Preflight, authority, authority); err != nil {
+			t.Fatalf("GrantWithWitnesses: %v", err)
 		}
-		if _, err := crashingGranter.GrantWithWitnesses(ctx, accepted.TurnEntityID, preflight, normalAuthority, normalAuthority); err == nil {
-			t.Fatal("expected simulated crash between source-partitioned writes on first reset")
+		if got := counter.hintReconciles.Load() - beforeGrant; got != 1 {
+			t.Fatalf("knowledge grant reset issued %d hint RPCs, want 1", got)
 		}
-		if !wrapper.interrupted.Load() {
-			t.Fatal("interrupt hook did not fire on world-import retirement")
-		}
-
-		// Confirm real ENTITY_STATES carries BOTH world-import and companion-hint-ladder hint-levels
-		// plus the committed grant watermark, and turn.knowledge.ref was NOT published yet.
-		midState, midRev, err := normalGraph.GetEntityExact(ctx, bondID)
-		if err != nil {
-			t.Fatalf("GetEntityExact mid-crash: %v", err)
-		}
-		totalLevels, bySource := countPredicateTriples(midState, vocabulary.CompanionBondHintLevel)
-		if totalLevels != 2 || bySource[payload.WorldImportSource] != 1 || bySource["companion-hint-ladder"] != 1 {
-			t.Fatalf("mid-crash hint-level triples = total:%d bySource:%v, want 2 (world-import:1 + companion-hint-ladder:1)", totalLevels, bySource)
-		}
-		wmCount, _ := countPredicateTriples(midState, vocabulary.CompanionBondHintResetRevision)
-		if wmCount != 1 {
-			t.Fatalf("mid-crash watermark count = %d, want 1", wmCount)
-		}
-		// Ordinary ValidateBond on the interrupted reset must be strictly read-only
-		// (returns the post-retirement logical view, leaves KV revision unchanged) and
-		// wrong-caller checks must fail without mutating the graph.
-		readOnlyBond, err := normalAuthority.ValidateBond(ctx, bondID, playerID, companionID)
-		if err != nil || readOnlyBond.HintLevel != vocabulary.HintLevelNudge || readOnlyBond.HintResetRevision == 0 || readOnlyBond.Revision != midRev {
-			t.Fatalf("read-only ValidateBond mid-crash = %+v err=%v, want nudge + watermark at rev %d", readOnlyBond, err, midRev)
-		}
-		if _, err := normalAuthority.ValidateBond(ctx, bondID, "c360.dep1."+namespace+".world.player.wrong", companionID); !errors.Is(err, companion.ErrBondIntegrity) {
-			t.Fatalf("ValidateBond(wrong player) mid-crash = %v, want ErrBondIntegrity", err)
-		}
-		afterReadState, afterReadRev, err := normalGraph.GetEntityExact(ctx, bondID)
-		if err != nil || afterReadRev != midRev {
-			t.Fatalf("ValidateBond mutated authoritative revision: got %d want %d (err=%v)", afterReadRev, midRev, err)
-		}
-		if totalAfterRead, _ := countPredicateTriples(afterReadState, vocabulary.CompanionBondHintLevel); totalAfterRead != 2 {
-			t.Fatalf("ValidateBond mutated hint-level triples: got %d want 2", totalAfterRead)
-		}
-		turnMid, err := normalGraph.GetEntity(ctx, accepted.TurnEntityID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if refs := testinfra.ObjectsFor(turnMid, vocabulary.TurnKnowledgeRef.String()); len(refs) != 0 {
-			t.Fatalf("turn.knowledge.ref published before reset finished: %v", refs)
-		}
-
-		// Replay the turn through the ordinary granter + authority: must retire world-import,
-		// preserve the original grant watermark without a second reset, and write turn.knowledge.ref.
-		normalGranter, err := knowledge.NewGranter(normalGraph, artifacts, knowledge.WithCompanionHintResetter(normalAuthority))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := normalGranter.GrantWithWitnesses(ctx, accepted.TurnEntityID, preflight, normalAuthority, normalAuthority); err != nil {
-			t.Fatalf("replay GrantWithWitnesses after interrupted first reset: %v", err)
-		}
-		turnFinal, err := normalGraph.GetEntity(ctx, accepted.TurnEntityID)
+		turnFinal, err := countingGraph.GetEntity(ctx, accepted.TurnEntityID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if refs := testinfra.ObjectsFor(turnFinal, vocabulary.TurnKnowledgeRef.String()); len(refs) != 1 {
 			t.Fatalf("turn.knowledge.ref count = %d, want 1", len(refs))
 		}
-		finalState, _, err := normalGraph.GetEntityExact(ctx, bondID)
+		afterGrant, _, err := countingGraph.GetEntityExact(ctx, bondID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		totalLevels, bySource = countPredicateTriples(finalState, vocabulary.CompanionBondHintLevel)
-		if totalLevels != 1 || bySource["companion-hint-ladder"] != 1 || bySource[payload.WorldImportSource] != 0 {
-			t.Fatalf("final hint-level triples = total:%d bySource:%v, want 1 companion-hint-ladder only", totalLevels, bySource)
+		if total, src := countPredicateTriples(afterGrant, vocabulary.CompanionBondHintLevel); total != 1 || src[payload.CompanionHintLadderSource] != 1 {
+			t.Fatalf("post-grant hint-level = total:%d bySource:%v, want 1 companion-hint-ladder", total, src)
 		}
-		bond, err := normalAuthority.ValidateBond(ctx, bondID, playerID, companionID)
-		if err != nil || bond.HintLevel != vocabulary.HintLevelNudge || bond.HintResetRevision == 0 {
-			t.Fatalf("final bond = %+v err=%v, want nudge + nonzero original grant watermark", bond, err)
-		}
-		origWatermark := bond.HintResetRevision
-		// Climb nudge -> connect and replay the same grant revision: must be a no-op (no second reset).
-		if err := normalAuthority.WithBondTransaction(ctx, bondID, playerID, companionID, func(tx *companion.LadderTransaction) error {
-			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
-			return advErr
-		}); err != nil {
-			t.Fatalf("AdvanceHint after recovery: %v", err)
-		}
-		resetAgain, err := normalAuthority.ResetHintForKnowledge(ctx, companionID, origWatermark)
-		if err != nil || resetAgain {
-			t.Fatalf("ResetHintForKnowledge(%d) = (%t, %v), want (false, nil)", origWatermark, resetAgain, err)
+		if total, src := countPredicateTriples(afterGrant, vocabulary.CompanionBondHintResetRevision); total != 1 || src[payload.CompanionHintLadderSource] != 1 {
+			t.Fatalf("post-grant watermark = total:%d bySource:%v, want 1 companion-hint-ladder", total, src)
 		}
 	})
 
-	t.Run("interrupted first AdvanceHint and explicit ResetHint recover while unrelated duplicate fails", func(t *testing.T) {
+	t.Run("already-materialized world-import singletons retain world-import in 1 RPC and reject mixed sources", func(t *testing.T) {
 		live := prepareLiveCompanion(t)
-		crashingGraph, wrapper := newInterruptingStore(t)
-		crashingAuthority, err := companion.NewAuthority(crashingGraph)
+		countingGraph, counter, baseMut := newCountingStore(t)
+		authority, err := companion.NewAuthority(countingGraph)
 		if err != nil {
 			t.Fatal(err)
-		}
-		// Interrupt first AdvanceHint (nudge -> connect) on untouched imported bond.
-		err = crashingAuthority.WithBondTransaction(ctx, live.ids.bond, live.ids.player, live.ids.companion,
-			func(tx *companion.LadderTransaction) error {
-				_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
-				return advErr
-			})
-		if err == nil || !wrapper.interrupted.Load() {
-			t.Fatalf("expected interrupted first AdvanceHint, err=%v interrupted=%t", err, wrapper.interrupted.Load())
-		}
-		midState, _, err := live.graph.GetEntityExact(ctx, live.ids.bond)
-		if err != nil {
-			t.Fatal(err)
-		}
-		totalLevels, bySource := countPredicateTriples(midState, vocabulary.CompanionBondHintLevel)
-		if totalLevels != 2 || bySource[payload.WorldImportSource] != 1 || bySource["companion-hint-ladder"] != 1 {
-			t.Fatalf("mid-advance triples = total:%d bySource:%v, want 2", totalLevels, bySource)
-		}
-		// Ordinary authority recovers connect (different from nudge seed) and advances cleanly to next-step.
-		err = live.authority.WithBondTransaction(ctx, live.ids.bond, live.ids.player, live.ids.companion,
-			func(tx *companion.LadderTransaction) error {
-				if tx.Bond().HintLevel != vocabulary.HintLevelConnect {
-					t.Fatalf("recovered level = %s, want connect", tx.Bond().HintLevel)
-				}
-				_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelConnect)
-				return advErr
-			})
-		if err != nil {
-			t.Fatalf("AdvanceHint after interrupted first advance: %v", err)
-		}
-		bond, err := live.authority.ValidateBond(ctx, live.ids.bond, live.ids.player, live.ids.companion)
-		if err != nil || bond.HintLevel != vocabulary.HintLevelNextStep {
-			t.Fatalf("bond after sibling advance recovery = %+v err=%v, want next-step", bond, err)
 		}
 
-		// Sibling explicit ResetHint recovery on a second untouched imported bond.
-		liveReset := prepareLiveCompanion(t)
-		crashingGraph2, wrapper2 := newInterruptingStore(t)
-		crashingAuthority2, err := companion.NewAuthority(crashingGraph2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = crashingAuthority2.WithBondTransaction(ctx, liveReset.ids.bond, liveReset.ids.player, liveReset.ids.companion,
-			func(tx *companion.LadderTransaction) error {
-				_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
-				return advErr
-			})
-		if !wrapper2.interrupted.Load() {
-			t.Fatal("expected second bond first advance to interrupt")
-		}
-		resetBond, err := liveReset.authority.ResetHint(ctx, liveReset.ids.bond)
-		if err != nil || resetBond.HintLevel != vocabulary.HintLevelNudge {
-			t.Fatalf("explicit ResetHint recovery = %+v err=%v, want nudge", resetBond, err)
-		}
-		afterReset, _, err := liveReset.graph.GetEntityExact(ctx, liveReset.ids.bond)
-		if err != nil {
-			t.Fatal(err)
-		}
-		totalLevels, bySource = countPredicateTriples(afterReset, vocabulary.CompanionBondHintLevel)
-		if totalLevels != 1 || bySource["companion-hint-ladder"] != 1 {
-			t.Fatalf("after explicit ResetHint triples = total:%d bySource:%v, want 1 companion-hint-ladder", totalLevels, bySource)
-		}
-
-		// Unrelated duplicate triple from an unexpected third source must still fail validation.
-		baseMut, err := projection.NewMutationClient(projection.MutationClientConfig{
-			NATS: harness.Client, Contracts: projectioncontract.Contracts(), Timeout: graphio.DefaultTimeout,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, curRev, err := liveReset.graph.GetEntityExact(ctx, liveReset.ids.bond)
+		// Simulate an already-materialized base world whose bond's hint-level was imported under world-import.
+		// Retire companion-hint-ladder and write the legacy world-import template-context singleton.
+		_, rev, err := countingGraph.GetEntityExact(ctx, live.ids.bond)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := baseMut.Reconcile(ctx, projection.ReconcileMutation{
-			Contract: projectioncontract.CompanionBondHint.Contract,
-			Group:    projectioncontract.CompanionBondHint.Group,
-			EntityID: liveReset.ids.bond, ExpectedRevision: curRev,
+			Contract: projectioncontract.CompanionBondHint.Contract, Group: projectioncontract.CompanionBondHint.Group,
+			EntityID: live.ids.bond, ExpectedRevision: rev, Desired: nil,
+			Metadata: projection.MutationMetadata{Source: payload.CompanionHintLadderSource},
+		}); err != nil {
+			t.Fatalf("clear companion-hint-ladder for legacy fixture: %v", err)
+		}
+		_, rev, err = countingGraph.GetEntityExact(ctx, live.ids.bond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := baseMut.Reconcile(ctx, projection.ReconcileMutation{
+			Contract: projectioncontract.CompanionBondHint.Contract, Group: projectioncontract.CompanionBondHint.Group,
+			EntityID: live.ids.bond, ExpectedRevision: rev,
 			Desired: []message.Triple{{
-				Subject: liveReset.ids.bond, Predicate: vocabulary.CompanionBondHintLevel.String(),
-				Object: string(vocabulary.HintLevelConnect), Source: "rogue-source",
-				Timestamp: time.Now().UTC(), Confidence: 1, Context: liveReset.ids.bond,
+				Subject: live.ids.bond, Predicate: vocabulary.CompanionBondHintLevel.String(),
+				Object: string(vocabulary.HintLevelNudge), Source: payload.WorldImportSource,
+				Timestamp: time.Now().UTC(), Confidence: 1, Context: "starter@0.1.0",
 			}},
-			Metadata: projection.MutationMetadata{Source: "rogue-source"},
+			Metadata: projection.MutationMetadata{Source: payload.WorldImportSource},
 		}); err != nil {
-			t.Fatalf("inject rogue-source duplicate: %v", err)
-		}
-		if _, err := liveReset.authority.ValidateBond(ctx, liveReset.ids.bond, liveReset.ids.player, liveReset.ids.companion); !errors.Is(err, companion.ErrBondIntegrity) {
-			t.Fatalf("ValidateBond with rogue-source duplicate = %v, want ErrBondIntegrity", err)
+			t.Fatalf("seed legacy world-import singleton: %v", err)
 		}
 
-		// Impossible combination on an untouched imported bond (next-step + watermark 101
-		// alongside world-import nudge) must fail ValidateBond and mutating operations with
-		// ErrBondIntegrity and leave authoritative revision and world-import seed unchanged.
-		liveImpossible := prepareLiveCompanion(t)
-		_, impStartRev, err := liveImpossible.graph.GetEntityExact(ctx, liveImpossible.ids.bond)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := baseMut.Reconcile(ctx, projection.ReconcileMutation{
-			Contract: projectioncontract.CompanionBondHint.Contract,
-			Group:    projectioncontract.CompanionBondHint.Group,
-			EntityID: liveImpossible.ids.bond, ExpectedRevision: impStartRev,
-			Desired: []message.Triple{
-				{
-					Subject: liveImpossible.ids.bond, Predicate: vocabulary.CompanionBondHintLevel.String(),
-					Object: string(vocabulary.HintLevelNextStep), Source: "companion-hint-ladder",
-					Timestamp: time.Now().UTC(), Confidence: 1, Context: liveImpossible.ids.bond,
-				},
-				{
-					Subject: liveImpossible.ids.bond, Predicate: vocabulary.CompanionBondHintResetRevision.String(),
-					Object: "101", Source: "companion-hint-ladder",
-					Timestamp: time.Now().UTC(), Confidence: 1, Context: liveImpossible.ids.bond,
-				},
-			},
-			Metadata: projection.MutationMetadata{Source: "companion-hint-ladder"},
+		// 1. Untouched world-import template-context singleton advances in 1 RPC and retains world-import.
+		counter.hintReconciles.Store(0)
+		if err := authority.WithBondTransaction(ctx, live.ids.bond, live.ids.player, live.ids.companion, func(tx *companion.LadderTransaction) error {
+			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
 		}); err != nil {
-			t.Fatalf("inject impossible next-step+101 alongside world-import: %v", err)
+			t.Fatalf("legacy AdvanceHint(nudge): %v", err)
 		}
-		_, impInjectedRev, err := liveImpossible.graph.GetEntityExact(ctx, liveImpossible.ids.bond)
+		if counter.hintReconciles.Load() != 1 {
+			t.Fatalf("legacy AdvanceHint issued %d RPCs, want 1", counter.hintReconciles.Load())
+		}
+		afterLegacyAdv, _, err := countingGraph.GetEntityExact(ctx, live.ids.bond)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := liveImpossible.authority.ValidateBond(ctx, liveImpossible.ids.bond, liveImpossible.ids.player, liveImpossible.ids.companion); !errors.Is(err, companion.ErrBondIntegrity) {
-			t.Fatalf("ValidateBond(impossible next-step+101) = %v, want ErrBondIntegrity", err)
+		if total, src := countPredicateTriples(afterLegacyAdv, vocabulary.CompanionBondHintLevel); total != 1 || src[payload.WorldImportSource] != 1 {
+			t.Fatalf("legacy bond after advance = total:%d bySource:%v, want 1 world-import", total, src)
 		}
-		if _, err := liveImpossible.authority.ResetHintForKnowledge(ctx, liveImpossible.ids.companion, 101); !errors.Is(err, companion.ErrBondIntegrity) {
-			t.Fatalf("ResetHintForKnowledge(impossible next-step+101) = %v, want ErrBondIntegrity", err)
+
+		// 2. Runtime world-import bond-context singleton resets via ResetHintForKnowledge in 1 RPC,
+		// retains world-import on both level and watermark, and preserves watermark across AdvanceHint + ResetHint.
+		counter.hintReconciles.Store(0)
+		if reset, err := authority.ResetHintForKnowledge(ctx, live.ids.companion, 77); err != nil || !reset {
+			t.Fatalf("legacy ResetHintForKnowledge(77) = (%t, %v), want (true, nil)", reset, err)
 		}
-		if _, err := liveImpossible.authority.ResetHint(ctx, liveImpossible.ids.bond); !errors.Is(err, companion.ErrBondIntegrity) {
-			t.Fatalf("ResetHint(impossible next-step+101) = %v, want ErrBondIntegrity", err)
+		if counter.hintReconciles.Load() != 1 {
+			t.Fatalf("legacy ResetHintForKnowledge issued %d RPCs, want 1", counter.hintReconciles.Load())
 		}
-		impAfterState, impAfterRev, err := liveImpossible.graph.GetEntityExact(ctx, liveImpossible.ids.bond)
-		if err != nil || impAfterRev != impInjectedRev {
-			t.Fatalf("impossible combination mutated revision: got %d want %d (err=%v)", impAfterRev, impInjectedRev, err)
+		counter.hintReconciles.Store(0)
+		if err := authority.WithBondTransaction(ctx, live.ids.bond, live.ids.player, live.ids.companion, func(tx *companion.LadderTransaction) error {
+			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		}); err != nil {
+			t.Fatalf("legacy second AdvanceHint: %v", err)
 		}
-		if totalImp, bySrcImp := countPredicateTriples(impAfterState, vocabulary.CompanionBondHintLevel); totalImp != 2 || bySrcImp[payload.WorldImportSource] != 1 {
-			t.Fatalf("impossible combination retired world-import seed: total=%d bySource=%v", totalImp, bySrcImp)
+		if counter.hintReconciles.Load() != 1 {
+			t.Fatalf("legacy second AdvanceHint issued %d RPCs, want 1", counter.hintReconciles.Load())
+		}
+		counter.hintReconciles.Store(0)
+		if bond, err := authority.ResetHint(ctx, live.ids.bond); err != nil || bond.HintLevel != vocabulary.HintLevelNudge || bond.HintResetRevision != 77 {
+			t.Fatalf("legacy ResetHint = %+v err=%v, want nudge + watermark 77", bond, err)
+		}
+		if counter.hintReconciles.Load() != 1 {
+			t.Fatalf("legacy ResetHint issued %d RPCs, want 1", counter.hintReconciles.Load())
+		}
+		afterLegacyReset, curRev, err := countingGraph.GetEntityExact(ctx, live.ids.bond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total, src := countPredicateTriples(afterLegacyReset, vocabulary.CompanionBondHintLevel); total != 1 || src[payload.WorldImportSource] != 1 {
+			t.Fatalf("legacy bond level = total:%d bySource:%v, want 1 world-import", total, src)
+		}
+		if total, src := countPredicateTriples(afterLegacyReset, vocabulary.CompanionBondHintResetRevision); total != 1 || src[payload.WorldImportSource] != 1 {
+			t.Fatalf("legacy bond watermark = total:%d bySource:%v, want 1 world-import", total, src)
+		}
+
+		// 3. Injecting a second hint-level under companion-hint-ladder (mixed sources) must fail
+		// ValidateBond and all mutating operations with ErrBondIntegrity and zero writes.
+		if _, err := baseMut.Reconcile(ctx, projection.ReconcileMutation{
+			Contract: projectioncontract.CompanionBondHint.Contract, Group: projectioncontract.CompanionBondHint.Group,
+			EntityID: live.ids.bond, ExpectedRevision: curRev,
+			Desired: []message.Triple{{
+				Subject: live.ids.bond, Predicate: vocabulary.CompanionBondHintLevel.String(),
+				Object: string(vocabulary.HintLevelConnect), Source: payload.CompanionHintLadderSource,
+				Timestamp: time.Now().UTC(), Confidence: 1, Context: live.ids.bond,
+			}},
+			Metadata: projection.MutationMetadata{Source: payload.CompanionHintLadderSource},
+		}); err != nil {
+			t.Fatalf("inject mixed-source duplicate: %v", err)
+		}
+		_, mixedRev, err := countingGraph.GetEntityExact(ctx, live.ids.bond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counter.hintReconciles.Store(0)
+		if _, err := authority.ValidateBond(ctx, live.ids.bond, live.ids.player, live.ids.companion); !errors.Is(err, companion.ErrBondIntegrity) {
+			t.Fatalf("ValidateBond(mixed sources) = %v, want ErrBondIntegrity", err)
+		}
+		if _, err := authority.ResetHintForKnowledge(ctx, live.ids.companion, 200); !errors.Is(err, companion.ErrBondIntegrity) {
+			t.Fatalf("ResetHintForKnowledge(mixed sources) = %v, want ErrBondIntegrity", err)
+		}
+		if _, err := authority.ResetHint(ctx, live.ids.bond); !errors.Is(err, companion.ErrBondIntegrity) {
+			t.Fatalf("ResetHint(mixed sources) = %v, want ErrBondIntegrity", err)
+		}
+		_, afterMixedRev, err := countingGraph.GetEntityExact(ctx, live.ids.bond)
+		if err != nil || afterMixedRev != mixedRev || counter.hintReconciles.Load() != 0 {
+			t.Fatalf("mixed-source rejection mutated graph: rev=%d/%d rpcs=%d err=%v", afterMixedRev, mixedRev, counter.hintReconciles.Load(), err)
 		}
 	})
 }

@@ -1191,7 +1191,16 @@ func markUsageInvalid(event *payload.ModelCallEvent, msg string) {
 func newSpendMsgID(loopID string, iteration, attempt int) string {
 	var nonce [8]byte
 	_, _ = rand.Read(nonce[:])
-	return fmt.Sprintf("spend/%s/iter-%d/attempt-%d/%s", loopID, iteration, attempt, hex.EncodeToString(nonce[:]))
+	return fmt.Sprintf("spend/%s/iter-%d/attempt-%d/%s",
+		boundedMsgIDToken(loopID), iteration, attempt, hex.EncodeToString(nonce[:]))
+}
+
+func boundedMsgIDToken(raw string) string {
+	if len(raw) <= maxSubjectTokenBytes && !strings.ContainsAny(raw, "\r\n") {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "sha-" + hex.EncodeToString(sum[:])
 }
 
 func (r *Runner) flushSpends(ctx context.Context, subject string, spends []pendingSpend) error {
@@ -1322,7 +1331,7 @@ func (r *Runner) publishFailure(
 		return fmt.Errorf("encode loop failed event: %w", err)
 	}
 	subject := LoopFailedSubjectPrefix + sanitizeSubjectToken(loopID)
-	msgID := fmt.Sprintf("failed/%s/%s", loopID, reason)
+	msgID := fmt.Sprintf("failed/%s/%s", boundedMsgIDToken(loopID), reason)
 	if err := r.publisher.PublishToStreamWithMsgID(ctx, subject, data, msgID); err != nil {
 		// Return error so JetStream redelivers instead of dropping the failure!
 		return fmt.Errorf("publish loop failed event to %s: %w", subject, err)
@@ -1396,13 +1405,15 @@ func stringMeta(m map[string]any, key string) string {
 	return v
 }
 
+const maxSubjectTokenBytes = 128
+
 func sanitizeSubjectToken(raw string) string {
 	replacer := strings.NewReplacer(".", "-", " ", "-", "\t", "-", "\n", "-", "*", "-", ">", "-")
 	token := replacer.Replace(strings.TrimSpace(raw))
 	if token == "" {
 		return "unknown"
 	}
-	if len(token) > maxDispatchKVKeyBytes {
+	if len(token) > maxSubjectTokenBytes {
 		sum := sha256.Sum256([]byte(raw))
 		return "sha-" + hex.EncodeToString(sum[:])
 	}
