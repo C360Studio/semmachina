@@ -288,7 +288,7 @@ export function createSurfaceSessionAuthority(
 		sessions.delete(token as string);
 		return new Response(null, {
 			status: 204,
-			headers: { 'cache-control': 'no-store', 'set-cookie': clearCookie(SESSION_COOKIE) }
+			headers: { 'cache-control': 'no-store' }
 		});
 	}
 

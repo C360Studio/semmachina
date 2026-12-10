@@ -270,4 +270,89 @@ describe('session controller', () => {
 		expect(states).toEqual(['signed_out', 'authenticating']);
 		expect(sockets).toHaveLength(0);
 	});
+
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
+	it('allows immediate re-sign-in without waiting for an in-flight or failing logout request', async () => {
+		const SECOND_SESSION_CSRF = 't'.repeat(43);
+		let rejectLogout!: (reason: Error) => void;
+		let loginAttempt = 0;
+		const fetchMock = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			if (url.endsWith('/login')) {
+				loginAttempt += 1;
+				return Promise.resolve(
+					response(200, { csrf: loginAttempt === 1 ? SESSION_CSRF : SECOND_SESSION_CSRF })
+				);
+			}
+			return new Promise<Response>((_resolve, reject) => {
+				rejectLogout = reject;
+			});
+		});
+		const { controller, sockets } = setup(fetchMock as unknown as typeof fetch);
+
+		controller.dispatch({ type: 'AuthenticateRequested', credential: 'first' });
+		await vi.waitFor(() => expect(controller.getState().tag).toBe('connecting'));
+		expect(sockets).toHaveLength(1);
+
+		controller.dispatch({ type: 'LogoutRequested' });
+		expect(controller.getState().tag).toBe('signed_out');
+		expect(sockets[0].close).toHaveBeenCalledOnce();
+
+		// Re-sign-in proceeds immediately while the prior logout request is still unsettled.
+		controller.dispatch({ type: 'AuthenticateRequested', credential: 'second' });
+		await vi.waitFor(() =>
+			expect(controller.getState()).toMatchObject({
+				tag: 'connecting',
+				authenticationGeneration: 2,
+				sessionCsrf: SECOND_SESSION_CSRF
+			})
+		);
+		expect(sockets).toHaveLength(2);
+
+		// A subsequent network failure on the prior logout leaves the new session intact.
+		rejectLogout(new Error('offline'));
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(controller.getState()).toMatchObject({
+			tag: 'connecting',
+			authenticationGeneration: 2,
+			sessionCsrf: SECOND_SESSION_CSRF
+		});
+	});
+
+	// spec: player-session-surface / Authenticated sessions provide an explicit accessible Sign out control
+	it('revokes a minted session when destroy occurs before login settles and closes the socket when destroy follows delivery', async () => {
+		let resolveLogin!: (value: Response) => void;
+		const logouts: string[] = [];
+		const beforeFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/preauth')) return Promise.resolve(response(200, { csrf: PREAUTH_CSRF }));
+			if (url.endsWith('/login')) {
+				return new Promise<Response>((resolve) => {
+					resolveLogin = resolve;
+				});
+			}
+			logouts.push((init?.headers as Record<string, string>)['x-csrf-token']);
+			return Promise.resolve(new Response(null, { status: 204 }));
+		});
+		const before = setup(beforeFetch as unknown as typeof fetch);
+		before.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret' });
+		await vi.waitFor(() => expect(beforeFetch).toHaveBeenCalledTimes(2));
+		before.controller.destroy();
+		resolveLogin(response(200, { csrf: SESSION_CSRF }));
+		await vi.waitFor(() => expect(logouts).toEqual([SESSION_CSRF]));
+		expect(before.sockets).toHaveLength(0);
+
+		const afterFetch = vi
+			.fn()
+			.mockResolvedValueOnce(response(200, { csrf: PREAUTH_CSRF }))
+			.mockResolvedValueOnce(response(200, { csrf: SESSION_CSRF })) as unknown as typeof fetch;
+		const after = setup(afterFetch);
+		after.controller.dispatch({ type: 'AuthenticateRequested', credential: 'secret' });
+		await vi.waitFor(() => expect(after.controller.getState().tag).toBe('connecting'));
+		expect(after.sockets).toHaveLength(1);
+		after.controller.destroy();
+		expect(after.sockets[0].close).toHaveBeenCalledOnce();
+	});
 });

@@ -28,7 +28,7 @@ const statusText = (state: SessionState): string => {
 		case 'signed_out':
 			return 'Sign in to enter the world.';
 		case 'authenticating':
-			return 'Authenticating creator.';
+			return 'Signing in.';
 		case 'connecting':
 			return 'Connecting to the world.';
 		case 'idle':

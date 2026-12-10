@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, type Snippet } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 
 	import {
@@ -24,6 +24,7 @@
 		readonly worldLoader?: () => Promise<WorldProjection>;
 		readonly keyFactory?: () => string;
 		readonly presentation?: Presentation;
+		readonly headerControls?: Snippet;
 	}
 
 	const productionController = (): SessionController =>
@@ -40,12 +41,14 @@
 		controllerFactory = productionController,
 		worldLoader = productionWorldLoader,
 		keyFactory = productionKey,
-		presentation = 'fiction'
+		presentation = 'fiction',
+		headerControls
 	}: Props = $props();
 
 	let controller: SessionController | undefined;
 	let active = false;
 	let worldLoadStarted = false;
+	let lastAuthenticatedGeneration: number | undefined;
 	let credential = $state('');
 	let actionValue = $state('');
 	let sessionState = $state<SessionState>(createSessionState());
@@ -109,25 +112,6 @@
 			next.length > MAX_HISTORY_ENTRIES ? next.slice(next.length - MAX_HISTORY_ENTRIES) : next;
 	});
 
-	// Re-authentication (sign-out, then a fresh sign-in) starts a new
-	// authentication generation. Turn history is scoped to ONE authenticated
-	// session, so a generation bump resets it — otherwise the previous
-	// player's turns would render into the newly authenticated session.
-	let lastAuthenticationGeneration: number | undefined;
-
-	$effect(() => {
-		const generation = sessionState.authenticationGeneration;
-		if (lastAuthenticationGeneration === undefined) {
-			lastAuthenticationGeneration = generation;
-			return;
-		}
-		if (generation === lastAuthenticationGeneration) return;
-		lastAuthenticationGeneration = generation;
-		history = [];
-		seenHistoryIdentities.clear();
-		lastFocusedTerminalIdentity = undefined;
-	});
-
 	let currentIdentity = $derived(
 		sessionView.resolution === undefined
 			? undefined
@@ -140,30 +124,65 @@
 		)
 	);
 
-	async function startWorldLoad(): Promise<void> {
-		if (worldLoading) return;
+	function hasAuthenticatedSession(state: SessionState): boolean {
+		return 'sessionCsrf' in state && typeof state.sessionCsrf === 'string';
+	}
+
+	function matchesActiveSessionGeneration(generation: number): boolean {
+		return (
+			active &&
+			hasAuthenticatedSession(sessionState) &&
+			sessionState.authenticationGeneration === generation
+		);
+	}
+
+	function resetSessionOwnedState(): void {
+		worldLoadStarted = false;
+		world = undefined;
+		worldLoading = false;
+		worldError = false;
+		actionValue = '';
+		history = [];
+		seenHistoryIdentities.clear();
+		lastFocusedTerminalIdentity = undefined;
+	}
+
+	async function startWorldLoad(launchGeneration: number): Promise<void> {
+		if (worldLoading || !matchesActiveSessionGeneration(launchGeneration)) return;
 		worldError = false;
 		worldLoading = true;
 		try {
 			const projection = await worldLoader();
-			if (!active) return;
+			if (!matchesActiveSessionGeneration(launchGeneration)) return;
 			world = projection;
 		} catch {
-			if (active) worldError = true;
+			if (matchesActiveSessionGeneration(launchGeneration)) worldError = true;
 		} finally {
-			if (active) worldLoading = false;
+			if (matchesActiveSessionGeneration(launchGeneration)) worldLoading = false;
 		}
 	}
 
 	function retryWorldLoad(): void {
-		void startWorldLoad();
+		if (!hasAuthenticatedSession(sessionState)) return;
+		void startWorldLoad(sessionState.authenticationGeneration);
 	}
 
 	function observeState(next: SessionState): void {
 		sessionState = next;
-		if ('sessionCsrf' in next && typeof next.sessionCsrf === 'string' && !worldLoadStarted) {
+		if (!hasAuthenticatedSession(next)) {
+			resetSessionOwnedState();
+			return;
+		}
+		if (
+			lastAuthenticatedGeneration !== undefined &&
+			next.authenticationGeneration !== lastAuthenticatedGeneration
+		) {
+			resetSessionOwnedState();
+		}
+		lastAuthenticatedGeneration = next.authenticationGeneration;
+		if (!worldLoadStarted) {
 			worldLoadStarted = true;
-			void startWorldLoad();
+			void startWorldLoad(next.authenticationGeneration);
 		}
 	}
 
@@ -192,6 +211,10 @@
 		controller?.dispatch({ type: 'IntentCreated', text, idempotencyKey: keyFactory() });
 		actionValue = '';
 	}
+
+	function signOut(): void {
+		controller?.dispatch({ type: 'LogoutRequested' });
+	}
 </script>
 
 <main>
@@ -199,24 +222,23 @@
 		<div class="login-screen">
 			<div class="login-card">
 				<h1 class="wordmark">SemMachina</h1>
-				<p class="surface-role">Creator surface</p>
 				<p class="tagline">Where the story and the world agree.</p>
 
 				<form
-					aria-label="Creator login"
+					aria-label="World sign-in"
 					aria-busy={sessionState.tag === 'authenticating'}
 					onsubmit={authenticate}
 				>
-					<label for="creator-credential">World passphrase</label>
+					<label for="world-credential">World passphrase</label>
 					<input
-						id="creator-credential"
+						id="world-credential"
 						type="password"
 						autocomplete="off"
-						aria-describedby="creator-credential-hint"
+						aria-describedby="world-credential-hint"
 						bind:value={credential}
 						disabled={sessionState.tag === 'authenticating'}
 					/>
-					<p class="field-hint" id="creator-credential-hint">
+					<p class="field-hint" id="world-credential-hint">
 						The access passphrase set when this world was deployed.
 					</p>
 					<button type="submit" disabled={sessionState.tag === 'authenticating'}>Enter world</button
@@ -232,9 +254,15 @@
 	{#if sessionView.showAction}
 		<div class="app-shell">
 			<header class="app-header">
-				<h1 class="wordmark wordmark--compact">
-					SemMachina <span class="surface-role surface-role--inline">Creator surface</span>
-				</h1>
+				<div class="app-header__inner">
+					<h1 class="wordmark wordmark--compact">SemMachina</h1>
+					<div class="app-header__controls">
+						{#if headerControls !== undefined}
+							{@render headerControls()}
+						{/if}
+						<button type="button" class="sign-out-button" onclick={signOut}>Sign out</button>
+					</div>
+				</div>
 			</header>
 
 			<div class="shell-grid surface-layout">
@@ -397,20 +425,6 @@
 		font-size: var(--font-size-sm);
 	}
 
-	.surface-role {
-		margin: 0;
-		color: var(--color-ink-muted);
-		font-size: var(--font-size-xs);
-		font-weight: 600;
-		letter-spacing: 0.12em;
-		text-transform: uppercase;
-	}
-
-	.surface-role--inline {
-		margin-inline-start: var(--space-2);
-		letter-spacing: 0.1em;
-	}
-
 	.field-hint {
 		margin: 0;
 		color: var(--color-ink-muted);
@@ -426,6 +440,28 @@
 	.app-header {
 		padding: var(--space-3) var(--space-5);
 		border-bottom: 1px solid var(--color-border);
+	}
+
+	.app-header__inner {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-3);
+		max-width: 68rem;
+		margin-inline: auto;
+	}
+
+	.app-header__controls {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-3);
+	}
+
+	.sign-out-button {
+		padding: var(--space-1) var(--space-3);
+		font-size: var(--font-size-sm);
 	}
 
 	.shell-grid {

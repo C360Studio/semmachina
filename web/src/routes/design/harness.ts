@@ -50,7 +50,7 @@ interface NarrationVariant {
 }
 
 // Canned Bellweather-flavored beats, rotated by generation so the demo's
-// UI-side turn history (CreatorSurface) shows real variety instead of one
+// UI-side turn history (SessionSurface) shows real variety instead of one
 // resolution repeated verbatim.
 const NARRATION_VARIANTS: readonly NarrationVariant[] = [
 	{
@@ -80,7 +80,7 @@ const NARRATION_VARIANTS: readonly NarrationVariant[] = [
 ];
 
 // rolledDelivery's own ids are fixed; stamping unique per-generation ids is
-// what lets consecutive turns accumulate in CreatorSurface's history instead
+// what lets consecutive turns accumulate in SessionSurface's history instead
 // of colliding on one repeated [turn_id, action_id] identity.
 function idsForGeneration(operationGeneration: number): { actionId: string; turnId: string } {
 	const actionId = `act-${operationGeneration}`;
@@ -222,6 +222,11 @@ export class HarnessController implements SessionController {
 					resume: { kind: 'idle' }
 				});
 				this.#after(700, () => this.emit(idle(this.#generation)));
+				break;
+			case 'LogoutRequested':
+				for (const timer of this.#timers) clearTimeout(timer);
+				this.#timers.clear();
+				this.emit(signedOut);
 				break;
 			default:
 				break;
