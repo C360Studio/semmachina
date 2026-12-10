@@ -25,13 +25,19 @@ import (
 const (
 	dispatchBucketPrefix     = "PERSONA_DISPATCH_"
 	encodedDispatchKeyPrefix = "enc_"
+	blobDispatchKeyPrefix    = "blob_"
 	// DispatchPersistMargin reserves post-HTTP time inside a companion
 	// reservation lease so the owner can persist its outcome to KV before
 	// another runner may treat the reservation as abandoned.
 	DispatchPersistMargin = 3 * time.Second
-	// maxDispatchRecordBytes keeps every persisted DispatchRecord comfortably
-	// below stock NATS 2.15.3's 1 MiB message payload limit.
-	maxDispatchRecordBytes  = 768 * 1024
+	// dispatchInlineMaxBytes keeps every single NATS KV value comfortably below
+	// stock NATS 2.15.3's 1 MiB message payload limit; larger compact responses
+	// spill automatically into immutable SHA-256-verified KV chunks in the same
+	// bucket before the atomic CAS update of the task record.
+	dispatchInlineMaxBytes  = 512 * 1024
+	dispatchChunkBytes      = 512 * 1024
+	maxDispatchBlobBytes    = 20 * 1024 * 1024
+	maxDispatchBlobChunks   = (maxDispatchBlobBytes + dispatchChunkBytes - 1) / dispatchChunkBytes
 	maxDispatchCallErrBytes = 2048
 )
 
@@ -70,6 +76,14 @@ const (
 	DispatchStateCompleted DispatchState = "completed"
 )
 
+// DispatchRespBlob references an oversized compacted ChatCompletionResponse
+// stored across immutable SHA-256-verified chunks in the same KV bucket.
+type DispatchRespBlob struct {
+	SHA256 string `json:"sha256"`
+	Chunks int    `json:"chunks"`
+	Bytes  int    `json:"bytes"`
+}
+
 // DispatchRecord is the minimal durable recovery record persisted per TaskID in
 // the world-scoped NATS KV bucket (PERSONA_DISPATCH_<world_ns>).
 type DispatchRecord struct {
@@ -82,6 +96,7 @@ type DispatchRecord struct {
 	LeaseUntil     time.Time                         `json:"lease_until,omitempty"`
 	Iteration      int                               `json:"iteration"`
 	Resp           *modelwire.ChatCompletionResponse `json:"resp,omitempty"`
+	RespBlob       *DispatchRespBlob                 `json:"resp_blob,omitempty"`
 	CallErr        string                            `json:"call_err,omitempty"`
 	CallErrTimeout bool                              `json:"call_err_timeout,omitempty"`
 	Spends         []pendingSpend                    `json:"spends,omitempty"`
@@ -90,7 +105,7 @@ type DispatchRecord struct {
 // Validate checks phase-specific invariants on a persisted DispatchRecord
 // before recovery publishes spend or executes effects.
 func (r DispatchRecord) Validate(expectedKey string) error {
-	if strings.TrimSpace(r.TaskID) == "" {
+	if r.TaskID == "" {
 		return fmt.Errorf("missing task_id: %w", ErrDispatchCorrupt)
 	}
 	if expectedKey != "" && r.TaskID != expectedKey {
@@ -107,6 +122,9 @@ func (r DispatchRecord) Validate(expectedKey string) error {
 	}
 	if r.Iteration < 1 {
 		return fmt.Errorf("invalid iteration %d: %w", r.Iteration, ErrDispatchCorrupt)
+	}
+	if r.RespBlob != nil {
+		return fmt.Errorf("unhydrated resp_blob reference: %w", ErrDispatchCorrupt)
 	}
 	for i, sp := range r.Spends {
 		if err := validatePendingSpend(sp, r.TaskID, r.LoopID, r.Role); err != nil {
@@ -156,7 +174,33 @@ func validatePendingSpend(sp pendingSpend, expectedTaskID, expectedLoopID, expec
 	return nil
 }
 
-func marshalDispatchRecord(key string, rec DispatchRecord) ([]byte, error) {
+func blobChunkKey(digest string, index int) string {
+	return fmt.Sprintf("%s%s_%d", blobDispatchKeyPrefix, digest, index)
+}
+
+func validateRespBlobRef(ref *DispatchRespBlob) error {
+	if ref == nil {
+		return nil
+	}
+	if len(ref.SHA256) != 64 {
+		return fmt.Errorf("invalid resp_blob sha256 length %d: %w", len(ref.SHA256), ErrDispatchCorrupt)
+	}
+	if _, err := hex.DecodeString(ref.SHA256); err != nil {
+		return fmt.Errorf("invalid resp_blob sha256 hex: %w: %w", ErrDispatchCorrupt, err)
+	}
+	if ref.Bytes <= 0 || ref.Bytes > maxDispatchBlobBytes {
+		return fmt.Errorf("invalid resp_blob byte length %d: %w", ref.Bytes, ErrDispatchCorrupt)
+	}
+	expectedChunks := (ref.Bytes + dispatchChunkBytes - 1) / dispatchChunkBytes
+	if ref.Chunks < 1 || ref.Chunks > maxDispatchBlobChunks || ref.Chunks != expectedChunks {
+		return fmt.Errorf("invalid resp_blob chunk count %d (want %d): %w", ref.Chunks, expectedChunks, ErrDispatchCorrupt)
+	}
+	return nil
+}
+
+func prepareDispatchPayload(
+	key string, rec DispatchRecord, putChunk func(chunkKey string, data []byte) error,
+) ([]byte, error) {
 	if err := rec.Validate(key); err != nil {
 		return nil, err
 	}
@@ -164,16 +208,83 @@ func marshalDispatchRecord(key string, rec DispatchRecord) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode dispatch record %q: %w", key, err)
 	}
-	if len(data) > maxDispatchRecordBytes {
-		return nil, fmt.Errorf("dispatch record %q size %d exceeds limit %d bytes", key, len(data), maxDispatchRecordBytes)
+	if len(data) <= dispatchInlineMaxBytes {
+		return data, nil
 	}
-	return data, nil
+	if rec.Resp == nil {
+		return nil, fmt.Errorf("dispatch record %q size %d exceeds inline limit %d bytes", key, len(data), dispatchInlineMaxBytes)
+	}
+	respBytes, err := json.Marshal(rec.Resp)
+	if err != nil {
+		return nil, fmt.Errorf("encode dispatch response blob %q: %w", key, err)
+	}
+	if len(respBytes) > maxDispatchBlobBytes {
+		return nil, fmt.Errorf("dispatch response blob %q size %d exceeds limit %d bytes", key, len(respBytes), maxDispatchBlobBytes)
+	}
+	sum := sha256.Sum256(respBytes)
+	digest := hex.EncodeToString(sum[:])
+	chunks := (len(respBytes) + dispatchChunkBytes - 1) / dispatchChunkBytes
+	for i := range chunks {
+		start := i * dispatchChunkBytes
+		end := min(start+dispatchChunkBytes, len(respBytes))
+		if err := putChunk(blobChunkKey(digest, i), respBytes[start:end]); err != nil {
+			return nil, fmt.Errorf("persist dispatch response chunk %d/%d for %q: %w", i+1, chunks, key, err)
+		}
+	}
+	header := rec
+	header.Resp = nil
+	header.RespBlob = &DispatchRespBlob{SHA256: digest, Chunks: chunks, Bytes: len(respBytes)}
+	headerData, err := json.Marshal(header)
+	if err != nil {
+		return nil, fmt.Errorf("encode dispatch header %q: %w", key, err)
+	}
+	if len(headerData) > dispatchInlineMaxBytes {
+		return nil, fmt.Errorf("dispatch header %q size %d exceeds inline limit %d bytes", key, len(headerData), dispatchInlineMaxBytes)
+	}
+	return headerData, nil
 }
 
-func decodeDispatchRecord(key string, raw []byte) (DispatchRecord, error) {
+func loadDispatchRecord(
+	key string, raw []byte, getChunk func(chunkKey string) ([]byte, error),
+) (DispatchRecord, error) {
 	var rec DispatchRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return DispatchRecord{}, fmt.Errorf("decode dispatch record %q: %w: %w", key, ErrDispatchCorrupt, err)
+	}
+	if rec.RespBlob != nil {
+		if rec.Resp != nil {
+			return DispatchRecord{}, fmt.Errorf("invalid dispatch record %q: both inline resp and resp_blob set: %w", key, ErrDispatchCorrupt)
+		}
+		if err := validateRespBlobRef(rec.RespBlob); err != nil {
+			return DispatchRecord{}, fmt.Errorf("invalid dispatch record %q: %w", key, err)
+		}
+		joined := make([]byte, 0, rec.RespBlob.Bytes)
+		for i := range rec.RespBlob.Chunks {
+			chunk, err := getChunk(blobChunkKey(rec.RespBlob.SHA256, i))
+			if err != nil {
+				if errors.Is(err, ErrDispatchNotFound) {
+					return DispatchRecord{}, fmt.Errorf("missing resp_blob chunk %d for %q: %w", i, key, ErrDispatchCorrupt)
+				}
+				return DispatchRecord{}, fmt.Errorf("read resp_blob chunk %d for %q: %w", i, key, err)
+			}
+			if len(joined)+len(chunk) > rec.RespBlob.Bytes {
+				return DispatchRecord{}, fmt.Errorf("oversized resp_blob chunk %d for %q: %w", i, key, ErrDispatchCorrupt)
+			}
+			joined = append(joined, chunk...)
+		}
+		if len(joined) != rec.RespBlob.Bytes {
+			return DispatchRecord{}, fmt.Errorf("resp_blob byte count mismatch for %q (%d != %d): %w", key, len(joined), rec.RespBlob.Bytes, ErrDispatchCorrupt)
+		}
+		sum := sha256.Sum256(joined)
+		if hex.EncodeToString(sum[:]) != rec.RespBlob.SHA256 {
+			return DispatchRecord{}, fmt.Errorf("resp_blob sha256 mismatch for %q: %w", key, ErrDispatchCorrupt)
+		}
+		var resp modelwire.ChatCompletionResponse
+		if err := json.Unmarshal(joined, &resp); err != nil {
+			return DispatchRecord{}, fmt.Errorf("decode resp_blob for %q: %w: %w", key, ErrDispatchCorrupt, err)
+		}
+		rec.Resp = &resp
+		rec.RespBlob = nil
 	}
 	if err := rec.Validate(key); err != nil {
 		return DispatchRecord{}, fmt.Errorf("invalid dispatch record %q: %w", key, err)
@@ -232,7 +343,7 @@ func isPlainKVKey(s string) bool {
 	if len(s) == 0 || s[0] == '.' || s[len(s)-1] == '.' || strings.Contains(s, "..") {
 		return false
 	}
-	if strings.HasPrefix(s, encodedDispatchKeyPrefix) {
+	if strings.HasPrefix(s, encodedDispatchKeyPrefix) || strings.HasPrefix(s, blobDispatchKeyPrefix) {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -247,7 +358,7 @@ func isPlainKVKey(s string) bool {
 }
 
 func dispatchKVKey(taskID string) (string, error) {
-	if strings.TrimSpace(taskID) == "" {
+	if taskID == "" {
 		return "", errors.New("persona dispatch key requires non-empty task_id")
 	}
 	if isPlainKVKey(taskID) {
@@ -266,7 +377,10 @@ func (s *KVDispatchStore) Create(ctx context.Context, key string, rec DispatchRe
 	if err != nil {
 		return 0, fmt.Errorf("open dispatch bucket %s: %w", s.bucket, err)
 	}
-	data, err := marshalDispatchRecord(key, rec)
+	data, err := prepareDispatchPayload(key, rec, func(chunkKey string, chunk []byte) error {
+		_, putErr := bucket.Put(ctx, chunkKey, chunk)
+		return putErr
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -300,7 +414,16 @@ func (s *KVDispatchStore) Get(ctx context.Context, key string) (DispatchRecord, 
 		}
 		return DispatchRecord{}, 0, fmt.Errorf("read dispatch record %q from %s: %w", key, s.bucket, err)
 	}
-	rec, err := decodeDispatchRecord(key, entry.Value())
+	rec, err := loadDispatchRecord(key, entry.Value(), func(chunkKey string) ([]byte, error) {
+		ce, getErr := bucket.Get(ctx, chunkKey)
+		if getErr != nil {
+			if natsclient.IsKVNotFoundError(getErr) {
+				return nil, ErrDispatchNotFound
+			}
+			return nil, getErr
+		}
+		return ce.Value(), nil
+	})
 	if err != nil {
 		return DispatchRecord{}, 0, err
 	}
@@ -317,7 +440,10 @@ func (s *KVDispatchStore) Update(ctx context.Context, key string, rec DispatchRe
 	if err != nil {
 		return 0, fmt.Errorf("open dispatch bucket %s: %w", s.bucket, err)
 	}
-	data, err := marshalDispatchRecord(key, rec)
+	data, err := prepareDispatchPayload(key, rec, func(chunkKey string, chunk []byte) error {
+		_, putErr := bucket.Put(ctx, chunkKey, chunk)
+		return putErr
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -340,6 +466,7 @@ var _ DispatchStore = (*KVDispatchStore)(nil)
 type MemoryDispatchStore struct {
 	mu             sync.Mutex
 	records        map[string]memoryDispatchEntry
+	blobs          map[string][]byte
 	failCreateOnce bool
 	onCreate       func()
 }
@@ -351,7 +478,10 @@ type memoryDispatchEntry struct {
 
 // NewMemoryDispatchStore builds an empty in-memory DispatchStore for unit tests.
 func NewMemoryDispatchStore() *MemoryDispatchStore {
-	return &MemoryDispatchStore{records: make(map[string]memoryDispatchEntry)}
+	return &MemoryDispatchStore{
+		records: make(map[string]memoryDispatchEntry),
+		blobs:   make(map[string][]byte),
+	}
 }
 
 // putRaw stores raw JSON bytes directly for corrupt-record recovery tests.
@@ -366,6 +496,15 @@ func (m *MemoryDispatchStore) putRaw(key string, raw []byte) {
 	cp := make([]byte, len(raw))
 	copy(cp, raw)
 	m.records[kvKey] = memoryDispatchEntry{data: cp, rev: rev}
+}
+
+// putRawChunk stores raw chunk bytes directly for corrupt-blob recovery tests.
+func (m *MemoryDispatchStore) putRawChunk(chunkKey string, raw []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	m.blobs[chunkKey] = cp
 }
 
 // Create atomically inserts a new record into the memory store.
@@ -384,7 +523,12 @@ func (m *MemoryDispatchStore) Create(_ context.Context, key string, rec Dispatch
 		m.mu.Unlock()
 		return 0, ErrDispatchExists
 	}
-	data, err := marshalDispatchRecord(key, rec)
+	data, err := prepareDispatchPayload(key, rec, func(chunkKey string, chunk []byte) error {
+		cp := make([]byte, len(chunk))
+		copy(cp, chunk)
+		m.blobs[chunkKey] = cp
+		return nil
+	})
 	if err != nil {
 		m.mu.Unlock()
 		return 0, err
@@ -410,7 +554,15 @@ func (m *MemoryDispatchStore) Get(_ context.Context, key string) (DispatchRecord
 	if !ok {
 		return DispatchRecord{}, 0, ErrDispatchNotFound
 	}
-	rec, err := decodeDispatchRecord(key, entry.data)
+	rec, err := loadDispatchRecord(key, entry.data, func(chunkKey string) ([]byte, error) {
+		chunk, exists := m.blobs[chunkKey]
+		if !exists {
+			return nil, ErrDispatchNotFound
+		}
+		cp := make([]byte, len(chunk))
+		copy(cp, chunk)
+		return cp, nil
+	})
 	if err != nil {
 		return DispatchRecord{}, 0, err
 	}
@@ -432,7 +584,12 @@ func (m *MemoryDispatchStore) Update(_ context.Context, key string, rec Dispatch
 	if entry.rev != expectedRev {
 		return 0, ErrDispatchConflict
 	}
-	data, err := marshalDispatchRecord(key, rec)
+	data, err := prepareDispatchPayload(key, rec, func(chunkKey string, chunk []byte) error {
+		cp := make([]byte, len(chunk))
+		copy(cp, chunk)
+		m.blobs[chunkKey] = cp
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}

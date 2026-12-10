@@ -824,7 +824,48 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 			State: DispatchStateResponded, Iteration: 1, CallErr: "err",
 			Spends: []pendingSpend{{MsgID: "spend-1", Data: nil}},
 		})},
+		{name: "responded resp_blob missing chunk", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+			RespBlob: &DispatchRespBlob{SHA256: strings.Repeat("a", 64), Chunks: 1, Bytes: 128},
+		})},
+		{name: "responded dual inline resp and resp_blob", raw: mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+			Resp:     validToolResp,
+			RespBlob: &DispatchRespBlob{SHA256: strings.Repeat("b", 64), Chunks: 1, Bytes: 128},
+		})},
 	}
+
+	t.Run("responded resp_blob sha256 mismatch", func(t *testing.T) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		digestHexBlob := strings.Repeat("c", 64)
+		dispatch := NewMemoryDispatchStore()
+		dispatch.putRawChunk(blobChunkKey(digestHexBlob, 0), []byte(`{"tampered":true}`))
+		dispatch.putRaw(task.TaskID, mustJSON(DispatchRecord{
+			TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+			State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+			RespBlob: &DispatchRespBlob{SHA256: digestHexBlob, Chunks: 1, Bytes: len(`{"tampered":true}`)},
+		}))
+		pub := &recordingPublisher{failNext: map[string]int{}}
+		tool := &controllableTool{def: Companion().Tool}
+		runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+		err := runner.ExecuteTask(t.Context(), task)
+		var permErr *natsclient.PermanentDeliveryError
+		if !errors.As(err, &permErr) || !errors.Is(err, ErrDispatchCorrupt) {
+			t.Fatalf("tampered blob err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
+		}
+		if posts.Load() != 0 || tool.callCount() != 0 || len(pub.byPrefix(SpendSubjectPrefix)) != 0 {
+			t.Fatalf("side effects on tampered blob: posts=%d tools=%d spends=%d",
+				posts.Load(), tool.callCount(), len(pub.byPrefix(SpendSubjectPrefix)))
+		}
+	})
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -857,54 +898,158 @@ func TestRunner_CorruptDurableDispatchRecordTerminatesBeforeSpendOrEffects(t *te
 	}
 }
 
+type validatingCompanionTool struct {
+	def       payload.ToolDefinition
+	mu        sync.Mutex
+	calls     int
+	committed []string
+}
+
+func (v *validatingCompanionTool) ListTools() []payload.ToolDefinition {
+	return []payload.ToolDefinition{v.def}
+}
+
+func (v *validatingCompanionTool) Execute(_ context.Context, call ToolCall) (ToolResult, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.calls++
+	if _, hasPadding := call.Arguments["padding"]; hasPadding {
+		return ToolResult{
+			CallID: call.ID, Name: call.Name, Error: "unknown field padding", ErrorKind: ToolErrorInvalidArgs,
+		}, nil
+	}
+	v.committed = append(v.committed, call.ID)
+	return ToolResult{CallID: call.ID, Name: call.Name, Content: `{"ok":true}`, StopLoop: true}, nil
+}
+
+func (v *validatingCompanionTool) snapshot() (int, []string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := make([]string, len(v.committed))
+	copy(out, v.committed)
+	return v.calls, out
+}
+
 // spec: companion-support / Companion initiative is capped and idempotent
-func TestRunner_CompanionOversizedToolArgsDegradeCleanlyWithinKVLimit(t *testing.T) {
-	var posts atomic.Int32
-	hugeArgs := `{"kind":"silent","padding":"` + strings.Repeat("x", 850*1024) + `"}`
-	body, err := json.Marshal(map[string]any{
-		"id": "comp-huge-args",
-		"choices": []map[string]any{{
-			"index":         0,
-			"finish_reason": "tool_calls",
-			"message": map[string]any{
-				"role":    "assistant",
-				"content": strings.Repeat("a", 700*1024),
-				"tool_calls": []map[string]any{{
-					"id":   "tc-huge",
-					"type": "function",
-					"function": map[string]any{
-						"name":      Companion().Tool.Name,
-						"arguments": hugeArgs,
-					},
-				}},
+func TestRunner_CompanionChunkedMultiToolCallPreservesExactOrderAcrossRestart(t *testing.T) {
+	newValidatingRunner := func(t *testing.T, srvURL string, dispatch DispatchStore, pub *recordingPublisher, tool ToolExecutor) *Runner {
+		t.Helper()
+		reg := payloadregistry.New()
+		if err := payload.RegisterAllPayloads(reg); err != nil {
+			t.Fatal(err)
+		}
+		tools := NewToolRegistry()
+		if err := tools.RegisterExecutor(tool); err != nil {
+			t.Fatal(err)
+		}
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock": {Provider: "openai", URL: srvURL + "/v1", Model: "mock", SupportsTools: true},
 			},
-		}},
-		"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 300},
-	})
-	if err != nil {
-		t.Fatal(err)
+			Capabilities: map[string]*model.CapabilityConfig{
+				CapabilityCompanion: {Preferred: []string{"mock"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock"},
+		}
+		r, err := NewRunner(RunnerConfig{
+			Client: &natsclient.Client{}, Models: models, Decoder: message.NewDecoder(reg),
+			Tools: tools, Store: stubPromptStore{}, Dispatch: dispatch,
+			ModelClientFactory: func(res *model.ResolvedEndpoint, ep *model.EndpointConfig) (ChatClient, error) {
+				return modelwire.NewClient(res, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.publisher = pub
+		return r
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		posts.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(body)
-	}))
-	defer srv.Close()
 
-	dispatch := NewMemoryDispatchStore()
-	pub := &recordingPublisher{failNext: map[string]int{}}
-	tool := &controllableTool{def: Companion().Tool}
-	task := validCompanionTaskForDispatchTest(t, "oversized-args")
-	runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+	hugeInvalidArgs := `{"kind":"silent","padding":"` + strings.Repeat("x", 800*1024) + `"}`
+	validSilentArgs := `{"kind":"silent","evidence_refs":[]}`
+	cases := []struct {
+		name         string
+		suffix       string
+		toolCalls    []map[string]any
+		wantCommitID string
+		wantFails    int
+	}{
+		{
+			name:   "valid first plus 800 KiB trailing call commits first",
+			suffix: "chunk-valid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-valid-1", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": validSilentArgs}},
+				{"id": "tc-huge-2", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": hugeInvalidArgs}},
+			},
+			wantCommitID: "tc-valid-1",
+		},
+		{
+			name:   "invalid 800 KiB first plus valid second commits second",
+			suffix: "chunk-invalid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-huge-1", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": hugeInvalidArgs}},
+				{"id": "tc-valid-2", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": validSilentArgs}},
+			},
+			wantCommitID: "tc-valid-2",
+		},
+		{
+			name:   "single invalid 800 KiB call reaches bounded failure with 1 spend",
+			suffix: "chunk-only-invalid",
+			toolCalls: []map[string]any{
+				{"id": "tc-huge-only", "type": "function", "function": map[string]any{"name": Companion().Tool.Name, "arguments": hugeInvalidArgs}},
+			},
+			wantFails: 1,
+		},
+	}
 
-	if err := runner.ExecuteTask(t.Context(), task); err != nil {
-		t.Fatalf("ExecuteTask failed on oversized response: %v", err)
-	}
-	if posts.Load() != 1 || tool.callCount() != 0 {
-		t.Fatalf("posts=%d toolCalls=%d, want 1/0", posts.Load(), tool.callCount())
-	}
-	if len(pub.byPrefix(SpendSubjectPrefix)) != 1 || len(pub.byPrefix(LoopFailedSubjectPrefix)) != 1 {
-		t.Fatalf("spends=%d fails=%d, want 1/1", len(pub.byPrefix(SpendSubjectPrefix)), len(pub.byPrefix(LoopFailedSubjectPrefix)))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			body, err := json.Marshal(map[string]any{
+				"id": "comp-chunk",
+				"choices": []map[string]any{{
+					"index":         0,
+					"finish_reason": "tool_calls",
+					"message":       map[string]any{"role": "assistant", "tool_calls": tc.toolCalls},
+				}},
+				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 300},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				posts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+
+			dispatch := NewMemoryDispatchStore()
+			pub := &recordingPublisher{failNext: map[string]int{SpendSubjectPrefix + "companion": 3}}
+			tool := &validatingCompanionTool{def: Companion().Tool}
+			task := validCompanionTaskForDispatchTest(t, tc.suffix)
+
+			// Attempt 1: persists chunked Responded record, fails spend flush before effects.
+			if err := newValidatingRunner(t, srv.URL, dispatch, pub, tool).ExecuteTask(t.Context(), task); err == nil {
+				t.Fatal("expected spend flush error on attempt 1")
+			}
+			// Attempt 2 (restarted runner): replays chunks in exact order with 0 extra POSTs.
+			if err := newValidatingRunner(t, srv.URL, dispatch, pub, tool).ExecuteTask(t.Context(), task); err != nil {
+				t.Fatalf("restarted replay ExecuteTask: %v", err)
+			}
+			_, committed := tool.snapshot()
+			if posts.Load() != 1 || len(pub.byPrefix(SpendSubjectPrefix)) != 1 {
+				t.Fatalf("posts=%d spends=%d, want 1/1", posts.Load(), len(pub.byPrefix(SpendSubjectPrefix)))
+			}
+			if tc.wantCommitID != "" {
+				if len(committed) != 1 || committed[0] != tc.wantCommitID {
+					t.Fatalf("committed = %v, want [%s]", committed, tc.wantCommitID)
+				}
+			}
+			if len(pub.byPrefix(LoopFailedSubjectPrefix)) != tc.wantFails {
+				t.Fatalf("fails = %d, want %d", len(pub.byPrefix(LoopFailedSubjectPrefix)), tc.wantFails)
+			}
+		})
 	}
 }
 
@@ -1013,6 +1158,9 @@ func TestDispatchKVKey_BijectiveAndSafeForAllTaskIDs(t *testing.T) {
 		"companion/turn-1/resume/1",
 		"narrator:round2",
 		"adjudicator/turn 1",
+		"   ",
+		"  ",
+		" ",
 		" task-with-spaces ",
 		"task-with-spaces",
 		".leading-dot",
@@ -1020,6 +1168,7 @@ func TestDispatchKVKey_BijectiveAndSafeForAllTaskIDs(t *testing.T) {
 		"double..dot",
 		"wild*card>key",
 		"enc_bmFycmF0b3I6cm91bmQy", // literal matching encoded form of "narrator:round2"
+		"blob_abcd_0",              // literal matching blob chunk prefix
 	}
 	seen := make(map[string]string, len(ids))
 	for _, id := range ids {

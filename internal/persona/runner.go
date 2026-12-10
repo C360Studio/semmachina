@@ -617,7 +617,7 @@ func (r *Runner) executeCompanionTask(
 	if saveBudget <= 0 {
 		return fmt.Errorf("companion dispatch lease expired before persisting outcome: %w", context.DeadlineExceeded)
 	}
-	responded := buildCompactRespondedRecord(reserved, inv, allowedTools)
+	responded := buildCompactRespondedRecord(reserved, inv)
 	baseSaveCtx := ctx
 	if ctx.Err() != nil {
 		baseSaveCtx = context.WithoutCancel(ctx)
@@ -635,9 +635,7 @@ func (r *Runner) executeCompanionTask(
 	return r.finishCompanionResponded(ctx, task, loopID, spendSubject, allowedTools, responded, nextRev)
 }
 
-func buildCompactRespondedRecord(
-	reserved DispatchRecord, inv modelInvocation, allowedTools map[string]bool,
-) DispatchRecord {
+func buildCompactRespondedRecord(reserved DispatchRecord, inv modelInvocation) DispatchRecord {
 	responded := reserved
 	responded.State = DispatchStateResponded
 	responded.Spends = inv.spends
@@ -646,43 +644,25 @@ func buildCompactRespondedRecord(
 		responded.CallErrTimeout = errors.Is(inv.callErr, context.DeadlineExceeded)
 		return responded
 	}
-	compact := compactCompanionResponse(inv.resp, nil)
+	compact := compactCompanionResponse(inv.resp)
 	if compact == nil {
 		responded.CallErr = "model returned an empty response with no usable choice"
 		return responded
 	}
 	responded.Resp = compact
-	if _, err := marshalDispatchRecord(reserved.TaskID, responded); err == nil {
-		return responded
-	}
-	// Drop any disallowed extraneous tool calls if total size exceeded the KV bound.
-	responded.Resp = compactCompanionResponse(inv.resp, allowedTools)
-	if responded.Resp != nil {
-		if _, err := marshalDispatchRecord(reserved.TaskID, responded); err == nil {
-			return responded
-		}
-	}
-	// Still above the NATS 1 MiB KV payload bound: preserve spend attribution
-	// and record a bounded failure so recovery never loses usage or stalls.
-	responded.Resp = nil
-	responded.CallErr = "companion response exceeded durable recovery size limit"
 	return responded
 }
 
-func compactCompanionResponse(
-	resp *modelwire.ChatCompletionResponse, allowedTools map[string]bool,
-) *modelwire.ChatCompletionResponse {
+func compactCompanionResponse(resp *modelwire.ChatCompletionResponse) *modelwire.ChatCompletionResponse {
 	if resp == nil || len(resp.Choices) == 0 || resp.Choices[0].Message == nil {
 		return nil
 	}
 	choice := resp.Choices[0]
 	var calls []modelwire.ToolCall
 	for _, tc := range choice.Message.ToolCalls {
-		if allowedTools != nil && !allowedTools[tc.Function.Name] {
-			continue
-		}
 		// Keep only executor-consumed fields (strip ExtraContent and Index)
-		// and remove insignificant JSON whitespace from valid arguments.
+		// and remove insignificant JSON whitespace from valid arguments while
+		// preserving the complete ordered tool-call sequence for replay.
 		calls = append(calls, modelwire.ToolCall{
 			ID:   clip(tc.ID, maxUsageDiagnosticBytes),
 			Type: clip(tc.Type, 64),
