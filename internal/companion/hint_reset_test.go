@@ -510,15 +510,15 @@ type commitUnknownGraph struct {
 
 func (g *commitUnknownGraph) ReconcileAt(
 	ctx context.Context, target projectioncontract.Target, id string, expectedRevision uint64, triples []message.Triple,
-) (*graph.EntityState, error) {
+) (*graph.EntityState, uint64, error) {
 	if g.injected.CompareAndSwap(false, true) {
 		if g.dropReplyAfterApply {
-			if _, err := g.authorityGraph.ReconcileAt(ctx, target, id, expectedRevision, triples); err != nil {
-				return nil, err
+			if _, _, err := g.authorityGraph.ReconcileAt(ctx, target, id, expectedRevision, triples); err != nil {
+				return nil, 0, err
 			}
 		}
 		if g.dropReplyAfterApply || g.failWithoutApply {
-			return nil, &projection.MutationError{
+			return nil, 0, &projection.MutationError{
 				Operation: projection.MutationOperationReconcile,
 				Kind:      projection.MutationCommitUnknown,
 				Commit:    projection.CommitUnknown,
@@ -581,4 +581,221 @@ func TestAuthority_CommitUnknownEstablishesResidentOutcome(t *testing.T) {
 			t.Fatal("expected error when commit-unknown did not land")
 		}
 	})
+}
+
+// spec: companion-support / Hint ladder is deterministic and bounded
+func TestAuthority_HintMutationsReturnAuthoritativeBucketRevisionAndNoOpRetry(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("AdvanceHint returns bucket-wide revision after intervening writes to another entity", func(t *testing.T) {
+		authority, g, bondID := validAuthority(t)
+		before, err := authority.ValidateBond(ctx, bondID, playerID, companionID)
+		if err != nil {
+			t.Fatalf("ValidateBond: %v", err)
+		}
+		var otherLastRev uint64
+		g.beforeReconcile = func(id string, _ uint64) {
+			if id == bondID {
+				otherLastRev = g.touchOtherEntity(actorID, 5)
+			}
+		}
+		var returned *Bond
+		err = authority.WithBondTransaction(ctx, bondID, playerID, companionID, func(tx *LadderTransaction) error {
+			var advErr error
+			returned, advErr = tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		})
+		if err != nil {
+			t.Fatalf("AdvanceHint: %v", err)
+		}
+		_, exactRev, err := g.GetEntityExact(ctx, bondID)
+		if err != nil {
+			t.Fatalf("GetEntityExact: %v", err)
+		}
+		wantRev := otherLastRev + 1
+		if wantRev <= before.Revision+1 {
+			t.Fatalf("test setup did not jump past before+1: before=%d want=%d", before.Revision, wantRev)
+		}
+		if exactRev != wantRev {
+			t.Fatalf("setup exactRev = %d, want %d", exactRev, wantRev)
+		}
+		if returned.HintLevel != vocabulary.HintLevelConnect || returned.Revision != wantRev {
+			t.Fatalf("AdvanceHint returned %+v, want level=connect rev=%d", returned, wantRev)
+		}
+	})
+
+	t.Run("ResetHint returns bucket-wide revision after intervening writes to another entity", func(t *testing.T) {
+		authority, g, bondID := validAuthority(t)
+		if err := authority.WithBondTransaction(ctx, bondID, playerID, companionID, func(tx *LadderTransaction) error {
+			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		}); err != nil {
+			t.Fatalf("setup AdvanceHint: %v", err)
+		}
+		before, err := authority.ValidateBond(ctx, bondID, playerID, companionID)
+		if err != nil {
+			t.Fatalf("ValidateBond: %v", err)
+		}
+		var otherLastRev uint64
+		g.beforeReconcile = func(id string, _ uint64) {
+			if id == bondID {
+				otherLastRev = g.touchOtherEntity(locationID, 4)
+			}
+		}
+		returned, err := authority.ResetHint(ctx, bondID)
+		if err != nil {
+			t.Fatalf("ResetHint: %v", err)
+		}
+		_, exactRev, err := g.GetEntityExact(ctx, bondID)
+		if err != nil {
+			t.Fatalf("GetEntityExact: %v", err)
+		}
+		wantRev := otherLastRev + 1
+		if wantRev <= before.Revision+1 {
+			t.Fatalf("test setup did not jump past before+1: before=%d want=%d", before.Revision, wantRev)
+		}
+		if exactRev != wantRev {
+			t.Fatalf("setup exactRev = %d, want %d", exactRev, wantRev)
+		}
+		if returned.HintLevel != vocabulary.HintLevelNudge || returned.Revision != wantRev {
+			t.Fatalf("ResetHint returned %+v, want level=nudge rev=%d", returned, wantRev)
+		}
+	})
+
+	t.Run("ResetHint conflict retry converging to nudge does not write or increment revision", func(t *testing.T) {
+		authority, g, bondID := validAuthority(t)
+		if err := authority.WithBondTransaction(ctx, bondID, playerID, companionID, func(tx *LadderTransaction) error {
+			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		}); err != nil {
+			t.Fatalf("setup AdvanceHint: %v", err)
+		}
+		reconcilesBefore := len(g.reconcileLog)
+		var injected atomic.Bool
+		var concurrentRev uint64
+		g.beforeReconcile = func(id string, _ uint64) {
+			if id == bondID && injected.CompareAndSwap(false, true) {
+				g.touchOtherEntity(actorID, 3)
+				g.mu.Lock()
+				st := g.states[bondID]
+				kept := make([]message.Triple, 0, len(st.Triples)+2)
+				hintSrc := payload.WorldImportSource
+				for _, tr := range st.Triples {
+					if tr.Predicate == vocabulary.CompanionBondHintLevel.String() {
+						hintSrc = tr.Source
+						continue
+					}
+					if tr.Predicate == vocabulary.CompanionBondHintResetRevision.String() {
+						continue
+					}
+					kept = append(kept, tr)
+				}
+				now := time.Now().UTC()
+				kept = append(kept,
+					message.Triple{
+						Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(),
+						Object: string(vocabulary.HintLevelNudge), Source: hintSrc, Timestamp: now, Confidence: 1, Context: bondID,
+					},
+					message.Triple{
+						Subject: bondID, Predicate: vocabulary.CompanionBondHintResetRevision.String(),
+						Object: "77", Source: hintSrc, Timestamp: now, Confidence: 1, Context: bondID,
+					},
+				)
+				st.Triples = kept
+				concurrentRev = g.nextBucketRevLocked(bondID)
+				g.mu.Unlock()
+			}
+		}
+		returned, err := authority.ResetHint(ctx, bondID)
+		if err != nil {
+			t.Fatalf("ResetHint under concurrent convergence: %v", err)
+		}
+		if len(g.reconcileLog) != reconcilesBefore+1 {
+			t.Fatalf("reconcile attempts = %d, want 1 (initial conflict only; retry must converge without writing)", len(g.reconcileLog)-reconcilesBefore)
+		}
+		if returned.HintLevel != vocabulary.HintLevelNudge || returned.HintResetRevision != 77 || returned.Revision != concurrentRev {
+			t.Fatalf("ResetHint returned %+v, want level=nudge watermark=77 rev=%d", returned, concurrentRev)
+		}
+	})
+
+	t.Run("AdvanceHint after benign conflict retry returns final bucket-wide revision", func(t *testing.T) {
+		authority, g, bondID := validAuthority(t)
+		var attempts atomic.Int32
+		var afterConflictRev uint64
+		g.beforeReconcile = func(id string, _ uint64) {
+			if id != bondID {
+				return
+			}
+			switch attempts.Add(1) {
+			case 1:
+				g.touchOtherEntity(actorID, 2)
+				g.mu.Lock()
+				afterConflictRev = g.nextBucketRevLocked(bondID)
+				g.mu.Unlock()
+			case 2:
+				g.touchOtherEntity(locationID, 4)
+			}
+		}
+		var returned *Bond
+		err := authority.WithBondTransaction(ctx, bondID, playerID, companionID, func(tx *LadderTransaction) error {
+			var advErr error
+			returned, advErr = tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		})
+		if err != nil {
+			t.Fatalf("AdvanceHint under conflict retry: %v", err)
+		}
+		wantRev := afterConflictRev + 5
+		_, exactRev, err := g.GetEntityExact(ctx, bondID)
+		if err != nil {
+			t.Fatalf("GetEntityExact: %v", err)
+		}
+		if exactRev != wantRev {
+			t.Fatalf("setup exactRev = %d, want %d", exactRev, wantRev)
+		}
+		if returned.HintLevel != vocabulary.HintLevelConnect || returned.Revision != wantRev {
+			t.Fatalf("AdvanceHint returned %+v, want level=connect rev=%d", returned, wantRev)
+		}
+	})
+
+	t.Run("AdvanceHint and ResetHint fail closed when ReconcileAt returns zero revision", func(t *testing.T) {
+		_, baseAdv, bondIDAdv := validAuthority(t)
+		advAuth, err := NewAuthority(&zeroRevisionWriterGraph{authorityGraph: baseAdv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = advAuth.WithBondTransaction(ctx, bondIDAdv, playerID, companionID, func(tx *LadderTransaction) error {
+			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		})
+		if !errors.Is(err, ErrBondIntegrity) {
+			t.Fatalf("AdvanceHint with zero receipt rev = %v, want ErrBondIntegrity", err)
+		}
+
+		baseAuth, baseReset, bondIDReset := validAuthority(t)
+		if err := baseAuth.WithBondTransaction(ctx, bondIDReset, playerID, companionID, func(tx *LadderTransaction) error {
+			_, advErr := tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		}); err != nil {
+			t.Fatalf("setup AdvanceHint: %v", err)
+		}
+		resetAuth, err := NewAuthority(&zeroRevisionWriterGraph{authorityGraph: baseReset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resetAuth.ResetHint(ctx, bondIDReset); !errors.Is(err, ErrBondIntegrity) {
+			t.Fatalf("ResetHint with zero receipt rev = %v, want ErrBondIntegrity", err)
+		}
+	})
+}
+
+type zeroRevisionWriterGraph struct {
+	*authorityGraph
+}
+
+func (g *zeroRevisionWriterGraph) ReconcileAt(
+	ctx context.Context, target projectioncontract.Target, id string, expectedRevision uint64, triples []message.Triple,
+) (*graph.EntityState, uint64, error) {
+	st, _, err := g.authorityGraph.ReconcileAt(ctx, target, id, expectedRevision, triples)
+	return st, 0, err
 }

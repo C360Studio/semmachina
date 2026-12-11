@@ -173,7 +173,8 @@ func (s *fakeStore) Reconcile(
 	entityID string,
 	triples []message.Triple,
 ) (*graph.EntityState, error) {
-	return s.ReconcileAt(ctx, target, entityID, 0, triples)
+	st, _, err := s.ReconcileAt(ctx, target, entityID, 0, triples)
+	return st, err
 }
 
 func (s *fakeStore) ReconcileAt(
@@ -182,26 +183,26 @@ func (s *fakeStore) ReconcileAt(
 	entityID string,
 	expectedRevision uint64,
 	triples []message.Triple,
-) (*graph.EntityState, error) {
+) (*graph.EntityState, uint64, error) {
 	s.merges++
 	s.mergesBySubject[entityID]++
 	s.journal.add("merge " + entityID)
 	if s.mergeErr != nil {
-		return nil, s.mergeErr
+		return nil, 0, s.mergeErr
 	}
 	if target.Contract == "" || target.Group == "" {
-		return nil, errors.New("reconcile requires a contract and group")
+		return nil, 0, errors.New("reconcile requires a contract and group")
 	}
 	stored, ok := s.entities[entityID]
 	if !ok {
-		return nil, fmt.Errorf("merge into %s: %w", entityID, graphio.ErrEntityNotFound)
+		return nil, 0, fmt.Errorf("merge into %s: %w", entityID, graphio.ErrEntityNotFound)
 	}
 	currentRev := s.revisions[entityID]
 	if currentRev == 0 {
 		currentRev = 1
 	}
 	if expectedRevision != 0 && expectedRevision != currentRev {
-		return nil, &projection.MutationError{
+		return nil, 0, &projection.MutationError{
 			Operation: projection.MutationOperationReconcile,
 			Kind:      projection.MutationRevisionConflict,
 			Err:       fmt.Errorf("stale revision %d != %d", expectedRevision, currentRev),
@@ -209,7 +210,7 @@ func (s *fakeStore) ReconcileAt(
 	}
 	for _, triple := range triples {
 		if triple.Subject != entityID {
-			return nil, fmt.Errorf("triple %q targets %q, not %q", triple.Predicate, triple.Subject, entityID)
+			return nil, 0, fmt.Errorf("triple %q targets %q, not %q", triple.Predicate, triple.Subject, entityID)
 		}
 		// EVERY prior value of the predicate is dropped, not just the first.
 		kept := stored.Triples[:0]
@@ -220,8 +221,9 @@ func (s *fakeStore) ReconcileAt(
 		}
 		stored.Triples = append(kept, triple)
 	}
-	s.revisions[entityID] = currentRev + 1
-	return clone(stored), nil
+	nextRev := currentRev + 1
+	s.revisions[entityID] = nextRev
+	return clone(stored), nextRev, nil
 }
 
 // turnEntities lists the TURN entities the store holds. The store is seeded
@@ -255,7 +257,8 @@ func (s *appendingStore) Reconcile(
 	entityID string,
 	triples []message.Triple,
 ) (*graph.EntityState, error) {
-	return s.ReconcileAt(ctx, target, entityID, 0, triples)
+	st, _, err := s.ReconcileAt(ctx, target, entityID, 0, triples)
+	return st, err
 }
 
 func (s *appendingStore) ReconcileAt(
@@ -264,17 +267,17 @@ func (s *appendingStore) ReconcileAt(
 	entityID string,
 	_ uint64,
 	triples []message.Triple,
-) (*graph.EntityState, error) {
+) (*graph.EntityState, uint64, error) {
 	s.merges++
 	s.mergesBySubject[entityID]++
 	s.journal.add("merge " + entityID)
 	stored, ok := s.entities[entityID]
 	if !ok {
-		return nil, fmt.Errorf("merge into %s: %w", entityID, graphio.ErrEntityNotFound)
+		return nil, 0, fmt.Errorf("merge into %s: %w", entityID, graphio.ErrEntityNotFound)
 	}
 	stored.Triples = append(stored.Triples, triples...)
 	s.revisions[entityID]++
-	return clone(stored), nil
+	return clone(stored), s.revisions[entityID], nil
 }
 
 // fakeActions is an in-memory ActionStore that keeps the one property the

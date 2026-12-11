@@ -469,19 +469,20 @@ type failPlayerPointerStore struct {
 func (s *failPlayerPointerStore) Reconcile(
 	ctx context.Context, target projectioncontract.Target, entityID string, desired []message.Triple,
 ) (*graph.EntityState, error) {
-	return s.ReconcileAt(ctx, target, entityID, 0, desired)
+	st, _, err := s.ReconcileAt(ctx, target, entityID, 0, desired)
+	return st, err
 }
 
 func (s *failPlayerPointerStore) ReconcileAt(
 	ctx context.Context, target projectioncontract.Target, entityID string, expectedRevision uint64, desired []message.Triple,
-) (*graph.EntityState, error) {
+) (*graph.EntityState, uint64, error) {
 	if s.beforeReconcileAt != nil {
 		fn := s.beforeReconcileAt
 		s.beforeReconcileAt = nil
 		fn(target, entityID, expectedRevision)
 	}
 	if s.failPointer.Load() && entityID == s.playerID && target == projectioncontract.PlayerResolvedTurn {
-		return nil, errors.New("injected player resolved-pointer failure")
+		return nil, 0, errors.New("injected player resolved-pointer failure")
 	}
 	return s.Store.ReconcileAt(ctx, target, entityID, expectedRevision, desired)
 }

@@ -40,7 +40,7 @@ type exactGraphReader interface {
 }
 
 type exactGraphWriter interface {
-	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, error)
+	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, uint64, error)
 }
 
 var (
@@ -426,7 +426,7 @@ func (a *Authority) advanceHintLocked(
 		if bond.Revision == 0 {
 			return integrity("bond %s lacks an authoritative revision for conditional hint advance", bond.ID)
 		}
-		_, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+		_, rev, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
 			bondHintTriples(bond.ID, hintSource, next, bond.HintResetRevision, time.Now().UTC()))
 		if isCommitUnknown(writeErr) {
 			if fresh, _, readErr := a.validateBond(ctx, bond.ID, bond.PlayerID, bond.CharacterID); readErr == nil &&
@@ -438,8 +438,11 @@ func (a *Authority) advanceHintLocked(
 		if writeErr != nil {
 			return writeErr
 		}
+		if rev == 0 {
+			return integrity("bond %s reconcile returned zero authoritative revision", bond.ID)
+		}
 		bond.HintLevel = next
-		bond.Revision++
+		bond.Revision = rev
 		return nil
 	})
 	if err != nil {
@@ -485,7 +488,7 @@ func (a *Authority) resetHintLocked(ctx context.Context, bond *Bond, hintSource 
 		if bond.Revision == 0 {
 			return integrity("bond %s lacks an authoritative revision for conditional hint reset", bond.ID)
 		}
-		_, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+		_, rev, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
 			bondHintTriples(bond.ID, hintSource, vocabulary.HintLevelNudge, bond.HintResetRevision, time.Now().UTC()))
 		if isCommitUnknown(writeErr) {
 			if fresh, _, readErr := a.validateBond(ctx, bond.ID, bond.PlayerID, bond.CharacterID); readErr == nil &&
@@ -497,8 +500,11 @@ func (a *Authority) resetHintLocked(ctx context.Context, bond *Bond, hintSource 
 		if writeErr != nil {
 			return writeErr
 		}
+		if rev == 0 {
+			return integrity("bond %s reconcile returned zero authoritative revision", bond.ID)
+		}
 		bond.HintLevel = vocabulary.HintLevelNudge
-		bond.Revision++
+		bond.Revision = rev
 		return nil
 	})
 	if err != nil {
@@ -554,7 +560,7 @@ func (a *Authority) ResetHintForKnowledge(ctx context.Context, companionID strin
 		if bond.Revision == 0 {
 			return integrity("bond %s lacks an authoritative revision for conditional hint reset", bond.ID)
 		}
-		_, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+		_, _, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
 			bondHintTriples(bond.ID, hintSource, vocabulary.HintLevelNudge, knowledgeRev, time.Now().UTC()))
 		if isCommitUnknown(writeErr) {
 			if fresh, _, rereadErr := a.validateBond(ctx, bondID, "", companionID); rereadErr == nil {

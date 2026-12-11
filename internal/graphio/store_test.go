@@ -460,7 +460,7 @@ func TestGetEntityExactAndReconcileAt_FencesRevisionAndPreservesMutationRevision
 		t.Fatalf("GetEntityExact = (%v, %d), want (%s, 42)", entity, rev, testEntityID)
 	}
 
-	_, err = store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, testEntityID, rev, nil)
+	_, _, err = store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, testEntityID, rev, nil)
 	if err == nil {
 		t.Fatal("ReconcileAt succeeded on stale revision")
 	}
@@ -661,7 +661,7 @@ func TestReconcile_PreliminaryReadFailureSendsZeroMutations(t *testing.T) {
 			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
 				mutations := &fakeMutations{readErr: tc.readErr}
 				store := newStore(t, &fakeRequester{}, mutations)
-				_, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, mode.rev, desired)
+				_, _, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, mode.rev, desired)
 				if err == nil {
 					t.Fatal("ReconcileAt succeeded after preliminary read failure")
 				}
@@ -802,7 +802,8 @@ func TestReconcile_CommitUnknownWithConcurrentThirdSourceFailsClosed(t *testing.
 		{
 			name: "ReconcileAt",
 			call: func(store *graphio.Store) (*graph.EntityState, error) {
-				return store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, 9, []message.Triple{tripleB})
+				st, _, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, 9, []message.Triple{tripleB})
+				return st, err
 			},
 		},
 	} {
@@ -842,4 +843,87 @@ func TestReconcile_CommitUnknownWithConcurrentThirdSourceFailsClosed(t *testing.
 			}
 		})
 	}
+}
+
+// spec: graph-projection-writes / Reconciliation is complete and revision-aware
+func TestReconcileAt_ReturnsAuthoritativeReceiptRevisionAndRejectsZeroRevision(t *testing.T) {
+	campaignID := "c360.local.world1.engine.campaign.main"
+	desired := []message.Triple{{
+		Subject: campaignID, Predicate: "campaign.import.completed", Object: "2026-12-10T12:00:00Z",
+		Source: "writer-a", Context: campaignID, Timestamp: testTime, Confidence: 1,
+	}}
+	withImport := func() *graph.EntityState {
+		entity := legacyCampaignEntity(campaignID)
+		entity.Triples = append(entity.Triples, desired...)
+		return entity
+	}
+
+	t.Run("returns non-sequential bucket-wide receipt revision", func(t *testing.T) {
+		mutations := &fakeMutations{
+			exact:            &graph.ExactEntity{Entity: legacyCampaignEntity(campaignID), KVRevision: 9},
+			reconcileReceipt: projection.MutationReceipt{Entity: withImport(), KVRevision: 27},
+		}
+		store := newStore(t, &fakeRequester{}, mutations)
+		entity, rev, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, 9, desired)
+		if err != nil {
+			t.Fatalf("ReconcileAt: %v", err)
+		}
+		if entity == nil || rev != 27 {
+			t.Fatalf("ReconcileAt = (%v, %d), want non-nil entity at rev 27", entity, rev)
+		}
+	})
+
+	t.Run("returns unchanged receipt revision without incrementing", func(t *testing.T) {
+		mutations := &fakeMutations{
+			exact:            &graph.ExactEntity{Entity: withImport(), KVRevision: 15},
+			reconcileReceipt: projection.MutationReceipt{Entity: withImport(), KVRevision: 15},
+		}
+		store := newStore(t, &fakeRequester{}, mutations)
+		_, rev, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, 15, desired)
+		if err != nil {
+			t.Fatalf("ReconcileAt unchanged: %v", err)
+		}
+		if rev != 15 {
+			t.Fatalf("unchanged ReconcileAt rev = %d, want 15", rev)
+		}
+	})
+
+	t.Run("returns authoritative reread revision on commit-unknown recovery", func(t *testing.T) {
+		scripted := &scriptedMutations{
+			reads: []*graph.ExactEntity{
+				{Entity: legacyCampaignEntity(campaignID), KVRevision: 9},
+				{Entity: withImport(), KVRevision: 31},
+			},
+			onStep: func(_ int, _ projection.ReconcileMutation) (projection.MutationReceipt, error) {
+				return projection.MutationReceipt{}, &projection.MutationError{
+					Operation: projection.MutationOperationReconcile,
+					Kind:      projection.MutationCommitUnknown,
+					Commit:    projection.CommitUnknown,
+					Err:       errors.New("reply lost"),
+				}
+			},
+		}
+		store, err := graphio.NewStoreWithMutationClient(&fakeRequester{}, scripted)
+		if err != nil {
+			t.Fatalf("NewStoreWithMutationClient: %v", err)
+		}
+		_, rev, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, 9, desired)
+		if err != nil {
+			t.Fatalf("ReconcileAt commit-unknown recovery: %v", err)
+		}
+		if rev != 31 {
+			t.Fatalf("commit-unknown recovered rev = %d, want 31", rev)
+		}
+	})
+
+	t.Run("rejects zero KVRevision receipt", func(t *testing.T) {
+		mutations := &fakeMutations{
+			exact:            &graph.ExactEntity{Entity: legacyCampaignEntity(campaignID), KVRevision: 9},
+			reconcileReceipt: projection.MutationReceipt{Entity: withImport(), KVRevision: 0},
+		}
+		store := newStore(t, &fakeRequester{}, mutations)
+		if _, rev, err := store.ReconcileAt(t.Context(), projectioncontract.CampaignImport, campaignID, 9, desired); err == nil || rev != 0 {
+			t.Fatalf("ReconcileAt with zero receipt rev = (rev=%d, err=%v), want error", rev, err)
+		}
+	})
 }

@@ -549,20 +549,22 @@ func (s *Store) EntitiesByPredicateValue(
 // commit-unknown errors are returned unchanged for caller-level reread and
 // recomputation; Store never retries a mutation blindly.
 func (s *Store) Reconcile(ctx context.Context, target projectioncontract.Target, entityID string, desired []message.Triple) (*graph.EntityState, error) {
-	return s.ReconcileAt(ctx, target, entityID, 0, desired)
+	entity, _, err := s.ReconcileAt(ctx, target, entityID, 0, desired)
+	return entity, err
 }
 
 // ReconcileAt makes one declared predicate group equal the complete desired set
-// fenced at expectedRevision (obtained from GetEntityExact). When
+// fenced at expectedRevision (obtained from GetEntityExact) and returns the
+// reconciled entity alongside its authoritative KV revision. When
 // expectedRevision is 0, SemEngine's mutation client fences at the revision it
 // reads. Preserves the wrapped SemEngine *projection.MutationError so callers
 // inspect MutationRevisionConflict directly.
-func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Target, entityID string, expectedRevision uint64, desired []message.Triple) (*graph.EntityState, error) {
+func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Target, entityID string, expectedRevision uint64, desired []message.Triple) (*graph.EntityState, uint64, error) {
 	if entityID == "" {
-		return nil, errors.New("reconcile requires an entity id")
+		return nil, 0, errors.New("reconcile requires an entity id")
 	}
 	if target.Contract == "" || target.Group == "" {
-		return nil, errors.New("reconcile requires a projection contract and group")
+		return nil, 0, errors.New("reconcile requires a projection contract and group")
 	}
 	predicates := projectioncontract.Predicates(target)
 	fencedRevision := expectedRevision
@@ -571,25 +573,28 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 		var mutationErr *projection.MutationError
 		if (errors.As(readErr, &mutationErr) && mutationErr.Kind == projection.MutationNotFound) ||
 			codeOf(readErr) == graph.ErrorCodeEntityNotFound {
-			return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, readErr)
+			return nil, 0, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, readErr)
 		}
-		return nil, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, readErr)
+		return nil, 0, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, readErr)
 	}
 	if exact == nil || exact.Entity == nil || exact.KVRevision == 0 {
-		return nil, fmt.Errorf("reconcile %s/%s into %s: invalid exact authority response", target.Contract, target.Group, entityID)
+		return nil, 0, fmt.Errorf("reconcile %s/%s into %s: invalid exact authority response", target.Contract, target.Group, entityID)
 	}
 	if expectedRevision != 0 && expectedRevision != exact.KVRevision {
 		// Delegate stale-revision rejection to the canonical mutation client so
 		// callers receive the exact SemEngine MutationRevisionConflict error.
 		meta := reconcileMetadataForSource(firstSource(desired), desired)
-		_, err := s.mutations.Reconcile(ctx, projection.ReconcileMutation{
+		receipt, err := s.mutations.Reconcile(ctx, projection.ReconcileMutation{
 			Contract: target.Contract, Group: target.Group, EntityID: entityID,
 			ExpectedRevision: expectedRevision, Desired: desired, Metadata: meta,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, err)
+			return nil, 0, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, err)
 		}
-		return exact.Entity.Clone(), nil
+		if receipt.Entity == nil || receipt.KVRevision == 0 {
+			return nil, 0, fmt.Errorf("reconcile %s/%s into %s returned incomplete receipt", target.Contract, target.Group, entityID)
+		}
+		return receipt.Entity.Clone(), receipt.KVRevision, nil
 	}
 	if fencedRevision == 0 {
 		fencedRevision = exact.KVRevision
@@ -631,31 +636,34 @@ func (s *Store) ReconcileAt(ctx context.Context, target projectioncontract.Targe
 		if err != nil {
 			var mutationErr *projection.MutationError
 			if errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationNotFound {
-				return nil, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, err)
+				return nil, 0, fmt.Errorf("reconcile %s/%s into %s: %w: %w", target.Contract, target.Group, entityID, ErrEntityNotFound, err)
 			}
 			if errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationCommitUnknown {
 				if rechecked, rereadErr := s.mutations.ReadAuthoritative(ctx, entityID); rereadErr == nil && rechecked != nil &&
-					groupMatches(rechecked.Entity, expectedIntermediate, predicates) {
+					rechecked.KVRevision != 0 && groupMatches(rechecked.Entity, expectedIntermediate, predicates) {
 					latest = rechecked.Entity.Clone()
 					fencedRevision = rechecked.KVRevision
 					continue
 				}
 			}
-			return nil, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, err)
+			return nil, 0, fmt.Errorf("reconcile %s/%s into %s: %w", target.Contract, target.Group, entityID, err)
 		}
 		if receipt.Entity == nil {
-			return nil, fmt.Errorf("reconcile %s/%s into %s returned no entity", target.Contract, target.Group, entityID)
+			return nil, 0, fmt.Errorf("reconcile %s/%s into %s returned no entity", target.Contract, target.Group, entityID)
+		}
+		if receipt.KVRevision == 0 {
+			return nil, 0, fmt.Errorf("reconcile %s/%s into %s returned zero revision", target.Contract, target.Group, entityID)
 		}
 		if !groupMatchesSource(receipt.Entity, source, expectedDesired, predicates) {
-			return nil, fmt.Errorf("reconcile %s/%s into %s did not converge to desired group", target.Contract, target.Group, entityID)
+			return nil, 0, fmt.Errorf("reconcile %s/%s into %s did not converge to desired group", target.Contract, target.Group, entityID)
 		}
 		latest = receipt.Entity.Clone()
 		fencedRevision = receipt.KVRevision
 	}
 	if !groupMatches(latest, expectedWholeGroup, predicates) {
-		return nil, fmt.Errorf("reconcile %s/%s into %s did not converge to complete desired group", target.Contract, target.Group, entityID)
+		return nil, 0, fmt.Errorf("reconcile %s/%s into %s did not converge to complete desired group", target.Contract, target.Group, entityID)
 	}
-	return latest, nil
+	return latest, fencedRevision, nil
 }
 
 func canonicalDesiredTriples(desired []message.Triple) []message.Triple {

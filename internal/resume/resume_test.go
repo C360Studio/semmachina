@@ -91,12 +91,16 @@ func (f *fakeTurns) GetEntityExact(_ context.Context, id string) (*graph.EntityS
 
 func (f *fakeTurns) ReconcileAt(
 	ctx context.Context, target projectioncontract.Target, entityID string, expectedRevision uint64, triples []message.Triple,
-) (*graph.EntityState, error) {
+) (*graph.EntityState, uint64, error) {
 	if f.revs != nil && expectedRevision != 0 && f.revs[entityID] != 0 && f.revs[entityID] != expectedRevision {
-		return nil, errors.New("stale revision")
+		return nil, 0, errors.New("stale revision")
 	}
 	res, err := f.Reconcile(ctx, target, entityID, triples)
-	if err == nil && f.exact != nil {
+	if err != nil {
+		return nil, 0, err
+	}
+	var rev uint64 = 1
+	if f.exact != nil {
 		if ent, ok := f.exact[entityID]; ok {
 			for _, tr := range triples {
 				kept := ent.Triples[:0]
@@ -111,9 +115,10 @@ func (f *fakeTurns) ReconcileAt(
 				f.revs = map[string]uint64{}
 			}
 			f.revs[entityID]++
+			rev = f.revs[entityID]
 		}
 	}
-	return res, err
+	return res, rev, nil
 }
 
 func (f *fakeTurns) EntitiesWithPrefix(

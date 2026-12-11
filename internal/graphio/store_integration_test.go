@@ -171,14 +171,15 @@ func TestIntegrationStore_ReconcileAtRejectsStaleRevisionAndPreservesNewerFact(t
 		t.Fatalf("GetEntityExact: %v", err)
 	}
 	firstInstant := "2026-12-07T12:00:01Z"
-	if _, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, rev1, []message.Triple{
+	_, revAfterA, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, rev1, []message.Triple{
 		{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: firstInstant, Source: "writer-a", Timestamp: at, Confidence: 1, Context: campaignID},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("writer-a ReconcileAt(%d): %v", rev1, err)
 	}
 
 	// Writer B uses stale rev1 and must be refused with MutationRevisionConflict.
-	_, staleErr := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, rev1, []message.Triple{
+	_, _, staleErr := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, rev1, []message.Triple{
 		{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: "2026-12-07T12:00:99Z", Source: "writer-b", Timestamp: at, Confidence: 1, Context: campaignID},
 	})
 	if staleErr == nil {
@@ -189,13 +190,13 @@ func TestIntegrationStore_ReconcileAtRejectsStaleRevisionAndPreservesNewerFact(t
 		t.Fatalf("stale error = %v, want wrapped MutationError(MutationRevisionConflict)", staleErr)
 	}
 
-	// Confirm Writer A's newer fact survived untouched.
+	// Confirm Writer A's newer fact survived untouched and ReconcileAt reported exact rev2.
 	after, rev2, err := store.GetEntityExact(ctx, campaignID)
 	if err != nil {
 		t.Fatalf("GetEntityExact after conflict: %v", err)
 	}
-	if rev2 <= rev1 {
-		t.Fatalf("revision did not advance: rev1=%d rev2=%d", rev1, rev2)
+	if rev2 <= rev1 || revAfterA != rev2 {
+		t.Fatalf("revision mismatch: rev1=%d revAfterA=%d rev2=%d", rev1, revAfterA, rev2)
 	}
 	got, ok := after.GetPropertyValue(vocabulary.CampaignImportCompleted.String())
 	if !ok || got != firstInstant {
@@ -338,7 +339,7 @@ func TestIntegrationStore_ProtectedPredicateUnauthorizedWriteRefusedAndFactSurvi
 
 	for _, tc := range attempts {
 		t.Run(tc.name, func(t *testing.T) {
-			_, writeErr := store.ReconcileAt(ctx, tc.target, tc.entityID, tc.rev, []message.Triple{
+			_, _, writeErr := store.ReconcileAt(ctx, tc.target, tc.entityID, tc.rev, []message.Triple{
 				{Subject: tc.entityID, Predicate: tc.predicate.String(), Object: tc.forged, Source: "unauthorized", Timestamp: at, Confidence: 1, Context: tc.entityID},
 			})
 			if writeErr == nil {
@@ -416,7 +417,7 @@ func TestIntegrationStore_EmptyClearSourceChangeAndSiblingPreservationAgainstRea
 	if val, ok := afterB.GetPropertyValue(vocabulary.CampaignImportCompleted.String()); !ok || val != "2026-12-07T12:00:02Z" {
 		t.Fatalf("campaign.import.completed after Reconcile = (%v, %v), want 2026-12-07T12:00:02Z", val, ok)
 	}
-	if _, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, revAfterB, []message.Triple{
+	if _, _, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, revAfterB, []message.Triple{
 		{Subject: campaignID, Predicate: vocabulary.CampaignImportCompleted.String(), Object: "2026-12-07T12:00:02.5Z", Source: "writer-a", Timestamp: at, Confidence: 1, Context: campaignID},
 	}); err != nil {
 		t.Fatalf("ReconcileAt cross-source replacement: %v", err)
@@ -449,7 +450,7 @@ func TestIntegrationStore_EmptyClearSourceChangeAndSiblingPreservationAgainstRea
 	if err != nil {
 		t.Fatalf("GetEntityExact writer-b: %v", err)
 	}
-	if _, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, revB, nil); err != nil {
+	if _, _, err := store.ReconcileAt(ctx, projectioncontract.CampaignImport, campaignID, revB, nil); err != nil {
 		t.Fatalf("ReconcileAt empty clear: %v", err)
 	}
 	afterClearB, _, err := store.GetEntityExact(ctx, campaignID)
@@ -563,7 +564,7 @@ func TestIntegrationStore_PreliminaryReadFailureAndIntegerRollAgainstRealSemEngi
 			if err != nil {
 				t.Fatalf("NewStoreWithMutationClient: %v", err)
 			}
-			_, err = failingStore.ReconcileAt(ctx, projectioncontract.TurnRoll, turnID, tc.rev, rollTriples(9, "writer-b"))
+			_, _, err = failingStore.ReconcileAt(ctx, projectioncontract.TurnRoll, turnID, tc.rev, rollTriples(9, "writer-b"))
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 			}

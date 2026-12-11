@@ -118,7 +118,7 @@ func (s *hookedStore) ReconcileAt(
 	entityID string,
 	expectedRevision uint64,
 	triples []message.Triple,
-) (*graph.EntityState, error) {
+) (*graph.EntityState, uint64, error) {
 	if s.beforeReconcileAt != nil {
 		fn := s.beforeReconcileAt
 		s.beforeReconcileAt = nil

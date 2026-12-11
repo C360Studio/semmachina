@@ -55,7 +55,7 @@ type Store interface {
 	// Reconcile writes one complete declared predicate group.
 	Reconcile(context.Context, projectioncontract.Target, string, []message.Triple) (*graph.EntityState, error)
 	// ReconcileAt writes one complete declared predicate group fenced at expectedRevision.
-	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, error)
+	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, uint64, error)
 }
 
 // The claim above, enforced by the compiler rather than by a doc comment.
@@ -320,7 +320,7 @@ func (r *Recorder) pointPlayerAtTurn(ctx context.Context, playerID string, accep
 		if err != nil {
 			return err
 		}
-		if _, err := r.store.ReconcileAt(ctx, projectioncontract.PlayerCurrentTurn, playerID, playerRev, triples); err != nil {
+		if _, _, err := r.store.ReconcileAt(ctx, projectioncontract.PlayerCurrentTurn, playerID, playerRev, triples); err != nil {
 			if isRevisionConflict(err) {
 				continue
 			}
@@ -852,7 +852,7 @@ func (r *Recorder) transition(
 		if err != nil {
 			return Transition{}, err
 		}
-		if _, err := r.store.ReconcileAt(ctx, projectioncontract.TurnPhaseState, turnEntityID, fenceRev, triples); err != nil {
+		if _, _, err := r.store.ReconcileAt(ctx, projectioncontract.TurnPhaseState, turnEntityID, fenceRev, triples); err != nil {
 			if expectedRevision == 0 && isRevisionConflict(err) {
 				continue
 			}
@@ -1016,7 +1016,7 @@ func (r *Recorder) repairResolvedPointer(
 		if err != nil {
 			return err
 		}
-		if _, err := r.store.ReconcileAt(ctx, projectioncontract.PlayerResolvedTurn, playerID, playerRev, triples); err != nil {
+		if _, _, err := r.store.ReconcileAt(ctx, projectioncontract.PlayerResolvedTurn, playerID, playerRev, triples); err != nil {
 			if isRevisionConflict(err) {
 				continue
 			}
