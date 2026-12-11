@@ -103,6 +103,10 @@ type ChatCompletionResponse struct {
 	Choices    []Choice `json:"choices"`
 	Usage      *Usage   `json:"usage,omitempty"`
 	UsageError string   `json:"-"`
+	// RawJSON carries the original accepted wire JSON body (<= MaxResponseBytes)
+	// populated by DecodeChatCompletionResponse so durable recovery can persist
+	// already-bounded wire bytes without re-encoding expansion.
+	RawJSON []byte `json:"-"`
 }
 
 // Choice is one completion candidate in a ChatCompletionResponse.

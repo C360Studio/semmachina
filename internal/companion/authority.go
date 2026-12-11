@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/projection"
 	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -25,31 +27,44 @@ import (
 // ErrBondIntegrity marks permanent malformed or ambiguous bond state.
 var ErrBondIntegrity = errors.New("companion bond integrity failure")
 
+const hintLadderSource = payload.CompanionHintLadderSource
+
 // Graph is the authoritative NATS-direct bond read surface.
 type Graph interface {
 	GetEntity(context.Context, string) (*graph.EntityState, error)
 	EntitiesByPredicateValue(context.Context, string, string, int) ([]string, error)
 }
 
-type graphWriter interface {
-	Reconcile(context.Context, projectioncontract.Target, string, []message.Triple) (*graph.EntityState, error)
+type exactGraphReader interface {
+	GetEntityExact(context.Context, string) (*graph.EntityState, uint64, error)
 }
 
-var _ Graph = (*graphio.Store)(nil)
+type exactGraphWriter interface {
+	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, error)
+}
+
+var (
+	_ Graph            = (*graphio.Store)(nil)
+	_ exactGraphReader = (*graphio.Store)(nil)
+	_ exactGraphWriter = (*graphio.Store)(nil)
+)
 
 // Bond is the verified structural relationship used by every authorization path.
 type Bond struct {
 	ID, PlayerID, CharacterID string
 	Policy                    vocabulary.CompanionPolicy
 	HintLevel                 vocabulary.HintLevel
+	Revision                  uint64
+	HintResetRevision         uint64
 }
 
 // LadderTransaction is the single process-local critical section for one
 // bond's read/decide/commit sequence. Callers must not retain it after the
 // callback passed to WithBondTransaction returns.
 type LadderTransaction struct {
-	authority *Authority
-	bond      *Bond
+	authority  *Authority
+	bond       *Bond
+	hintSource string
 }
 
 // Bond returns the freshly validated bond snapshot owned by this transaction.
@@ -60,7 +75,7 @@ func (t *LadderTransaction) Bond() Bond { return *t.bond }
 func (t *LadderTransaction) AdvanceHint(
 	ctx context.Context, emitted vocabulary.HintLevel,
 ) (*Bond, error) {
-	return t.authority.advanceHintLocked(ctx, t.bond, emitted)
+	return t.authority.advanceHintLocked(ctx, t.bond, t.hintSource, emitted)
 }
 
 // Authority is the one graph-backed interpreter of companion bonds.
@@ -95,11 +110,11 @@ func (a *Authority) WithBondTransaction(
 	lock := lockForBond(bondID)
 	lock.Lock()
 	defer lock.Unlock()
-	bond, err := a.ValidateBond(ctx, bondID, expectedPlayerID, expectedCompanionID)
+	bond, hintSource, err := a.validateBond(ctx, bondID, expectedPlayerID, expectedCompanionID)
 	if err != nil {
 		return err
 	}
-	return fn(&LadderTransaction{authority: a, bond: bond})
+	return fn(&LadderTransaction{authority: a, bond: bond, hintSource: hintSource})
 }
 
 // ValidateCompanionBond implements epistemic.CompanionBondValidator using the
@@ -130,122 +145,253 @@ func (a *Authority) ActiveBondForPlayer(ctx context.Context, playerID string) (*
 	}
 }
 
-// ValidateBond re-reads and verifies the complete bond and its referents.
+func (a *Authority) readBondState(ctx context.Context, bondID string) (*graph.EntityState, uint64, error) {
+	var (
+		state *graph.EntityState
+		rev   uint64
+		err   error
+	)
+	if exact, ok := a.graph.(exactGraphReader); ok {
+		state, rev, err = exact.GetEntityExact(ctx, bondID)
+	} else {
+		state, err = a.graph.GetEntity(ctx, bondID)
+	}
+	if err != nil {
+		if errors.Is(err, graphio.ErrEntityNotFound) {
+			return nil, 0, integrity("bond %s is missing", bondID)
+		}
+		return nil, 0, fmt.Errorf("read companion bond %s: %w", bondID, err)
+	}
+	if state == nil {
+		return nil, 0, integrity("bond %s is missing", bondID)
+	}
+	return state, rev, nil
+}
+
+// ValidateBond re-reads and verifies the complete bond and its referents
+// without mutating graph state.
 func (a *Authority) ValidateBond(
 	ctx context.Context, bondID, expectedPlayerID, expectedCompanionID string,
 ) (*Bond, error) {
+	bond, _, err := a.validateBond(ctx, bondID, expectedPlayerID, expectedCompanionID)
+	return bond, err
+}
+
+func (a *Authority) validateBond(
+	ctx context.Context, bondID, expectedPlayerID, expectedCompanionID string,
+) (*Bond, string, error) {
 	if err := requireKindID("bond_id", bondID, vocabulary.EntityKindCompanionBond); err != nil {
-		return nil, integrity("%v", err)
-	}
-	state, err := a.graph.GetEntity(ctx, bondID)
-	if err != nil {
-		if errors.Is(err, graphio.ErrEntityNotFound) {
-			return nil, integrity("bond %s is missing", bondID)
-		}
-		return nil, fmt.Errorf("read companion bond %s: %w", bondID, err)
-	}
-	if state == nil {
-		return nil, integrity("bond %s is missing", bondID)
+		return nil, "", integrity("%v", err)
 	}
 	expectedTemplate, err := a.campaignTemplateID(ctx, bondID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	state, rev, err := a.readBondState(ctx, bondID)
+	if err != nil {
+		return nil, "", err
 	}
 	if err := requireStateKind(state, vocabulary.EntityKindCompanionBond, expectedTemplate); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	playerID, err := exactImportedString(state, vocabulary.CompanionBondPlayer, expectedTemplate)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	companionID, err := exactImportedString(state, vocabulary.CompanionBondCharacter, expectedTemplate)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	policyText, err := exactImportedString(state, vocabulary.CompanionBondPolicy, expectedTemplate)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	policy, err := vocabulary.ParseCompanionPolicy(policyText)
 	if err != nil {
-		return nil, integrity("bond %s policy: %v", bondID, err)
+		return nil, "", integrity("bond %s policy: %v", bondID, err)
 	}
-	hintText, err := exactString(state, vocabulary.CompanionBondHintLevel)
+	hint, resetRevision, hintSource, err := inspectBondHintGroup(state, expectedTemplate)
 	if err != nil {
-		return nil, err
-	}
-	hint, err := vocabulary.ParseHintLevel(hintText)
-	if err != nil {
-		return nil, integrity("bond %s hint level: %v", bondID, err)
+		return nil, "", err
 	}
 	if expectedPlayerID != "" && playerID != expectedPlayerID {
-		return nil, integrity("bond %s names player %s, want %s", bondID, playerID, expectedPlayerID)
+		return nil, "", integrity("bond %s names player %s, want %s", bondID, playerID, expectedPlayerID)
 	}
 	if expectedCompanionID != "" && companionID != expectedCompanionID {
-		return nil, integrity("bond %s names companion %s, want %s", bondID, companionID, expectedCompanionID)
+		return nil, "", integrity("bond %s names companion %s, want %s", bondID, companionID, expectedCompanionID)
 	}
 
 	player, err := a.graph.GetEntity(ctx, playerID)
 	if err != nil {
-		return nil, a.referentError("player", playerID, err)
+		return nil, "", a.referentError("player", playerID, err)
 	}
 	if err := requireStateKind(player, vocabulary.EntityKindPlayer, expectedTemplate); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	controlled, err := exactImportedString(player, vocabulary.PlayerCharacterCurrent, expectedTemplate)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if controlled == companionID {
-		return nil, integrity("companion %s is also player %s's controlled character", companionID, playerID)
+		return nil, "", integrity("companion %s is also player %s's controlled character", companionID, playerID)
 	}
 	companionState, err := a.graph.GetEntity(ctx, companionID)
 	if err != nil {
-		return nil, a.referentError("companion", companionID, err)
+		return nil, "", a.referentError("companion", companionID, err)
 	}
 	if err := requireStateKind(companionState, vocabulary.EntityKindCharacter, expectedTemplate); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	candidateText, err := exactImportedString(companionState, vocabulary.CompanionCandidatePolicy, expectedTemplate)
 	if err != nil {
-		return nil, fmt.Errorf("%w: companion candidate: %v", ErrBondIntegrity, err)
+		return nil, "", fmt.Errorf("%w: companion candidate: %v", ErrBondIntegrity, err)
 	}
 	candidate, err := vocabulary.ParseCompanionPolicy(candidateText)
 	if err != nil {
-		return nil, integrity("companion %s candidate policy: %v", companionID, err)
+		return nil, "", integrity("companion %s candidate policy: %v", companionID, err)
 	}
 	if candidate == vocabulary.CompanionPolicyReactive && policy == vocabulary.CompanionPolicyBoundedInitiative {
-		return nil, integrity("bond %s policy %s is wider than candidate policy %s", bondID, policy, candidate)
+		return nil, "", integrity("bond %s policy %s is wider than candidate policy %s", bondID, policy, candidate)
 	}
 
 	playerBonds, err := a.query(ctx, vocabulary.CompanionBondPlayer, playerID, 2)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(playerBonds) != 1 || playerBonds[0] != bondID {
-		return nil, integrity("player %s has %d active companion bonds", playerID, len(playerBonds))
+		return nil, "", integrity("player %s has %d active companion bonds", playerID, len(playerBonds))
 	}
 	companionBonds, err := a.query(ctx, vocabulary.CompanionBondCharacter, companionID, 2)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(companionBonds) != 1 || companionBonds[0] != bondID {
-		return nil, integrity("companion %s is bonded to %d players", companionID, len(companionBonds))
+		return nil, "", integrity("companion %s is bonded to %d players", companionID, len(companionBonds))
 	}
 	parsedPlayer, _ := types.ParseEntityID(playerID)
 	expectedID, err := world.CompanionBondID(
 		parsedPlayer.Org, parsedPlayer.Platform, parsedPlayer.System, playerID, companionID)
 	if err != nil {
-		return nil, integrity("derive bond identity: %v", err)
+		return nil, "", integrity("derive bond identity: %v", err)
 	}
 	if bondID != expectedID {
-		return nil, integrity("bond id %s does not match deterministic identity %s", bondID, expectedID)
+		return nil, "", integrity("bond id %s does not match deterministic identity %s", bondID, expectedID)
 	}
-	return &Bond{ID: bondID, PlayerID: playerID, CharacterID: companionID, Policy: policy, HintLevel: hint}, nil
+	return &Bond{
+		ID: bondID, PlayerID: playerID, CharacterID: companionID,
+		Policy: policy, HintLevel: hint, Revision: rev, HintResetRevision: resetRevision,
+	}, hintSource, nil
+}
+
+func bondHintTriples(
+	bondID, source string, level vocabulary.HintLevel, resetRevision uint64, at time.Time,
+) []message.Triple {
+	triples := []message.Triple{{
+		Subject: bondID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(level),
+		Source: source, Timestamp: at, Confidence: 1, Context: bondID,
+	}}
+	if resetRevision > 0 {
+		triples = append(triples, message.Triple{
+			Subject: bondID, Predicate: vocabulary.CompanionBondHintResetRevision.String(),
+			Object: strconv.FormatUint(resetRevision, 10),
+			Source: source, Timestamp: at, Confidence: 1, Context: bondID,
+		})
+	}
+	return triples
+}
+
+// inspectBondHintGroup validates the single resident hint-level and optional
+// hint-reset-revision triples on a bond without mutating graph state, and
+// returns the bond's single lifetime reconciliation source namespace.
+//
+// Fresh imports stamp companion.bond.hint-level under companion-hint-ladder
+// with template-version Context. Already-materialized base worlds carry an
+// untouched world-import singleton (template-version Context, zero watermarks)
+// or subsequent runtime writes retaining world-import with bond-ID Context.
+// Mixed sources, duplicate values, invalid provenance, invalid levels, and
+// malformed/zero watermarks are rejected with ErrBondIntegrity.
+func inspectBondHintGroup(
+	state *graph.EntityState, expectedTemplate string,
+) (vocabulary.HintLevel, uint64, string, error) {
+	var (
+		levelTriples []message.Triple
+		wmTriples    []message.Triple
+	)
+	levelPred := vocabulary.CompanionBondHintLevel.String()
+	wmPred := vocabulary.CompanionBondHintResetRevision.String()
+	for _, triple := range state.Triples {
+		switch triple.Predicate {
+		case levelPred:
+			levelTriples = append(levelTriples, triple)
+		case wmPred:
+			wmTriples = append(wmTriples, triple)
+		}
+	}
+	if len(levelTriples) != 1 {
+		return "", 0, "", integrity("entity %s carries %d values for %s, want exactly one",
+			state.ID, len(levelTriples), vocabulary.CompanionBondHintLevel)
+	}
+	if len(wmTriples) > 1 {
+		return "", 0, "", integrity("entity %s carries %d values for %s, want at most one",
+			state.ID, len(wmTriples), vocabulary.CompanionBondHintResetRevision)
+	}
+	levelTriple := levelTriples[0]
+	source := levelTriple.Source
+	if source != hintLadderSource && source != payload.WorldImportSource {
+		return "", 0, "", integrity("entity %s predicate %s has unsupported source %q",
+			state.ID, vocabulary.CompanionBondHintLevel, source)
+	}
+	isRuntimeContext := levelTriple.Context == state.ID
+	if !isRuntimeContext {
+		if err := hasValidTemplateContext(levelTriple, state.ID, expectedTemplate); err != nil {
+			return "", 0, "", err
+		}
+		if len(wmTriples) != 0 {
+			return "", 0, "", integrity("entity %s carries %s alongside an untouched template seed",
+				state.ID, vocabulary.CompanionBondHintResetRevision)
+		}
+	}
+	levelObj, ok := levelTriple.Object.(string)
+	if !ok || strings.TrimSpace(levelObj) == "" {
+		return "", 0, "", integrity("entity %s has non-string or empty %s",
+			state.ID, vocabulary.CompanionBondHintLevel)
+	}
+	level, err := vocabulary.ParseHintLevel(levelObj)
+	if err != nil {
+		return "", 0, "", integrity("bond %s hint level: %v", state.ID, err)
+	}
+	var watermark uint64
+	if len(wmTriples) == 1 {
+		wm := wmTriples[0]
+		if wm.Source != source {
+			return "", 0, "", integrity("entity %s mixes hint sources %q and %q", state.ID, source, wm.Source)
+		}
+		if wm.Context != state.ID {
+			return "", 0, "", integrity("entity %s predicate %s has unexpected context %q, want bond id %q",
+				state.ID, vocabulary.CompanionBondHintResetRevision, wm.Context, state.ID)
+		}
+		wmObj, ok := wm.Object.(string)
+		if !ok || strings.TrimSpace(wmObj) == "" {
+			return "", 0, "", integrity("entity %s has non-string or empty %s",
+				state.ID, vocabulary.CompanionBondHintResetRevision)
+		}
+		parsed, err := strconv.ParseUint(wmObj, 10, 64)
+		if err != nil || parsed == 0 {
+			return "", 0, "", integrity("entity %s has invalid %s %q",
+				state.ID, vocabulary.CompanionBondHintResetRevision, wmObj)
+		}
+		watermark = parsed
+	}
+	return level, watermark, source, nil
+}
+
+func isCommitUnknown(err error) bool {
+	var mutationErr *projection.MutationError
+	return errors.As(err, &mutationErr) && mutationErr.Kind == projection.MutationCommitUnknown
 }
 
 func (a *Authority) advanceHintLocked(
-	ctx context.Context, bond *Bond, emitted vocabulary.HintLevel,
+	ctx context.Context, bond *Bond, hintSource string, emitted vocabulary.HintLevel,
 ) (*Bond, error) {
 	_, next, err := NextHintLevel(emitted)
 	if err != nil {
@@ -258,18 +404,47 @@ func (a *Authority) advanceHintLocked(
 	if next == emitted {
 		return bond, nil
 	}
-	writer, ok := a.graph.(graphWriter)
+	writer, ok := a.graph.(exactGraphWriter)
 	if !ok {
 		return nil, errors.New("companion authority graph is read-only; hint level cannot advance")
 	}
-	_, err = writer.Reconcile(ctx, projectioncontract.CompanionBondHint, bond.ID, []message.Triple{{
-		Subject: bond.ID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(next),
-		Source: "companion-hint-ladder", Timestamp: time.Now().UTC(), Confidence: 1, Context: bond.ID,
-	}})
+	attempt := 0
+	err = graphio.RetryRevisionConflict(ctx, func() error {
+		if attempt > 0 {
+			fresh, freshSource, readErr := a.validateBond(ctx, bond.ID, bond.PlayerID, bond.CharacterID)
+			if readErr != nil {
+				return readErr
+			}
+			if fresh.HintLevel != emitted {
+				return integrity("bond %s hint level changed to %s while committing decision at %s",
+					bond.ID, fresh.HintLevel, emitted)
+			}
+			*bond = *fresh
+			hintSource = freshSource
+		}
+		attempt++
+		if bond.Revision == 0 {
+			return integrity("bond %s lacks an authoritative revision for conditional hint advance", bond.ID)
+		}
+		_, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+			bondHintTriples(bond.ID, hintSource, next, bond.HintResetRevision, time.Now().UTC()))
+		if isCommitUnknown(writeErr) {
+			if fresh, _, readErr := a.validateBond(ctx, bond.ID, bond.PlayerID, bond.CharacterID); readErr == nil &&
+				fresh.HintLevel == next && fresh.HintResetRevision == bond.HintResetRevision {
+				*bond = *fresh
+				return nil
+			}
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		bond.HintLevel = next
+		bond.Revision++
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("advance companion hint level: %w", err)
 	}
-	bond.HintLevel = next
 	return bond, nil
 }
 
@@ -278,30 +453,131 @@ func (a *Authority) ResetHint(ctx context.Context, bondID string) (*Bond, error)
 	lock := lockForBond(bondID)
 	lock.Lock()
 	defer lock.Unlock()
-	bond, err := a.ValidateBond(ctx, bondID, "", "")
+	bond, hintSource, err := a.validateBond(ctx, bondID, "", "")
 	if err != nil {
 		return nil, err
 	}
-	return a.resetHintLocked(ctx, bond)
+	return a.resetHintLocked(ctx, bond, hintSource)
 }
 
-func (a *Authority) resetHintLocked(ctx context.Context, bond *Bond) (*Bond, error) {
+func (a *Authority) resetHintLocked(ctx context.Context, bond *Bond, hintSource string) (*Bond, error) {
 	if bond.HintLevel == vocabulary.HintLevelNudge {
 		return bond, nil
 	}
-	writer, ok := a.graph.(graphWriter)
+	writer, ok := a.graph.(exactGraphWriter)
 	if !ok {
 		return nil, errors.New("companion authority graph is read-only; hint level cannot reset")
 	}
-	_, err := writer.Reconcile(ctx, projectioncontract.CompanionBondHint, bond.ID, []message.Triple{{
-		Subject: bond.ID, Predicate: vocabulary.CompanionBondHintLevel.String(), Object: string(vocabulary.HintLevelNudge),
-		Source: "companion-hint-ladder", Timestamp: time.Now().UTC(), Confidence: 1, Context: bond.ID,
-	}})
+	attempt := 0
+	err := graphio.RetryRevisionConflict(ctx, func() error {
+		if attempt > 0 {
+			fresh, freshSource, readErr := a.validateBond(ctx, bond.ID, bond.PlayerID, bond.CharacterID)
+			if readErr != nil {
+				return readErr
+			}
+			*bond = *fresh
+			hintSource = freshSource
+			if bond.HintLevel == vocabulary.HintLevelNudge {
+				return nil
+			}
+		}
+		attempt++
+		if bond.Revision == 0 {
+			return integrity("bond %s lacks an authoritative revision for conditional hint reset", bond.ID)
+		}
+		_, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+			bondHintTriples(bond.ID, hintSource, vocabulary.HintLevelNudge, bond.HintResetRevision, time.Now().UTC()))
+		if isCommitUnknown(writeErr) {
+			if fresh, _, readErr := a.validateBond(ctx, bond.ID, bond.PlayerID, bond.CharacterID); readErr == nil &&
+				fresh.HintLevel == vocabulary.HintLevelNudge && fresh.HintResetRevision == bond.HintResetRevision {
+				*bond = *fresh
+				return nil
+			}
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		bond.HintLevel = vocabulary.HintLevelNudge
+		bond.Revision++
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("reset companion hint level: %w", err)
 	}
-	bond.HintLevel = vocabulary.HintLevelNudge
 	return bond, nil
+}
+
+// ResetHintForKnowledge conditionally resets a bonded companion's hint ladder to
+// nudge and records knowledgeRev as the monotonic watermark whenever
+// knowledgeRev exceeds the stored watermark (even if already at nudge).
+// Unbonded actors and duplicate or stale knowledge revisions are safe no-ops.
+func (a *Authority) ResetHintForKnowledge(ctx context.Context, companionID string, knowledgeRev uint64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := requireKindID("companion", companionID, vocabulary.EntityKindCharacter); err != nil {
+		return false, err
+	}
+	if knowledgeRev == 0 {
+		return false, errors.New("companion hint reset requires a positive knowledge revision")
+	}
+	bonds, err := a.query(ctx, vocabulary.CompanionBondCharacter, companionID, 2)
+	if err != nil {
+		return false, err
+	}
+	if len(bonds) == 0 {
+		return false, nil
+	}
+	if len(bonds) > 1 {
+		return false, integrity("companion %s is bonded to %d players", companionID, len(bonds))
+	}
+	bondID := bonds[0]
+	writer, ok := a.graph.(exactGraphWriter)
+	if !ok {
+		return false, errors.New("companion authority graph is read-only; hint level cannot reset")
+	}
+
+	lock := lockForBond(bondID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	resetApplied := false
+	err = graphio.RetryRevisionConflict(ctx, func() error {
+		bond, hintSource, readErr := a.validateBond(ctx, bondID, "", companionID)
+		if readErr != nil {
+			return readErr
+		}
+		if knowledgeRev <= bond.HintResetRevision {
+			resetApplied = false
+			return nil
+		}
+		if bond.Revision == 0 {
+			return integrity("bond %s lacks an authoritative revision for conditional hint reset", bond.ID)
+		}
+		_, writeErr := writer.ReconcileAt(ctx, projectioncontract.CompanionBondHint, bond.ID, bond.Revision,
+			bondHintTriples(bond.ID, hintSource, vocabulary.HintLevelNudge, knowledgeRev, time.Now().UTC()))
+		if isCommitUnknown(writeErr) {
+			if fresh, _, rereadErr := a.validateBond(ctx, bondID, "", companionID); rereadErr == nil {
+				if fresh.HintResetRevision == knowledgeRev && fresh.HintLevel == vocabulary.HintLevelNudge {
+					resetApplied = true
+					return nil
+				}
+				if fresh.HintResetRevision > knowledgeRev {
+					resetApplied = false
+					return nil
+				}
+			}
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		resetApplied = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("reset companion hint for knowledge revision %d: %w", knowledgeRev, err)
+	}
+	return resetApplied, nil
 }
 
 // Authorized implements knowledge.ShareAuthorizer. The evidence parameter is
@@ -444,6 +720,29 @@ func requireStateKind(state *graph.EntityState, want vocabulary.EntityKind, expe
 	return nil
 }
 
+func hasValidTemplateContext(triple message.Triple, entityID, expectedTemplate string) error {
+	if strings.TrimSpace(triple.Context) == "" {
+		return integrity("entity %s predicate %s lacks template provenance context", entityID, triple.Predicate)
+	}
+	if _, err := types.ParseEntityID(entityID); err != nil {
+		return integrity("entity %s provenance cannot be matched to its identity: %v", entityID, err)
+	}
+	provenance := strings.SplitN(triple.Context, "@", 2)
+	if len(provenance) != 2 || provenance[0] != expectedTemplate || strings.TrimSpace(provenance[1]) == "" {
+		return integrity("entity %s predicate %s has inconsistent template provenance %q, want %q",
+			entityID, triple.Predicate, triple.Context, expectedTemplate)
+	}
+	return nil
+}
+
+func hasValidImportProvenance(triple message.Triple, entityID, expectedTemplate string) error {
+	if triple.Source != payload.WorldImportSource {
+		return integrity("entity %s predicate %s lacks world-import template provenance",
+			entityID, triple.Predicate)
+	}
+	return hasValidTemplateContext(triple, entityID, expectedTemplate)
+}
+
 func exactImportedString(state *graph.EntityState, predicate vocabulary.Predicate, expectedTemplate string) (string, error) {
 	var matches []message.Triple
 	for _, triple := range state.Triples {
@@ -455,17 +754,8 @@ func exactImportedString(state *graph.EntityState, predicate vocabulary.Predicat
 		return "", integrity("entity %s carries %d values for %s, want exactly one",
 			state.ID, len(matches), predicate)
 	}
-	if matches[0].Source != payload.WorldImportSource || strings.TrimSpace(matches[0].Context) == "" {
-		return "", integrity("entity %s predicate %s lacks world-import template provenance",
-			state.ID, predicate)
-	}
-	if _, err := types.ParseEntityID(state.ID); err != nil {
-		return "", integrity("entity %s provenance cannot be matched to its identity: %v", state.ID, err)
-	}
-	provenance := strings.SplitN(matches[0].Context, "@", 2)
-	if len(provenance) != 2 || provenance[0] != expectedTemplate || strings.TrimSpace(provenance[1]) == "" {
-		return "", integrity("entity %s predicate %s has inconsistent template provenance %q, want %q",
-			state.ID, predicate, matches[0].Context, expectedTemplate)
+	if err := hasValidImportProvenance(matches[0], state.ID, expectedTemplate); err != nil {
+		return "", err
 	}
 	value, ok := matches[0].Object.(string)
 	if !ok || strings.TrimSpace(value) == "" {

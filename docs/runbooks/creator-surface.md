@@ -36,11 +36,16 @@ Run the action-free real-stack preflight next:
 task smoke:surface:preflight
 ```
 
-This path supplies no real provider key and submits no player action. It proves startup, denied
-unauthenticated projection, `/play` login, the same-origin WSS bridge, latest-result retrieval,
-the Bellweather schematic map, the explicit unconfigured clock state, explicit sign-out revocation,
-and browser authority confinement. Passing preflight does not authorize paid turns. To run the same
-action-free preflight against another world package (such as `fixtures/worlds/starter`), invoke
+This path is action-free: it supplies no real provider key and submits no player action. It proves
+startup, denied unauthenticated projection, `/play` login, the same-origin WSS bridge,
+latest-result retrieval, the Bellweather schematic map, the explicit unconfigured clock state,
+explicit sign-out revocation, and browser authority confinement. Passing preflight does not
+authorize paid turns. The latest token-free `SemEngine v0.1.0-alpha.16` workstation readiness
+rehearsal (`task play -- --check`, action-free `task smoke:surface:preflight`, and `task default`)
+is recorded at
+[2026-12-10 Bellweather SemEngine starter readiness rehearsal](../smoke-results/2026-12-10-bellweather-semengine-starter-readiness.md).
+To run the same action-free preflight against another world package (such as
+`fixtures/worlds/starter`), invoke
 `node web/tests/run-bellweather-surface.mjs --preflight --world <dir> --config <file>`.
 
 For guided interactive play, copy `.env.example` to gitignored `.env`, run `chmod 600 .env`, set the
@@ -266,8 +271,10 @@ the first turn advances the case to `discovery`, the second proves the persisted
 the browser stays on same-origin HTTPS/WSS, and teardown removes every owned listener and process.
 Do not infer success from quiet logs or from preflight alone.
 
-The successful reference run is recorded at
-[2026-08-03 Bellweather Flash-Lite surface acceptance](../smoke-results/2026-08-03-bellweather-flash-lite-surface.md).
+The successful paid reference run is recorded at
+[2026-08-03 Bellweather Flash-Lite surface acceptance](../smoke-results/2026-08-03-bellweather-flash-lite-surface.md)
+and remains separate from the token-free
+[2026-12-10 Bellweather SemEngine starter readiness rehearsal](../smoke-results/2026-12-10-bellweather-semengine-starter-readiness.md).
 
 ## Secret-safe troubleshooting
 

@@ -426,3 +426,54 @@ func TestWorldEntity_EveryWorldFactIsCarryableBySomeKind(t *testing.T) {
 		}
 	}
 }
+
+// spec: companion-support / Hint ladder is deterministic and bounded
+func TestWorldEntity_CompanionBondHintLevelUsesLadderSourceAtBirth(t *testing.T) {
+	const (
+		bondID      = "c360.dep1.world1.companion.companion-bond.b1"
+		playerID    = "c360.dep1.world1.world.player.p1"
+		characterID = "c360.dep1.world1.world.character.wren"
+	)
+	entity := &payload.WorldEntity{
+		ID:   bondID,
+		Kind: vocabulary.EntityKindCompanionBond,
+		Template: payload.TemplateRef{
+			ID:      "starter",
+			Version: "0.1.0",
+			LocalID: "b1",
+		},
+		Facts: []payload.WorldFact{
+			{Predicate: vocabulary.CompanionBondPlayer, Object: playerID, Reference: true},
+			{Predicate: vocabulary.CompanionBondCharacter, Object: characterID, Reference: true},
+			{Predicate: vocabulary.CompanionBondPolicy, Object: string(vocabulary.CompanionPolicyReactive)},
+			{Predicate: vocabulary.CompanionBondHintLevel, Object: string(vocabulary.HintLevelNudge)},
+		},
+		RecordedAt: testTime,
+	}
+	if err := entity.Validate(); err != nil {
+		t.Fatalf("Validate companion bond: %v", err)
+	}
+	triples := entity.Triples()
+	if len(triples) != len(entity.Facts)+1 {
+		t.Fatalf("got %d triples, want %d", len(triples), len(entity.Facts)+1)
+	}
+	seenHint := false
+	for _, tr := range triples {
+		if tr.Context != "starter@0.1.0" || !tr.Timestamp.Equal(testTime) || tr.Confidence != 1.0 {
+			t.Fatalf("triple %s lost template provenance: %+v", tr.Predicate, tr)
+		}
+		if tr.Predicate == vocabulary.CompanionBondHintLevel.String() {
+			seenHint = true
+			if tr.Source != payload.CompanionHintLadderSource {
+				t.Fatalf("hint-level birth source = %q, want %q", tr.Source, payload.CompanionHintLadderSource)
+			}
+			continue
+		}
+		if tr.Source != payload.WorldImportSource {
+			t.Fatalf("non-hint bond triple %s source = %q, want %q", tr.Predicate, tr.Source, payload.WorldImportSource)
+		}
+	}
+	if !seenHint {
+		t.Fatal("companion bond did not project companion.bond.hint-level")
+	}
+}

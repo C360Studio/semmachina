@@ -21,8 +21,8 @@ const (
 	DefaultMaxRetries = 2
 	// DefaultRetryBaseDelay is the initial backoff before retrying a transient error.
 	DefaultRetryBaseDelay = 200 * time.Millisecond
-	// maxResponseBytes caps a single HTTP completion response body.
-	maxResponseBytes = 8 << 20
+	// MaxResponseBytes caps a single HTTP completion response body.
+	MaxResponseBytes = 8 << 20
 )
 
 // HTTPError is a non-2xx HTTP status returned by a model endpoint.
@@ -103,6 +103,14 @@ func WithRetryBaseDelay(d time.Duration) ClientOption {
 	}
 }
 
+// WithDisableRedirects disables HTTP redirect following on this client so a
+// 307/308 response never replays a POST body to a second route.
+func WithDisableRedirects() ClientOption {
+	return func(c *Client) {
+		c.disableRedirects = true
+	}
+}
+
 // AttemptRecord captures the outcome of one physical HTTP completion attempt.
 type AttemptRecord struct {
 	Attempt   int
@@ -114,11 +122,12 @@ type AttemptRecord struct {
 // Client invokes an OpenAI-compatible /chat/completions endpoint using
 // SemEngine's model.NewHTTPClient transport tuning.
 type Client struct {
-	endpoint   *model.ResolvedEndpoint
-	cfg        *model.EndpointConfig
-	httpClient *http.Client
-	maxRetries int
-	retryBase  time.Duration
+	endpoint         *model.ResolvedEndpoint
+	cfg              *model.EndpointConfig
+	httpClient       *http.Client
+	maxRetries       int
+	retryBase        time.Duration
+	disableRedirects bool
 }
 
 // NewClient builds a Client from a resolved SemEngine endpoint and its config.
@@ -136,7 +145,33 @@ func NewClient(resolved *model.ResolvedEndpoint, cfg *model.EndpointConfig, opts
 	for _, opt := range opts {
 		opt(c)
 	}
+	if c.disableRedirects {
+		cloned := *c.httpClient
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		c.httpClient = &cloned
+	}
 	return c, nil
+}
+
+// SingleAttemptNoRedirect returns a shallow copy of c with application retries
+// and HTTP redirect following disabled while leaving c untouched for other callers.
+func (c *Client) SingleAttemptNoRedirect() *Client {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.maxRetries = 0
+	cp.disableRedirects = true
+	if c.httpClient != nil {
+		hc := *c.httpClient
+		hc.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		cp.httpClient = &hc
+	}
+	return &cp
 }
 
 // ChatCompletion sends req to /chat/completions, retrying only transient
@@ -227,18 +262,27 @@ func (c *Client) doOnce(ctx context.Context, req ChatCompletionRequest) (*ChatCo
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
-	respBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes+1))
+	respBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(respBytes) > maxResponseBytes {
-		return nil, &DecodeError{Err: fmt.Errorf("response exceeded %d bytes", maxResponseBytes)}
+	if len(respBytes) > MaxResponseBytes {
+		return nil, &DecodeError{Err: fmt.Errorf("response exceeded %d bytes", MaxResponseBytes)}
 	}
 
 	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 		return nil, parseHTTPError(httpResp.StatusCode, httpResp.Header.Get("Retry-After"), respBytes)
 	}
 
+	return DecodeChatCompletionResponse(respBytes)
+}
+
+// DecodeChatCompletionResponse validates and decodes a raw /chat/completions
+// JSON body under the same MaxResponseBytes bound and validation rules as doOnce.
+func DecodeChatCompletionResponse(respBytes []byte) (*ChatCompletionResponse, error) {
+	if len(respBytes) > MaxResponseBytes {
+		return nil, &DecodeError{Err: fmt.Errorf("response exceeded %d bytes", MaxResponseBytes)}
+	}
 	var raw rawCompletionResponse
 	if err := json.Unmarshal(respBytes, &raw); err != nil {
 		return nil, &DecodeError{Err: err}
@@ -255,6 +299,7 @@ func (c *Client) doOnce(ctx context.Context, req ChatCompletionRequest) (*ChatCo
 		Choices:    raw.Choices,
 		Usage:      usage,
 		UsageError: usageErr,
+		RawJSON:    respBytes,
 	}, nil
 }
 

@@ -1,6 +1,7 @@
 package persona
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -61,11 +62,14 @@ const (
 var ErrPendingCapacityFull = errors.New("persona runner pending capacity full")
 
 type pendingSpend struct {
-	MsgID string
-	Data  []byte
+	MsgID string `json:"msg_id"`
+	Data  []byte `json:"data"`
 }
 
-// shortcut: in-process pending-spend retry only, upgrade to durable cross-restart dispatch/spend fencing in openspec/changes/mystery-companion-hardening §3
+type streamPublisher interface {
+	PublishToStreamWithMsgID(ctx context.Context, subject string, data []byte, msgID string) error
+}
+
 type pendingSlot struct {
 	taskDigest [sha256.Size]byte
 	inFlight   bool
@@ -100,6 +104,7 @@ type RunnerConfig struct {
 	Decoder            *message.Decoder
 	Tools              *ToolRegistry
 	Store              PromptStore
+	Dispatch           DispatchStore
 	ConsumerName       string
 	MaxIterations      int
 	MaxPendingTurns    int
@@ -116,10 +121,13 @@ type RunnerConfig struct {
 // publishes LoopFailedEvent before acking any terminal failure (M5).
 type Runner struct {
 	client        *natsclient.Client
+	publisher     streamPublisher
 	models        model.RegistryReader
 	decoder       *message.Decoder
 	tools         *ToolRegistry
 	store         PromptStore
+	dispatch      DispatchStore
+	instanceID    string
 	consumerName  string
 	maxIterations int
 	maxPending    int
@@ -151,6 +159,8 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		return nil, errors.New("persona runner requires a tool registry")
 	case cfg.Store == nil:
 		return nil, errors.New("persona runner requires a world-scoped prompt store")
+	case cfg.Dispatch == nil:
+		return nil, errors.New("persona runner requires a durable dispatch store")
 	}
 	if cfg.ConsumerName == "" {
 		cfg.ConsumerName = RunnerConsumerName
@@ -181,12 +191,17 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 			return modelwire.NewClient(resolved, ep)
 		}
 	}
+	var inst [16]byte
+	_, _ = rand.Read(inst[:])
 	return &Runner{
 		client:        cfg.Client,
+		publisher:     cfg.Client,
 		models:        cfg.Models,
 		decoder:       cfg.Decoder,
 		tools:         cfg.Tools,
 		store:         cfg.Store,
+		dispatch:      cfg.Dispatch,
+		instanceID:    hex.EncodeToString(inst[:]),
 		consumerName:  cfg.ConsumerName,
 		maxIterations: cfg.MaxIterations,
 		maxPending:    cfg.MaxPendingTurns,
@@ -390,6 +405,12 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	}
 	defer r.releaseSlot(task.TaskID, slot)
 
+	digestHex := encodeDigest(digest)
+	existingRec, existingRev, hasDurable, err := r.lookupDurableDispatch(ctx, task, digestHex)
+	if err != nil {
+		return err
+	}
+
 	if buf != nil && len(buf.spends) > 0 {
 		if err := r.flushSpends(ctx, spendSubject, buf.spends); err != nil {
 			return fmt.Errorf("publish pending model spend events: %w", err)
@@ -406,6 +427,14 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 		return nil
 	}
 	toolChoice := buildWireToolChoice(task.ToolChoice)
+
+	if Role(task.Role) == RoleCompanion {
+		return r.executeCompanionTask(
+			ctx, task, loopID, digestHex, budget, perCallTimeout,
+			spendSubject, wireTools, allowedTools, toolChoice,
+			existingRec, existingRev, hasDurable,
+		)
+	}
 
 	startIter := 1
 	var (
@@ -481,6 +510,335 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	}
 	r.clearBufferedTurn(task.TaskID)
 	return nil
+}
+
+func (r *Runner) lookupDurableDispatch(
+	ctx context.Context, task *payload.TaskMessage, digestHex string,
+) (DispatchRecord, uint64, bool, error) {
+	rec, rev, err := r.dispatch.Get(ctx, task.TaskID)
+	if err != nil {
+		if errors.Is(err, ErrDispatchNotFound) {
+			return DispatchRecord{}, 0, false, nil
+		}
+		if errors.Is(err, ErrDispatchCorrupt) {
+			return DispatchRecord{}, 0, false, natsclient.TerminateDelivery(err)
+		}
+		return DispatchRecord{}, 0, false, fmt.Errorf("read persona dispatch record: %w", err)
+	}
+	if rec.Role != task.Role || rec.TaskDigest != digestHex {
+		return DispatchRecord{}, 0, false, natsclient.TerminateDelivery(fmt.Errorf(
+			"conflicting task delivery for dispatched task %q (role %q vs durable role %q): envelope identity does not match originating task",
+			task.TaskID, task.Role, rec.Role,
+		))
+	}
+	return rec, rev, true, nil
+}
+
+func (r *Runner) executeCompanionTask(
+	ctx context.Context,
+	task *payload.TaskMessage,
+	loopID, digestHex string,
+	budget int,
+	perCallTimeout time.Duration,
+	spendSubject string,
+	wireTools []modelwire.Tool,
+	allowedTools map[string]bool,
+	toolChoice any,
+	existing DispatchRecord,
+	existingRev uint64,
+	hasDurable bool,
+) error {
+	if hasDurable {
+		return r.handleExistingCompanionRecord(ctx, task, loopID, digestHex, spendSubject, allowedTools, existing, existingRev)
+	}
+
+	resolved, chatClient, messages, ready, err := r.initProvider(ctx, task, loopID, budget, nil)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		r.clearBufferedTurn(task.TaskID)
+		return nil
+	}
+	if wireClient, ok := chatClient.(*modelwire.Client); ok {
+		chatClient = wireClient.SingleAttemptNoRedirect()
+	}
+
+	callTimeout := perCallTimeout
+	if callTimeout <= 0 {
+		callTimeout = CompanionTimeout
+	}
+	reserved := DispatchRecord{
+		TaskID:     task.TaskID,
+		LoopID:     loopID,
+		Role:       task.Role,
+		TaskDigest: digestHex,
+		OwnerID:    r.instanceID,
+		State:      DispatchStateReserved,
+		LeaseUntil: r.now().UTC().Add(callTimeout + DispatchPersistMargin),
+		Iteration:  1,
+	}
+	rev, createErr := r.dispatch.Create(ctx, task.TaskID, reserved)
+	if createErr != nil {
+		if errors.Is(createErr, ErrDispatchExists) {
+			rec, reloadRev, found, reloadErr := r.lookupDurableDispatch(ctx, task, digestHex)
+			if reloadErr != nil {
+				return reloadErr
+			}
+			if !found {
+				return ErrDispatchNotFound
+			}
+			return r.handleExistingCompanionRecord(ctx, task, loopID, digestHex, spendSubject, allowedTools, rec, reloadRev)
+		}
+		return fmt.Errorf("reserve companion dispatch: %w", createErr)
+	}
+
+	// Bound the HTTP send strictly inside (LeaseUntil - DispatchPersistMargin)
+	// using the post-Create clock so a slow Create never leaves a live POST
+	// running past its reservation lease.
+	sendBudget := reserved.LeaseUntil.Add(-DispatchPersistMargin).Sub(r.now().UTC())
+	if sendBudget <= 0 {
+		return fmt.Errorf("companion dispatch lease exhausted before send: %w", context.DeadlineExceeded)
+	}
+
+	inv, buildErr := r.invokeModel(ctx, chatClient, resolved.Model, task, loopID, 1,
+		sendBudget, messages, wireTools, toolChoice)
+	if buildErr != nil {
+		return fmt.Errorf("build companion spend events: %w", buildErr)
+	}
+	if ctx.Err() != nil && inv.resp == nil {
+		// Interrupted before any durable provider response arrived; leave the
+		// reservation in KV so recovery records an indeterminate attempt and
+		// exits through the bounded failure path without resending.
+		return ctx.Err()
+	}
+
+	saveBudget := reserved.LeaseUntil.Sub(r.now().UTC())
+	if saveBudget <= 0 {
+		return fmt.Errorf("companion dispatch lease expired before persisting outcome: %w", context.DeadlineExceeded)
+	}
+	responded := buildCompactRespondedRecord(reserved, inv)
+	baseSaveCtx := ctx
+	if ctx.Err() != nil {
+		baseSaveCtx = context.WithoutCancel(ctx)
+		saveBudget = min(saveBudget, spendCancelFlushTimeout)
+	}
+	saveCtx, saveCancel := context.WithTimeout(baseSaveCtx, saveBudget)
+	defer saveCancel()
+	nextRev, updateErr := r.dispatch.Update(saveCtx, task.TaskID, responded, rev)
+	if updateErr != nil {
+		return fmt.Errorf("persist companion dispatch outcome: %w", updateErr)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return r.finishCompanionResponded(ctx, task, loopID, spendSubject, allowedTools, responded, nextRev)
+}
+
+func buildCompactRespondedRecord(reserved DispatchRecord, inv modelInvocation) DispatchRecord {
+	responded := reserved
+	responded.State = DispatchStateResponded
+	responded.Spends = inv.spends
+	if inv.callErr != nil {
+		responded.CallErr = clip(inv.callErr.Error(), maxDispatchCallErrBytes)
+		responded.CallErrTimeout = errors.Is(inv.callErr, context.DeadlineExceeded)
+		return responded
+	}
+	compact := compactCompanionResponse(inv.resp)
+	if compact == nil {
+		responded.CallErr = "model returned an empty response with no usable choice"
+		return responded
+	}
+	responded.Resp = compact
+	responded.RawRespJSON = inv.resp.RawJSON
+	return responded
+}
+
+func compactCompanionResponse(resp *modelwire.ChatCompletionResponse) *modelwire.ChatCompletionResponse {
+	if resp == nil || len(resp.Choices) == 0 || resp.Choices[0].Message == nil {
+		return nil
+	}
+	choice := resp.Choices[0]
+	var calls []modelwire.ToolCall
+	for _, tc := range choice.Message.ToolCalls {
+		// Keep only executor-consumed fields (strip ExtraContent and Index)
+		// and remove insignificant JSON whitespace from valid arguments while
+		// preserving the complete ordered tool-call sequence for replay.
+		calls = append(calls, modelwire.ToolCall{
+			ID:   tc.ID,
+			Type: clip(tc.Type, 64),
+			Function: modelwire.Function{
+				Name:      tc.Function.Name,
+				Arguments: compactJSONArguments(tc.Function.Arguments),
+			},
+		})
+	}
+	var usageCopy *modelwire.Usage
+	if resp.Usage != nil {
+		u := *resp.Usage
+		usageCopy = &u
+	}
+	return &modelwire.ChatCompletionResponse{
+		ID:         clip(resp.ID, maxUsageDiagnosticBytes),
+		Model:      clip(resp.Model, maxUsageDiagnosticBytes),
+		Usage:      usageCopy,
+		UsageError: clip(resp.UsageError, maxUsageDiagnosticBytes),
+		Choices: []modelwire.Choice{{
+			Index:        choice.Index,
+			FinishReason: clip(choice.FinishReason, 64),
+			Message: &modelwire.Message{
+				Role:      clip(choice.Message.Role, 64),
+				ToolCalls: calls,
+			},
+		}},
+	}
+}
+
+func compactJSONArguments(raw string) string {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(raw)); err == nil {
+		return buf.String()
+	}
+	return raw
+}
+
+func (r *Runner) handleExistingCompanionRecord(
+	ctx context.Context,
+	task *payload.TaskMessage,
+	loopID, digestHex, spendSubject string,
+	allowedTools map[string]bool,
+	rec DispatchRecord,
+	rev uint64,
+) error {
+	if rec.Role != task.Role || rec.TaskDigest != digestHex {
+		return natsclient.TerminateDelivery(fmt.Errorf(
+			"conflicting task delivery for dispatched task %q (role %q vs durable role %q): envelope identity does not match originating task",
+			task.TaskID, task.Role, rec.Role,
+		))
+	}
+	switch rec.State {
+	case DispatchStateCompleted:
+		r.clearBufferedTurn(task.TaskID)
+		return nil
+	case DispatchStateResponded:
+		return r.finishCompanionResponded(ctx, task, loopID, spendSubject, allowedTools, rec, rev)
+	case DispatchStateReserved:
+		if !rec.LeaseUntil.IsZero() && r.now().Before(rec.LeaseUntil) {
+			return fmt.Errorf("companion task %q reservation owned by %s active until %s: %w",
+				task.TaskID, rec.OwnerID, rec.LeaseUntil.Format(time.RFC3339), ErrDispatchActive)
+		}
+		return r.recoverAbandonedCompanionReservation(ctx, task, loopID, spendSubject, allowedTools, rec, rev)
+	default:
+		return fmt.Errorf("unknown companion dispatch state %q for task %q", rec.State, task.TaskID)
+	}
+}
+
+func (r *Runner) recoverAbandonedCompanionReservation(
+	ctx context.Context,
+	task *payload.TaskMessage,
+	loopID, spendSubject string,
+	allowedTools map[string]bool,
+	rec DispatchRecord,
+	rev uint64,
+) error {
+	indeterminateSpend, err := r.buildIndeterminateSpend(task, loopID)
+	if err != nil {
+		return err
+	}
+	abandoned := rec
+	abandoned.State = DispatchStateResponded
+	abandoned.Resp = nil
+	abandoned.CallErr = "companion dispatch outcome unknown after crash; not resending"
+	abandoned.CallErrTimeout = false
+	abandoned.Spends = []pendingSpend{indeterminateSpend}
+	nextRev, updateErr := r.dispatch.Update(ctx, task.TaskID, abandoned, rev)
+	if updateErr != nil {
+		return fmt.Errorf("record abandoned companion reservation: %w", updateErr)
+	}
+	return r.finishCompanionResponded(ctx, task, loopID, spendSubject, allowedTools, abandoned, nextRev)
+}
+
+func (r *Runner) finishCompanionResponded(
+	ctx context.Context,
+	task *payload.TaskMessage,
+	loopID, spendSubject string,
+	allowedTools map[string]bool,
+	rec DispatchRecord,
+	rev uint64,
+) error {
+	if len(rec.Spends) > 0 {
+		if err := r.flushSpends(ctx, spendSubject, rec.Spends); err != nil {
+			return fmt.Errorf("publish companion spend events: %w", err)
+		}
+	}
+	var callErr error
+	if rec.CallErrTimeout {
+		callErr = fmt.Errorf("%s: %w", rec.CallErr, context.DeadlineExceeded)
+	} else if rec.CallErr != "" {
+		callErr = errors.New(rec.CallErr)
+	}
+	var messages []modelwire.Message
+	done, lastErr, fatalErr := r.handleIterationOutcome(
+		ctx, task, loopID, max(rec.Iteration, 1), rec.Resp, callErr, allowedTools, &messages,
+	)
+	if fatalErr != nil {
+		return fatalErr
+	}
+	if !done {
+		if lastErr == "" {
+			lastErr = fmt.Sprintf("persona %s exhausted %d iteration(s) without a valid terminal tool exit",
+				task.Role, max(rec.Iteration, 1))
+		}
+		if err := r.publishFailure(ctx, task, loopID, FailureReasonMaxIterations, max(rec.Iteration, 1), lastErr); err != nil {
+			return err
+		}
+	}
+	completed := DispatchRecord{
+		TaskID:     rec.TaskID,
+		LoopID:     rec.LoopID,
+		Role:       rec.Role,
+		TaskDigest: rec.TaskDigest,
+		OwnerID:    r.instanceID,
+		State:      DispatchStateCompleted,
+		Iteration:  max(rec.Iteration, 1),
+	}
+	if _, err := r.dispatch.Update(ctx, task.TaskID, completed, rev); err != nil {
+		if !errors.Is(err, ErrDispatchConflict) {
+			return fmt.Errorf("mark companion dispatch completed: %w", err)
+		}
+		latest, _, reloadErr := r.dispatch.Get(ctx, task.TaskID)
+		if reloadErr != nil || latest.State != DispatchStateCompleted {
+			return fmt.Errorf("mark companion dispatch completed: %w", err)
+		}
+	}
+	r.clearBufferedTurn(task.TaskID)
+	return nil
+}
+
+func (r *Runner) buildIndeterminateSpend(task *payload.TaskMessage, loopID string) (pendingSpend, error) {
+	event := &payload.ModelCallEvent{
+		LoopID:       loopID,
+		TaskID:       task.TaskID,
+		TurnID:       stringMeta(task.Metadata, MetadataKeyTurnID),
+		TurnEntityID: stringMeta(task.Metadata, MetadataKeyTurnEntityID),
+		Role:         task.Role,
+		Capability:   task.Model,
+		Model:        task.Model,
+		Iteration:    1,
+		Attempt:      1,
+		LatencyMS:    0,
+		Status:       "indeterminate",
+		Error:        "companion dispatch reservation abandoned without durable outcome",
+		RecordedAt:   r.now().UTC(),
+	}
+	data, err := json.Marshal(message.NewBaseMessage(event.Schema(), event, RunnerSource))
+	if err != nil {
+		return pendingSpend{}, fmt.Errorf("encode indeterminate companion spend event: %w", err)
+	}
+	return pendingSpend{
+		MsgID: newSpendMsgID(loopID, 1, 1),
+		Data:  data,
+	}, nil
 }
 
 func (r *Runner) initProvider(
@@ -660,6 +1018,14 @@ func (r *Runner) handleIterationOutcome(
 		return true, "", nil
 	}
 
+	if resp == nil || len(resp.Choices) == 0 || resp.Choices[0].Message == nil {
+		if err := r.publishFailure(ctx, task, loopID, FailureReasonModelError, iteration,
+			"model returned an empty response with no usable choice"); err != nil {
+			return false, "", err
+		}
+		return true, "", nil
+	}
+
 	choice := resp.Choices[0]
 	if choice.FinishReason == "length" {
 		// Discard the truncated assistant turn so partial tool_calls never enter
@@ -825,7 +1191,16 @@ func markUsageInvalid(event *payload.ModelCallEvent, msg string) {
 func newSpendMsgID(loopID string, iteration, attempt int) string {
 	var nonce [8]byte
 	_, _ = rand.Read(nonce[:])
-	return fmt.Sprintf("spend/%s/iter-%d/attempt-%d/%s", loopID, iteration, attempt, hex.EncodeToString(nonce[:]))
+	return fmt.Sprintf("spend/%s/iter-%d/attempt-%d/%s",
+		boundedMsgIDToken(loopID), iteration, attempt, hex.EncodeToString(nonce[:]))
+}
+
+func boundedMsgIDToken(raw string) string {
+	if len(raw) <= maxSubjectTokenBytes && !strings.ContainsAny(raw, "\r\n") {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "sha-" + hex.EncodeToString(sum[:])
 }
 
 func (r *Runner) flushSpends(ctx context.Context, subject string, spends []pendingSpend) error {
@@ -849,7 +1224,7 @@ func (r *Runner) publishSpendWithRetry(ctx context.Context, subject string, sp p
 			case <-timer.C:
 			}
 		}
-		err := r.client.PublishToStreamWithMsgID(ctx, subject, sp.Data, sp.MsgID)
+		err := r.publisher.PublishToStreamWithMsgID(ctx, subject, sp.Data, sp.MsgID)
 		if err == nil {
 			return nil
 		}
@@ -956,8 +1331,8 @@ func (r *Runner) publishFailure(
 		return fmt.Errorf("encode loop failed event: %w", err)
 	}
 	subject := LoopFailedSubjectPrefix + sanitizeSubjectToken(loopID)
-	msgID := fmt.Sprintf("failed/%s/%s", loopID, reason)
-	if err := r.client.PublishToStreamWithMsgID(ctx, subject, data, msgID); err != nil {
+	msgID := fmt.Sprintf("failed/%s/%s", boundedMsgIDToken(loopID), reason)
+	if err := r.publisher.PublishToStreamWithMsgID(ctx, subject, data, msgID); err != nil {
 		// Return error so JetStream redelivers instead of dropping the failure!
 		return fmt.Errorf("publish loop failed event to %s: %w", subject, err)
 	}
@@ -1030,11 +1405,17 @@ func stringMeta(m map[string]any, key string) string {
 	return v
 }
 
+const maxSubjectTokenBytes = 128
+
 func sanitizeSubjectToken(raw string) string {
 	replacer := strings.NewReplacer(".", "-", " ", "-", "\t", "-", "\n", "-", "*", "-", ">", "-")
 	token := replacer.Replace(strings.TrimSpace(raw))
 	if token == "" {
 		return "unknown"
+	}
+	if len(token) > maxSubjectTokenBytes {
+		sum := sha256.Sum256([]byte(raw))
+		return "sha-" + hex.EncodeToString(sum[:])
 	}
 	return token
 }

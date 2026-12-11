@@ -353,10 +353,16 @@ func (e *WorldEntity) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, (*Alias)(e))
 }
 
-// WorldImportSource is the Source stamped on every triple an import produces.
-// It is how a later reader tells authored starting state apart from anything
-// play has written since.
+// WorldImportSource is the Source stamped on every triple an import produces,
+// except the mutable companion hint-level seed which starts under
+// CompanionHintLadderSource so later hint-ladder writes reconcile atomically
+// within one source namespace.
 const WorldImportSource = "world-import"
+
+// CompanionHintLadderSource is the single reconciliation source namespace for
+// companion bond hint-level and hint-reset-revision triples on newly imported
+// worlds.
+const CompanionHintLadderSource = "companion-hint-ladder"
 
 // xsdStringDatatype prevents canonical-ID-shaped authored text from being
 // inferred as a graph edge by message.Triple.IsRelationship.
@@ -391,11 +397,15 @@ func (e *WorldEntity) triple(predicate vocabulary.Predicate, object any, referen
 	} else if _, ok := object.(string); ok {
 		datatype = xsdStringDatatype
 	}
+	source := WorldImportSource
+	if e.Kind == vocabulary.EntityKindCompanionBond && predicate == vocabulary.CompanionBondHintLevel {
+		source = CompanionHintLadderSource
+	}
 	return message.Triple{
 		Subject:   e.ID,
 		Predicate: predicate.String(),
 		Object:    object,
-		Source:    WorldImportSource,
+		Source:    source,
 		Timestamp: e.RecordedAt,
 		// Authored starting state is stated, not inferred.
 		Confidence: 1.0,

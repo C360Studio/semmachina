@@ -80,6 +80,18 @@ func TestManagedBackendUsesLogicalObjectstoreAndBorrowsCurrentGeneration(t *test
 	if err != nil || string(value) != "second" {
 		t.Fatalf("replacement generation = %q, %v", value, err)
 	}
+	rc, err := backend.Open(t.Context(), "key")
+	if err != nil {
+		t.Fatalf("Open replacement generation: %v", err)
+	}
+	streamed, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || string(streamed) != "second" {
+		t.Fatalf("Open streamed = %q, %v", streamed, err)
+	}
+	if _, err := backend.Open(t.Context(), "absent"); err != storage.ErrObjectNotFound {
+		t.Fatalf("Open absent = %v, want storage.ErrObjectNotFound", err)
+	}
 }
 
 func TestManagedBackendFailsClosedWithoutExactLiveProvider(t *testing.T) {

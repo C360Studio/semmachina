@@ -45,14 +45,18 @@ type companionGraph struct {
 	failMergeAt int
 }
 
-func (g *companionGraph) GetEntity(_ context.Context, id string) (*graph.EntityState, error) {
+func (g *companionGraph) GetEntityExact(_ context.Context, id string) (*graph.EntityState, uint64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	state := g.states[id]
 	if state == nil {
-		return nil, graphio.ErrEntityNotFound
+		return nil, 0, graphio.ErrEntityNotFound
 	}
-	return state.Clone(), nil
+	return state.Clone(), 1, nil
+}
+func (g *companionGraph) GetEntity(ctx context.Context, id string) (*graph.EntityState, error) {
+	state, _, err := g.GetEntityExact(ctx, id)
+	return state, err
 }
 func (g *companionGraph) GetEntities(_ context.Context, ids []string) (graphio.BatchResult, error) {
 	g.mu.Lock()
@@ -84,6 +88,12 @@ func (g *companionGraph) EntitiesByPredicateValue(_ context.Context, predicate, 
 	}
 	return ids, nil
 }
+func (g *companionGraph) ReconcileAt(
+	ctx context.Context, target projectioncontract.Target, id string, _ uint64, triples []message.Triple,
+) (*graph.EntityState, error) {
+	return g.Reconcile(ctx, target, id, triples)
+}
+
 func (g *companionGraph) Reconcile(_ context.Context, target projectioncontract.Target, id string, triples []message.Triple) (*graph.EntityState, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -462,6 +472,50 @@ func TestCompanionStage_ConcurrentTurnsEmitNudgeThenConnect(t *testing.T) {
 	bond, err := first.authority.ValidateBond(t.Context(), bondID, companionPlayer, companionCharacter)
 	if err != nil || bond.HintLevel != vocabulary.HintLevelNextStep {
 		t.Fatalf("concurrent final bond = %+v err=%v", bond, err)
+	}
+}
+
+// spec: companion-support / Hint ladder is deterministic and bounded
+func TestCompanionStage_ReplayAfterHintAdvanceConvergesWithoutSecondAdvance(t *testing.T) {
+	stage, g, artifacts, _, _, tasks, bondID := companionFixture(t, true, vocabulary.CompanionPolicyReactive)
+	// Use fresh companion-hint-ladder birth source on the bond.
+	for i := range g.states[bondID].Triples {
+		if g.states[bondID].Triples[i].Predicate == vocabulary.CompanionBondHintLevel.String() {
+			g.states[bondID].Triples[i].Source = payload.CompanionHintLadderSource
+		}
+	}
+	g.states[companionTurnEntity].Triples = append(g.states[companionTurnEntity].Triples,
+		message.Triple{Predicate: vocabulary.TurnCaseDecisionKind.String(), Object: string(payload.CaseDecisionRequestHint)})
+	knowledgeID := "c360.semmachina.world1.starter.knowledge.scrap"
+	g.states[knowledgeID] = importedState(knowledgeID, vocabulary.EntityKindKnowledge,
+		message.Triple{Predicate: vocabulary.KnowledgeActorHolder.String(), Object: companionCharacter},
+		message.Triple{Predicate: vocabulary.KnowledgeEvidenceRef.String(), Object: companionEvidence})
+	stage.projector.(*companionProjector).projection.Neighbours = []epistemic.Entity{{ID: companionEvidence}}
+
+	// Fail on merge #3 (the final turn result link after trigger + hint advance already committed).
+	g.failMergeAt = 3
+	if err := stage.Run(t.Context(), companionTrigger()); err == nil {
+		t.Fatal("expected injected merge failure after hint advance")
+	}
+	bondAfterCrash, err := stage.authority.ValidateBond(t.Context(), bondID, companionPlayer, companionCharacter)
+	if err != nil || bondAfterCrash.HintLevel != vocabulary.HintLevelConnect {
+		t.Fatalf("bond after crash = %+v err=%v, want connect", bondAfterCrash, err)
+	}
+
+	// Replay the same turn: must reuse the resident decision artifact, skip a second
+	// hint advance (staying at connect), and publish the turn companion refs cleanly.
+	if err := stage.Run(t.Context(), companionTrigger()); err != nil {
+		t.Fatalf("replay after hint advance: %v", err)
+	}
+	bondAfterReplay, err := stage.authority.ValidateBond(t.Context(), bondID, companionPlayer, companionCharacter)
+	if err != nil || bondAfterReplay.HintLevel != vocabulary.HintLevelConnect {
+		t.Fatalf("bond after replay = %+v err=%v, want connect (no second advance)", bondAfterReplay, err)
+	}
+	if artifacts.decision == nil || artifacts.decision.HintLevel != vocabulary.HintLevelNudge || tasks.calls != 0 {
+		t.Fatalf("decision=%+v tasks=%d", artifacts.decision, tasks.calls)
+	}
+	if refs := objectsForPredicate(g.states[companionTurnEntity], vocabulary.TurnCompanionStageRef); len(refs) != 1 {
+		t.Fatalf("stage refs after replay = %d, want 1", len(refs))
 	}
 }
 

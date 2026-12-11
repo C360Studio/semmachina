@@ -51,12 +51,18 @@ without any API key or provider spend:
 task play -- --check
 ```
 
-To verify startup, `/play`, login, map, clock, sign-out, and teardown without submitting an action or
-calling a model provider:
+To verify startup, `/play`, login, map, clock, sign-out, and teardown through the action-free
+real-stack preflight (without submitting an action or calling a model provider):
 
 ```sh
 task smoke:surface:preflight
 ```
+
+The latest token-free `SemEngine v0.1.0-alpha.16` workstation readiness rehearsal (`task play -- --check`,
+action-free `task smoke:surface:preflight`, and `task default`) is recorded at
+[`docs/smoke-results/2026-12-10-bellweather-semengine-starter-readiness.md`](docs/smoke-results/2026-12-10-bellweather-semengine-starter-readiness.md).
+Paid Gemini browser acceptance (`SEMMACHINA_PAID_SMOKE=1 task smoke:gemini:surface`) remains a
+separate operator-authorized run.
 
 For guided interactive play (no shell exports required): copy `.env.example` to gitignored `.env`,
 restrict its permissions with `chmod 600 .env`, add your provider key (such as `GEMINI_API_KEY`),

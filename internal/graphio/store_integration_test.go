@@ -219,61 +219,146 @@ func TestIntegrationStore_ProtectedPredicateUnauthorizedWriteRefusedAndFactSurvi
 	if err != nil {
 		t.Fatalf("compose culpritID: %v", err)
 	}
-	forgedID, err := vocabulary.ComposeEntityID("c360", "dep1", "w2", vocabulary.DomainWorld, string(vocabulary.EntityKindCharacter), "forged-culprit")
+	methodID, err := vocabulary.ComposeEntityID("c360", "dep1", "w2", vocabulary.DomainWorld, string(vocabulary.EntityKindItem), "true-method")
 	if err != nil {
-		t.Fatalf("compose forgedID: %v", err)
+		t.Fatalf("compose methodID: %v", err)
+	}
+	evidenceID, err := vocabulary.ComposeEntityID("c360", "dep1", "w2", vocabulary.DomainMystery, string(vocabulary.EntityKindEvidence), "true-motive")
+	if err != nil {
+		t.Fatalf("compose evidenceID: %v", err)
+	}
+	forgedCulpritID, err := vocabulary.ComposeEntityID("c360", "dep1", "w2", vocabulary.DomainWorld, string(vocabulary.EntityKindCharacter), "forged-culprit")
+	if err != nil {
+		t.Fatalf("compose forgedCulpritID: %v", err)
+	}
+	forgedMethodID, err := vocabulary.ComposeEntityID("c360", "dep1", "w2", vocabulary.DomainWorld, string(vocabulary.EntityKindItem), "forged-method")
+	if err != nil {
+		t.Fatalf("compose forgedMethodID: %v", err)
+	}
+	forgedMotiveID, err := vocabulary.ComposeEntityID("c360", "dep1", "w2", vocabulary.DomainMystery, string(vocabulary.EntityKindEvidence), "forged-motive")
+	if err != nil {
+		t.Fatalf("compose forgedMotiveID: %v", err)
 	}
 
-	seedEntity := &payload.WorldEntity{
-		ID:         caseID,
-		Kind:       vocabulary.EntityKindCase,
-		Template:   payload.TemplateRef{ID: "bellweather-maze", Version: "0.1.0", LocalID: "bellweather-case"},
-		RecordedAt: at,
-		Facts: []payload.WorldFact{
-			{Predicate: vocabulary.WorldEntityName, Object: "Bellweather Maze"},
-			{Predicate: vocabulary.CaseSolutionCulprit, Object: culpritID, Reference: true},
+	seeds := []*payload.WorldEntity{
+		{
+			ID:         caseID,
+			Kind:       vocabulary.EntityKindCase,
+			Template:   payload.TemplateRef{ID: "bellweather-maze", Version: "0.1.0", LocalID: "bellweather-case"},
+			RecordedAt: at,
+			Facts: []payload.WorldFact{
+				{Predicate: vocabulary.WorldEntityName, Object: "Bellweather Maze"},
+				{Predicate: vocabulary.CaseSolutionCulprit, Object: culpritID, Reference: true},
+				{Predicate: vocabulary.CaseSolutionMethod, Object: methodID, Reference: true},
+				{Predicate: vocabulary.CaseSolutionMotive, Object: evidenceID, Reference: true},
+			},
+		},
+		{
+			ID:         evidenceID,
+			Kind:       vocabulary.EntityKindEvidence,
+			Template:   payload.TemplateRef{ID: "bellweather-maze", Version: "0.1.0", LocalID: "true-motive"},
+			RecordedAt: at,
+			Facts: []payload.WorldFact{
+				{Predicate: vocabulary.WorldEntityName, Object: "Ledgers"},
+				{Predicate: vocabulary.EvidenceTruthStatusCurrent, Object: string(vocabulary.EvidenceTruthClue)},
+			},
 		},
 	}
-	wire, err := json.Marshal(message.NewBaseMessage(seedEntity.Schema(), seedEntity, payload.WorldImportSource))
-	if err != nil {
-		t.Fatalf("marshal seed WorldEntity: %v", err)
-	}
-	if err := client.PublishToStream(ctx, "entity.world.import", wire); err != nil {
-		t.Fatalf("publish seed WorldEntity: %v", err)
-	}
-
-	var seededRev uint64
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		entity, rev, getErr := store.GetEntityExact(ctx, caseID)
-		if getErr == nil && entity != nil {
-			seededRev = rev
-			break
+	for _, seedEntity := range seeds {
+		wire, marshalErr := json.Marshal(message.NewBaseMessage(seedEntity.Schema(), seedEntity, payload.WorldImportSource))
+		if marshalErr != nil {
+			t.Fatalf("marshal seed WorldEntity %s: %v", seedEntity.ID, marshalErr)
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if seededRev == 0 {
-		t.Fatalf("seeded case entity %s did not materialize in real graph-ingest", caseID)
-	}
-
-	// Attempt an unauthorized write to protected CaseSolutionCulprit through a
-	// contract that does not own it; real graph-ingest/projection must refuse it.
-	_, err = store.ReconcileAt(ctx, projectioncontract.CaseLifecycleReceipt, caseID, seededRev, []message.Triple{
-		{Subject: caseID, Predicate: vocabulary.CaseSolutionCulprit.String(), Object: forgedID, Source: "unauthorized", Timestamp: at, Confidence: 1, Context: caseID},
-	})
-	if err == nil {
-		t.Fatal("unauthorized write to protected predicate case.solution.culprit succeeded")
+		if pubErr := client.PublishToStream(ctx, "entity.world.import", wire); pubErr != nil {
+			t.Fatalf("publish seed WorldEntity %s: %v", seedEntity.ID, pubErr)
+		}
 	}
 
-	// Verify the protected fact survived intact in real ENTITY_STATES.
-	after, _, err := store.GetEntityExact(ctx, caseID)
-	if err != nil {
-		t.Fatalf("GetEntityExact after refused write: %v", err)
+	waitRev := func(entityID string) uint64 {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			entity, rev, getErr := store.GetEntityExact(ctx, entityID)
+			if getErr == nil && entity != nil {
+				return rev
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("seeded entity %s did not materialize in real graph-ingest", entityID)
+		return 0
 	}
-	got, ok := after.GetPropertyValue(vocabulary.CaseSolutionCulprit.String())
-	if !ok || got != culpritID {
-		t.Fatalf("protected predicate %s = (%v, %v), want %q to survive intact",
-			vocabulary.CaseSolutionCulprit, got, ok, culpritID)
+	caseRev := waitRev(caseID)
+	evidenceRev := waitRev(evidenceID)
+
+	attempts := []struct {
+		name      string
+		target    projectioncontract.Target
+		entityID  string
+		rev       uint64
+		predicate vocabulary.Predicate
+		forged    string
+		want      string
+	}{
+		{
+			name: "culprit via case-lifecycle", target: projectioncontract.CaseLifecycleReceipt,
+			entityID: caseID, rev: caseRev, predicate: vocabulary.CaseSolutionCulprit,
+			forged: forgedCulpritID, want: culpritID,
+		},
+		{
+			name: "culprit via effect-target", target: projectioncontract.EffectTargetStatus,
+			entityID: caseID, rev: caseRev, predicate: vocabulary.CaseSolutionCulprit,
+			forged: forgedCulpritID, want: culpritID,
+		},
+		{
+			name: "method via case-lifecycle", target: projectioncontract.CaseLifecycleReceipt,
+			entityID: caseID, rev: caseRev, predicate: vocabulary.CaseSolutionMethod,
+			forged: forgedMethodID, want: methodID,
+		},
+		{
+			name: "method via effect-target", target: projectioncontract.EffectTargetStatus,
+			entityID: caseID, rev: caseRev, predicate: vocabulary.CaseSolutionMethod,
+			forged: forgedMethodID, want: methodID,
+		},
+		{
+			name: "motive via case-lifecycle", target: projectioncontract.CaseLifecycleReceipt,
+			entityID: caseID, rev: caseRev, predicate: vocabulary.CaseSolutionMotive,
+			forged: forgedMotiveID, want: evidenceID,
+		},
+		{
+			name: "motive via effect-target", target: projectioncontract.EffectTargetStatus,
+			entityID: caseID, rev: caseRev, predicate: vocabulary.CaseSolutionMotive,
+			forged: forgedMotiveID, want: evidenceID,
+		},
+		{
+			name: "truth-status via effect-target", target: projectioncontract.EffectTargetStatus,
+			entityID: evidenceID, rev: evidenceRev, predicate: vocabulary.EvidenceTruthStatusCurrent,
+			forged: string(vocabulary.EvidenceTruthRedHerring), want: string(vocabulary.EvidenceTruthClue),
+		},
+	}
+
+	for _, tc := range attempts {
+		t.Run(tc.name, func(t *testing.T) {
+			_, writeErr := store.ReconcileAt(ctx, tc.target, tc.entityID, tc.rev, []message.Triple{
+				{Subject: tc.entityID, Predicate: tc.predicate.String(), Object: tc.forged, Source: "unauthorized", Timestamp: at, Confidence: 1, Context: tc.entityID},
+			})
+			if writeErr == nil {
+				t.Fatalf("unauthorized write to protected predicate %s via %s/%s succeeded", tc.predicate, tc.target.Contract, tc.target.Group)
+			}
+			var mutationErr *projection.MutationError
+			if !errors.As(writeErr, &mutationErr) || mutationErr.Kind != projection.MutationInvalid {
+				t.Fatalf("protected write error = %v, want MutationError(MutationInvalid)", writeErr)
+			}
+
+			after, _, readErr := store.GetEntityExact(ctx, tc.entityID)
+			if readErr != nil {
+				t.Fatalf("GetEntityExact after refused write: %v", readErr)
+			}
+			got, ok := after.GetPropertyValue(tc.predicate.String())
+			if !ok || got != tc.want {
+				t.Fatalf("protected predicate %s = (%v, %v), want %q to survive intact",
+					tc.predicate, got, ok, tc.want)
+			}
+		})
 	}
 }
 

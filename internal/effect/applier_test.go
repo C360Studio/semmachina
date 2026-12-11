@@ -10,6 +10,7 @@ import (
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/projection"
 
 	"github.com/c360studio/semmachina/internal/effect"
 	"github.com/c360studio/semmachina/internal/graphio"
@@ -50,6 +51,7 @@ type mergeCall struct {
 type fakeStore struct {
 	entities map[string]*graph.EntityState
 	failOn   map[string]error
+	failOnce map[string]error
 	merges   []mergeCall
 	reads    []string
 }
@@ -86,6 +88,10 @@ func (s *fakeStore) Reconcile(
 	s.merges = append(s.merges, mergeCall{
 		target: target, entityID: entityID, triples: desired, cleared: cleared,
 	})
+	if err := s.failOnce[entityID]; err != nil {
+		delete(s.failOnce, entityID)
+		return nil, err
+	}
 	if err := s.failOn[entityID]; err != nil {
 		return nil, err
 	}
@@ -1309,5 +1315,37 @@ func TestApply_ReadsEachNamedEntityOnce(t *testing.T) {
 	carried := store.objectsFor(rook, vocabulary.WorldRelationCarries)
 	if len(carried) != 2 {
 		t.Fatalf("after picking one item up and putting another down the character carries %v", carried)
+	}
+}
+
+// spec: turn-sequencing / Turn stage barriers commit disjoint references safely
+func TestApply_RetriesTurnEffectMarkerOnRevisionConflict(t *testing.T) {
+	store := starterWorld()
+	store.failOnce = map[string]error{
+		turnEntityID: &projection.MutationError{
+			Operation: projection.MutationOperationReconcile,
+			Kind:      projection.MutationRevisionConflict,
+			Commit:    projection.CommitNotCommitted,
+			Err:       errors.New("concurrent barrier ref landed"),
+		},
+	}
+
+	outcome, err := newApplier(t, store).Apply(t.Context(), batchOf(payload.EffectIntent{
+		Type: vocabulary.EffectSetStatus, Target: rook, Status: vocabulary.StatusWounded,
+	}), turnEntityID, batchRef)
+	if err != nil {
+		t.Fatalf("Apply failed on retryable marker revision conflict: %v", err)
+	}
+	if !outcome.Applied {
+		t.Fatal("Apply returned Applied=false after retrying marker revision conflict")
+	}
+	markerWrites := 0
+	for _, call := range store.merges {
+		if call.entityID == turnEntityID && call.target == projectioncontract.TurnEffectMarker {
+			markerWrites++
+		}
+	}
+	if markerWrites != 2 {
+		t.Fatalf("TurnEffectMarker reconcile attempts = %d, want 2 (1 conflict + 1 retry)", markerWrites)
 	}
 }

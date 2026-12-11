@@ -176,3 +176,36 @@ func TestCanonicalMutationClientAcceptsKnowledgeBirthFacts(t *testing.T) {
 		})
 	}
 }
+
+// spec: mystery-case / Authored mystery case is complete and protected
+// spec: graph-projection-writes / Every production graph writer declares projection ownership
+func TestContractsExcludeEveryProtectedMysteryPredicate(t *testing.T) {
+	protected := map[string]bool{
+		"case.solution.culprit": true,
+		"case.solution.method":  true,
+		"case.solution.motive":  true,
+		"evidence.truth.status": true,
+	}
+	for _, p := range vocabulary.ImmutablePredicates() {
+		if !protected[p.String()] {
+			t.Fatalf("ImmutablePredicates() includes unexpected predicate %q; update explicit oracle", p)
+		}
+	}
+	if len(vocabulary.ImmutablePredicates()) != len(protected) {
+		t.Fatalf("ImmutablePredicates() count = %d, want %d", len(vocabulary.ImmutablePredicates()), len(protected))
+	}
+	for _, contract := range projectioncontract.Contracts() {
+		for _, predicate := range contract.BirthPredicates {
+			if protected[predicate] {
+				t.Fatalf("contract %q birth predicates include protected predicate %q", contract.Name, predicate)
+			}
+		}
+		for _, group := range contract.Groups {
+			for _, predicate := range group.Predicates {
+				if protected[predicate] {
+					t.Fatalf("contract %q group %q includes protected predicate %q", contract.Name, group.Name, predicate)
+				}
+			}
+		}
+	}
+}

@@ -349,6 +349,7 @@ func TestAuthorWritablePredicates_AreWorldFactsMinusEngineOwnedState(t *testing.
 		vocabulary.CompanionBondCharacter:          true,
 		vocabulary.CompanionBondPolicy:             true,
 		vocabulary.CompanionBondHintLevel:          true,
+		vocabulary.CompanionBondHintResetRevision:  true,
 		vocabulary.CaseLifecyclePhase:              true,
 		vocabulary.CaseLifecycleEventID:            true,
 		vocabulary.CaseLifecycleEventKindPredicate: true,

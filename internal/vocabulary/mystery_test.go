@@ -30,6 +30,7 @@ func TestMysteryVocabulary_IsRegisteredAndTyped(t *testing.T) {
 		vocabulary.CompanionBondCharacter,
 		vocabulary.CompanionBondPolicy,
 		vocabulary.CompanionBondHintLevel,
+		vocabulary.CompanionBondHintResetRevision,
 	}
 	all := vocabulary.AllPredicates()
 	for _, predicate := range want {

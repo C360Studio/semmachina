@@ -101,11 +101,12 @@ func newIdentityGuardTestRunner(t *testing.T, chat *countingChatClient) *Runner 
 		Defaults: model.DefaultsConfig{Model: "mock"},
 	}
 	runner, err := NewRunner(RunnerConfig{
-		Client:  &natsclient.Client{},
-		Models:  modelReg,
-		Decoder: message.NewDecoder(reg),
-		Tools:   tools,
-		Store:   stubPromptStore{},
+		Client:   &natsclient.Client{},
+		Models:   modelReg,
+		Decoder:  message.NewDecoder(reg),
+		Tools:    tools,
+		Store:    stubPromptStore{},
+		Dispatch: NewMemoryDispatchStore(),
 		ModelClientFactory: func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error) {
 			return chat, nil
 		},

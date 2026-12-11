@@ -111,6 +111,7 @@ func (e *Engine) prepareComponentBarriers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	e.contentBackend = managedBackend
 	e.content = artifacts
 	if err := e.registerAgenticTools(); err != nil {
 		return err

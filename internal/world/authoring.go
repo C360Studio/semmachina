@@ -116,6 +116,7 @@ var engineOwnedFacts = []vocabulary.Predicate{
 	vocabulary.CompanionBondCharacter,
 	vocabulary.CompanionBondPolicy,
 	vocabulary.CompanionBondHintLevel,
+	vocabulary.CompanionBondHintResetRevision,
 	// Case lifecycle state and transition receipts are owned by the lifecycle
 	// manager and the in-process receipt seam, never by downloaded packages.
 	vocabulary.CaseLifecyclePhase,

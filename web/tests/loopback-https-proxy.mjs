@@ -50,6 +50,7 @@ server.on('upgrade', (request, socket, head) => {
 		socket.pipe(upstream).pipe(socket);
 	});
 	upstream.once('error', () => socket.destroy());
+	socket.once('error', () => upstream.destroy());
 });
 
 server.listen(4181, '127.0.0.1');

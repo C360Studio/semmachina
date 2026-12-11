@@ -3,10 +3,14 @@
 package persona_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +25,7 @@ import (
 	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/storage/objectstore"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/mockmodel"
@@ -164,11 +169,12 @@ func TestRunner_SelfCorrectionSpendAttributionAndCapExhaustion(t *testing.T) {
 		}
 
 		runner, err := persona.NewRunner(persona.RunnerConfig{
-			Client:  seClient,
-			Models:  models,
-			Decoder: decoder,
-			Tools:   tools,
-			Store:   store,
+			Client:   seClient,
+			Models:   models,
+			Decoder:  decoder,
+			Tools:    tools,
+			Store:    store,
+			Dispatch: mustKVDispatchStore(t, seClient, "runner-world"),
 			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
 				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
 			},
@@ -244,11 +250,12 @@ func TestRunner_SelfCorrectionSpendAttributionAndCapExhaustion(t *testing.T) {
 			t.Fatalf("RegisterTools: %v", err)
 		}
 		runner, err := persona.NewRunner(persona.RunnerConfig{
-			Client:  seClient,
-			Models:  models,
-			Decoder: decoder,
-			Tools:   tools,
-			Store:   store,
+			Client:   seClient,
+			Models:   models,
+			Decoder:  decoder,
+			Tools:    tools,
+			Store:    store,
+			Dispatch: mustKVDispatchStore(t, seClient, "runner-world"),
 		})
 		if err != nil {
 			t.Fatalf("NewRunner: %v", err)
@@ -364,11 +371,12 @@ func TestRunner_SelfCorrectionSpendAttributionAndCapExhaustion(t *testing.T) {
 			Defaults: model.DefaultsConfig{Model: "mock-narr"},
 		}
 		runner, err := persona.NewRunner(persona.RunnerConfig{
-			Client:  seClient,
-			Models:  models,
-			Decoder: decoder,
-			Tools:   tools,
-			Store:   store,
+			Client:   seClient,
+			Models:   models,
+			Decoder:  decoder,
+			Tools:    tools,
+			Store:    store,
+			Dispatch: mustKVDispatchStore(t, seClient, "runner-world"),
 		})
 		if err != nil {
 			t.Fatalf("NewRunner: %v", err)
@@ -788,6 +796,7 @@ func TestRunner_RecordsEachHTTPAttemptAndRecoversSpendPublishFailure(t *testing.
 		var failClientFactory atomic.Bool
 		runner, err := persona.NewRunner(persona.RunnerConfig{
 			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch: mustKVDispatchStore(t, seClient, "spend-world"),
 			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
 				if failClientFactory.Load() {
 					return nil, errors.New("replay must not call ModelClientFactory")
@@ -1323,6 +1332,7 @@ func TestRunner_PendingSlotAdmissionCapAndTaskDigestBinding(t *testing.T) {
 		}
 		runner, err := persona.NewRunner(persona.RunnerConfig{
 			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch:        mustKVDispatchStore(t, seClient, "spend-world"),
 			MaxPendingTurns: 2,
 			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
 				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
@@ -1438,6 +1448,7 @@ func TestRunner_PendingSlotAdmissionCapAndTaskDigestBinding(t *testing.T) {
 		}
 		runner, err := persona.NewRunner(persona.RunnerConfig{
 			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch: mustKVDispatchStore(t, seClient, "spend-world"),
 			ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
 				return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
 			},
@@ -1558,6 +1569,7 @@ func TestRunner_AppliesTimeoutPerModelCallAndRedeliversOnParentCancel(t *testing
 		}
 		runner, err := persona.NewRunner(persona.RunnerConfig{
 			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch: mustKVDispatchStore(t, seClient, "timeout-world"),
 			ModelClientFactory: func(*model.ResolvedEndpoint, *model.EndpointConfig) (persona.ChatClient, error) {
 				return fakeClient, nil
 			},
@@ -1593,6 +1605,7 @@ func TestRunner_AppliesTimeoutPerModelCallAndRedeliversOnParentCancel(t *testing
 		}
 		runner, err := persona.NewRunner(persona.RunnerConfig{
 			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch: mustKVDispatchStore(t, seClient, "timeout-world"),
 			ModelClientFactory: func(*model.ResolvedEndpoint, *model.EndpointConfig) (persona.ChatClient, error) {
 				return fakeClient, nil
 			},
@@ -1865,6 +1878,7 @@ func newTestAdjudicatorRunner(
 	}
 	runner, err := persona.NewRunner(persona.RunnerConfig{
 		Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+		Dispatch: mustKVDispatchStore(t, seClient, "helper-world"),
 		ModelClientFactory: func(r *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
 			return modelwire.NewClient(r, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
 		},
@@ -1932,4 +1946,1425 @@ func readSpendEventsForTask(
 		}
 	}
 	return out
+}
+
+func mustKVDispatchStoreWithBlobs(t *testing.T, seClient *natsclient.Client, worldNS string) (*persona.KVDispatchStore, *objectstore.Store) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(worldNS))
+	bucketName := "DISPATCH_" + hex.EncodeToString(sum[:8])
+	objStore, err := objectstore.NewStoreWithConfig(t.Context(), seClient, objectstore.Config{
+		BucketName:   bucketName,
+		InstanceName: bucketName,
+	})
+	if err != nil {
+		t.Fatalf("NewStoreWithConfig(%q): %v", bucketName, err)
+	}
+	ds, err := persona.NewKVDispatchStore(seClient, worldNS, objStore)
+	if err != nil {
+		t.Fatalf("NewKVDispatchStore(%q): %v", worldNS, err)
+	}
+	return ds, objStore
+}
+
+func mustKVDispatchStore(t *testing.T, seClient *natsclient.Client, worldNS string) *persona.KVDispatchStore {
+	t.Helper()
+	ds, _ := mustKVDispatchStoreWithBlobs(t, seClient, worldNS)
+	return ds
+}
+
+type transientOnceTool struct {
+	def      payload.ToolDefinition
+	mu       sync.Mutex
+	calls    int
+	failNext int
+}
+
+func (c *transientOnceTool) ListTools() []payload.ToolDefinition {
+	return []payload.ToolDefinition{c.def}
+}
+
+func (c *transientOnceTool) Execute(_ context.Context, call persona.ToolCall) (persona.ToolResult, error) {
+	c.mu.Lock()
+	c.calls++
+	fail := c.failNext > 0
+	if fail {
+		c.failNext--
+	}
+	c.mu.Unlock()
+	if fail {
+		return persona.ToolResult{
+			CallID: call.ID, Name: call.Name, Error: "transient graph failure", ErrorKind: persona.ToolErrorNetwork,
+		}, errors.New("transient graph failure")
+	}
+	return persona.ToolResult{CallID: call.ID, Name: call.Name, Content: `{"ok":true}`, StopLoop: true}, nil
+}
+
+func (c *transientOnceTool) callCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func readCompanionSpendEventsForTask(
+	t *testing.T,
+	ctx context.Context,
+	seClient *natsclient.Client,
+	decoder *message.Decoder,
+	taskID string,
+) []*payload.ModelCallEvent {
+	t.Helper()
+	stream, err := seClient.GetStream(ctx, persona.TaskStream)
+	if err != nil {
+		t.Fatalf("GetStream: %v", err)
+	}
+	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		FilterSubject: persona.SpendSubjectPrefix + string(persona.RoleCompanion),
+		AckPolicy:     jetstream.AckNonePolicy,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	if err != nil {
+		t.Fatalf("CreateOrUpdateConsumer: %v", err)
+	}
+	var out []*payload.ModelCallEvent
+	for {
+		batch, err := cons.FetchNoWait(100)
+		if err != nil {
+			t.Fatalf("FetchNoWait: %v", err)
+		}
+		n := 0
+		for msg := range batch.Messages() {
+			n++
+			decoded, decErr := decoder.Decode(msg.Data())
+			if decErr != nil {
+				t.Fatalf("decode spend: %v", decErr)
+			}
+			if ev, ok := decoded.Payload().(*payload.ModelCallEvent); ok && ev.TaskID == taskID {
+				out = append(out, ev)
+			}
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return out
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_CompanionKVDispatchFencing_CrashRecoveryAndRedirectNoReplay(t *testing.T) {
+	ctx := t.Context()
+	const worldNS = "comp-fence-world"
+	seClient, decoder, store := setupRunnerInfra(t, worldNS)
+	if err := store.Upsert(ctx, &persona.Record{
+		ID: worldNS + "/comp", Category: 100, Priority: 10, Roles: []string{"companion"}, Content: "Assist Rowan.",
+	}); err != nil {
+		t.Fatalf("Upsert companion prompt: %v", err)
+	}
+	dispatch := mustKVDispatchStore(t, seClient, worldNS)
+
+	newCompanionTask := func(suffix string, resumeAttempt int) *payload.TaskMessage {
+		t.Helper()
+		actionID := "act-cf-" + suffix
+		turnID := payload.TurnIDForAction(actionID)
+		task, err := persona.Companion().Task(persona.TaskRequest{
+			Identity: persona.Identity{
+				TurnID:       turnID,
+				TurnEntityID: "c360.dep1." + worldNS + ".engine.turn." + turnID,
+				ActionID:     actionID,
+				SceneID:      "c360.dep1." + worldNS + ".world.location.gatehouse",
+				ContextRef:   "c360.dep1." + worldNS + ".mystery.case.bellweather",
+				PlayerID:     "c360.dep1." + worldNS + ".world.player.rowan",
+				CompanionID:  "c360.dep1." + worldNS + ".world.character.kit",
+				BondID:       "c360.dep1." + worldNS + ".companion.companion-bond.rowan-kit",
+			},
+			Prompt:        "Kit evaluates whether to warn Rowan.",
+			ResumeAttempt: resumeAttempt,
+		})
+		if err != nil {
+			t.Fatalf("Companion.Task: %v", err)
+		}
+		return &task
+	}
+
+	newRunner := func(srvURL string, tool persona.ToolExecutor, clock func() time.Time) *persona.Runner {
+		t.Helper()
+		tools := persona.NewToolRegistry()
+		if err := tools.RegisterExecutor(tool); err != nil {
+			t.Fatalf("RegisterExecutor: %v", err)
+		}
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock-comp": {Provider: "openai", URL: srvURL + "/v1", Model: "mock-comp", SupportsTools: true},
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityCompanion: {Preferred: []string{"mock-comp"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock-comp"},
+		}
+		r, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch: dispatch, Clock: clock,
+			ModelClientFactory: func(res *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(res, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		return r
+	}
+
+	toolSuccessBody := []byte(fmt.Sprintf(`{
+		"id": "comp-kv-ok",
+		"choices": [{
+			"index": 0,
+			"message": {
+				"role": "assistant",
+				"tool_calls": [{
+					"id": "tc-kv-1",
+					"type": "function",
+					"function": {"name": %q, "arguments": "{\"kind\":\"silent\",\"evidence_refs\":[]}"}
+				}]
+			},
+			"finish_reason": "tool_calls"
+		}],
+		"usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38}
+	}`, persona.Companion().Tool.Name))
+
+	t.Run("real KV replays persisted response and deduplicates spend MsgID across restart", func(t *testing.T) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(toolSuccessBody)
+		}))
+		defer srv.Close()
+
+		tool := &transientOnceTool{def: persona.Companion().Tool, failNext: 1}
+		task := newCompanionTask("replay", 1)
+
+		// Runner 1 persists response + spend in real NATS KV, flushes spend, then hits transient tool error.
+		r1 := newRunner(srv.URL, tool, nil)
+		if err := r1.ExecuteTask(ctx, task); err == nil {
+			t.Fatal("expected transient tool error on runner 1")
+		}
+		// Restarted Runner 2 replays saved response + same spend MsgID/payload from KV; JetStream deduplicates spend.
+		r2 := newRunner(srv.URL, tool, nil)
+		if err := r2.ExecuteTask(ctx, task); err != nil {
+			t.Fatalf("runner 2 replay ExecuteTask: %v", err)
+		}
+		if posts.Load() != 1 || tool.callCount() != 2 {
+			t.Fatalf("posts=%d toolCalls=%d, want 1/2", posts.Load(), tool.callCount())
+		}
+		spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(spends) != 1 || spends[0].Status != "ok" || spends[0].TotalTokens != 38 {
+			t.Fatalf("deduplicated AGENT spend events = %+v, want 1 ok event (38 tokens)", spends)
+		}
+		rec, _, err := dispatch.Get(ctx, task.TaskID)
+		if err != nil || rec.State != persona.DispatchStateCompleted {
+			t.Fatalf("final KV record = %+v err=%v, want Completed", rec, err)
+		}
+	})
+
+	t.Run("real KV blocks 307 redirect replay across both routes and redelivery", func(t *testing.T) {
+		var totalPOSTs, redirectPOSTs atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				totalPOSTs.Add(1)
+			}
+			if r.URL.Path == "/v1/chat/completions" {
+				w.Header().Set("Location", "/alt/chat/completions")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			redirectPOSTs.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(toolSuccessBody)
+		}))
+		defer srv.Close()
+
+		tool := &transientOnceTool{def: persona.Companion().Tool}
+		task := newCompanionTask("redir-307", 0)
+		if err := newRunner(srv.URL, tool, nil).ExecuteTask(ctx, task); err != nil {
+			t.Fatalf("runner 1 ExecuteTask: %v", err)
+		}
+		if err := newRunner(srv.URL, tool, nil).ExecuteTask(ctx, task); err != nil {
+			t.Fatalf("runner 2 redelivery ExecuteTask: %v", err)
+		}
+		if totalPOSTs.Load() != 1 || redirectPOSTs.Load() != 0 {
+			t.Fatalf("POSTs total=%d redirect=%d, want 1/0", totalPOSTs.Load(), redirectPOSTs.Load())
+		}
+	})
+
+	t.Run("real KV abandoned reservation recovers indeterminate without resending", func(t *testing.T) {
+		var posts atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			close(entered)
+			<-release
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		defer releaseServer()
+
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		tool := &transientOnceTool{def: persona.Companion().Tool}
+		task := newCompanionTask("abandoned", 0)
+		r1 := newRunner(srv.URL, tool, clock)
+		callCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- r1.ExecuteTask(callCtx, task) }()
+		<-entered
+		cancel()
+		releaseServer()
+		if err := <-done; err == nil {
+			t.Fatal("expected cancelled mid-flight send to return error")
+		}
+
+		// Active lease blocks concurrent runner2 takeover.
+		r2 := newRunner(srv.URL, tool, clock)
+		if err := r2.ExecuteTask(ctx, task); !errors.Is(err, persona.ErrDispatchActive) {
+			t.Fatalf("active-lease recovery err = %v, want ErrDispatchActive", err)
+		}
+
+		// After lease expiry, runner2 marks indeterminate and exits bounded failure with 0 extra POSTs.
+		clockMu.Lock()
+		now = now.Add(persona.CompanionTimeout + persona.DispatchPersistMargin + time.Second)
+		clockMu.Unlock()
+		if err := r2.ExecuteTask(ctx, task); err != nil {
+			t.Fatalf("post-expiry recovery ExecuteTask: %v", err)
+		}
+		if posts.Load() != 1 || tool.callCount() != 0 {
+			t.Fatalf("posts=%d toolCalls=%d, want 1/0", posts.Load(), tool.callCount())
+		}
+		spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(spends) != 1 || spends[0].Status != "indeterminate" {
+			t.Fatalf("abandoned recovery spend = %+v, want 1 indeterminate event", spends)
+		}
+	})
+
+	t.Run("real KV persists >1 MiB valid response with large prompt overhead and replays cleanly", func(t *testing.T) {
+		var posts atomic.Int32
+		largeAssistantProse := strings.Repeat("companion-prose-padding-", 60000) // ~1.44 MiB (> NATS 1 MiB KV limit)
+		largeBody, err := json.Marshal(map[string]any{
+			"id": "comp-kv-large-ok",
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": largeAssistantProse,
+					"tool_calls": []map[string]any{{
+						"id":   "tc-kv-large",
+						"type": "function",
+						"function": map[string]any{
+							"name":      persona.Companion().Tool.Name,
+							"arguments": `{"kind":"silent","evidence_refs":[]}`,
+						},
+					}},
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 5000, "completion_tokens": 1200, "total_tokens": 6200},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(largeBody) <= 1024*1024 {
+			t.Fatalf("fixture HTTP response len = %d, want > 1 MiB", len(largeBody))
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(largeBody)
+		}))
+		defer srv.Close()
+
+		tool := &transientOnceTool{def: persona.Companion().Tool, failNext: 1}
+		task := newCompanionTask("large-resp", 0)
+		// Realistic large prompt overhead (> 128 KiB) alongside > 1 MiB HTTP response.
+		task.Prompt = "Kit evaluates: " + strings.Repeat("scene-context-block ", 8000)
+
+		// Runner 1 persists compact outcome to real NATS 2.15.3 KV, flushes spend, hits transient tool error.
+		r1 := newRunner(srv.URL, tool, nil)
+		if err := r1.ExecuteTask(ctx, task); err == nil {
+			t.Fatal("expected transient tool error on runner 1")
+		}
+		// Restarted Runner 2 replays from real NATS KV without a second POST.
+		r2 := newRunner(srv.URL, tool, nil)
+		if err := r2.ExecuteTask(ctx, task); err != nil {
+			t.Fatalf("runner 2 replay ExecuteTask: %v", err)
+		}
+		if posts.Load() != 1 || tool.callCount() != 2 {
+			t.Fatalf("posts=%d toolCalls=%d, want 1/2", posts.Load(), tool.callCount())
+		}
+		spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(spends) != 1 || spends[0].Status != "ok" || spends[0].TotalTokens != 6200 {
+			t.Fatalf("deduplicated AGENT spend events = %+v, want 1 ok event (6200 tokens)", spends)
+		}
+		rec, _, err := dispatch.Get(ctx, task.TaskID)
+		if err != nil || rec.State != persona.DispatchStateCompleted {
+			t.Fatalf("final KV record = %+v err=%v, want Completed", rec, err)
+		}
+	})
+
+	t.Run("fresh restarted runner refuses alternate role reusing durable companion TaskID", func(t *testing.T) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(toolSuccessBody)
+		}))
+		defer srv.Close()
+
+		tool := &transientOnceTool{def: persona.Companion().Tool}
+		compTask := newCompanionTask("alt-role-restart", 0)
+		if err := newRunner(srv.URL, tool, nil).ExecuteTask(ctx, compTask); err != nil {
+			t.Fatalf("initial companion ExecuteTask: %v", err)
+		}
+		if posts.Load() != 1 {
+			t.Fatalf("initial companion posts = %d, want 1", posts.Load())
+		}
+
+		// Fresh restarted runner with adjudicator & narrator capabilities + tools.
+		tools := persona.NewToolRegistry()
+		adjTool := &transientOnceTool{def: persona.Adjudicator().Tool}
+		narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+		if err := tools.RegisterExecutor(adjTool); err != nil {
+			t.Fatal(err)
+		}
+		if err := tools.RegisterExecutor(narrTool); err != nil {
+			t.Fatal(err)
+		}
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock": {Provider: "openai", URL: srv.URL + "/v1", Model: "mock", SupportsTools: true},
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityAdjudication: {Preferred: []string{"mock"}, RequiresTools: true},
+				persona.CapabilityNarration:    {Preferred: []string{"mock"}, RequiresTools: true},
+				persona.CapabilityCompanion:    {Preferred: []string{"mock"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock"},
+		}
+		freshRunner, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch: dispatch,
+			ModelClientFactory: func(res *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(res, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		altID := uniqueIdentity("alt-role-reuse")
+		narrTask, err := persona.Narrator().Task(persona.TaskRequest{
+			Identity: altID, Band: vocabulary.BandAuto, Prompt: "Narrate.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		narrTask.TaskID = compTask.TaskID
+		adjTask, err := persona.Adjudicator().Task(persona.TaskRequest{
+			Identity: altID, Prompt: "Judge.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adjTask.TaskID = compTask.TaskID
+
+		for _, alt := range []*payload.TaskMessage{&narrTask, &adjTask} {
+			err := freshRunner.ExecuteTask(ctx, alt)
+			var permErr *natsclient.PermanentDeliveryError
+			if !errors.As(err, &permErr) {
+				t.Fatalf("role %s reusing companion TaskID err = %v, want PermanentDeliveryError", alt.Role, err)
+			}
+		}
+		if posts.Load() != 1 || adjTool.callCount() != 0 || narrTool.callCount() != 0 {
+			t.Fatalf("alternate role after restart incurred side effects: posts=%d adj=%d narr=%d",
+				posts.Load(), adjTool.callCount(), narrTool.callCount())
+		}
+		if adjSpends := readSpendEventsForTask(t, ctx, seClient, decoder, compTask.TaskID); len(adjSpends) != 0 {
+			t.Fatalf("adjudicator spend events for companion TaskID = %d, want 0", len(adjSpends))
+		}
+	})
+}
+
+func readLoopFailedEventsForTask(
+	t *testing.T,
+	ctx context.Context,
+	seClient *natsclient.Client,
+	decoder *message.Decoder,
+	taskID string,
+) []*payload.LoopFailedEvent {
+	t.Helper()
+	stream, err := seClient.GetStream(ctx, persona.TaskStream)
+	if err != nil {
+		t.Fatalf("GetStream: %v", err)
+	}
+	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		FilterSubject: persona.LoopFailedSubjectPrefix + "*",
+		AckPolicy:     jetstream.AckNonePolicy,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	if err != nil {
+		t.Fatalf("CreateOrUpdateConsumer: %v", err)
+	}
+	var out []*payload.LoopFailedEvent
+	for {
+		batch, err := cons.FetchNoWait(100)
+		if err != nil {
+			t.Fatalf("FetchNoWait: %v", err)
+		}
+		n := 0
+		for msg := range batch.Messages() {
+			n++
+			decoded, decErr := decoder.Decode(msg.Data())
+			if decErr != nil {
+				t.Fatalf("decode loop failed: %v", decErr)
+			}
+			if ev, ok := decoded.Payload().(*payload.LoopFailedEvent); ok && ev.TaskID == taskID {
+				out = append(out, ev)
+			}
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return out
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_CompanionKVDispatchFencing_WireEdgeCasesAndNonKVTaskIDs(t *testing.T) {
+	ctx := t.Context()
+	const worldNS = "comp-wire-edge-world"
+	seClient, decoder, store := setupRunnerInfra(t, worldNS)
+	for _, rec := range []*persona.Record{
+		{ID: worldNS + "/comp", Category: 100, Priority: 10, Roles: []string{"companion"}, Content: "Assist Rowan."},
+		{ID: worldNS + "/narr", Category: 100, Priority: 10, Roles: []string{"narrator"}, Content: "Narrate clearly."},
+	} {
+		if err := store.Upsert(ctx, rec); err != nil {
+			t.Fatalf("Upsert %s: %v", rec.ID, err)
+		}
+	}
+	dispatch := mustKVDispatchStore(t, seClient, worldNS)
+
+	newCompanionTask := func(suffix, overrideTaskID string) *payload.TaskMessage {
+		t.Helper()
+		actionID := "act-we-" + suffix
+		turnID := payload.TurnIDForAction(actionID)
+		task, err := persona.Companion().Task(persona.TaskRequest{
+			Identity: persona.Identity{
+				TurnID:       turnID,
+				TurnEntityID: "c360.dep1." + worldNS + ".engine.turn." + turnID,
+				ActionID:     actionID,
+				SceneID:      "c360.dep1." + worldNS + ".world.location.gatehouse",
+				ContextRef:   "c360.dep1." + worldNS + ".mystery.case.bellweather",
+				PlayerID:     "c360.dep1." + worldNS + ".world.player.rowan",
+				CompanionID:  "c360.dep1." + worldNS + ".world.character.kit",
+				BondID:       "c360.dep1." + worldNS + ".companion.companion-bond.rowan-kit",
+			},
+			Prompt: "Kit evaluates whether to warn Rowan.",
+		})
+		if err != nil {
+			t.Fatalf("Companion.Task: %v", err)
+		}
+		if overrideTaskID != "" {
+			task.TaskID = overrideTaskID
+		}
+		return &task
+	}
+
+	newMultiRoleRunner := func(srvURL string, extraTools ...persona.ToolExecutor) *persona.Runner {
+		t.Helper()
+		tools := persona.NewToolRegistry()
+		for _, tool := range extraTools {
+			if err := tools.RegisterExecutor(tool); err != nil {
+				t.Fatalf("RegisterExecutor: %v", err)
+			}
+		}
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock": {Provider: "openai", URL: srvURL + "/v1", Model: "mock", SupportsTools: true},
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityCompanion:    {Preferred: []string{"mock"}, RequiresTools: true},
+				persona.CapabilityAdjudication: {Preferred: []string{"mock"}, RequiresTools: true},
+				persona.CapabilityNarration:    {Preferred: []string{"mock"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock"},
+		}
+		r, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch: dispatch,
+			ModelClientFactory: func(res *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(res, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		return r
+	}
+
+	t.Run("600 KiB HTTP 400 body persists bounded CallErr and replays as model_error without indeterminate", func(t *testing.T) {
+		var posts atomic.Int32
+		errBody := strings.Repeat("bad-request-detail-", 33000) // ~627 KiB (> 600 KiB)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(errBody))
+		}))
+		defer srv.Close()
+
+		tool := &transientOnceTool{def: persona.Companion().Tool}
+		task := newCompanionTask("http-400-600k", "")
+		if err := newMultiRoleRunner(srv.URL, tool).ExecuteTask(ctx, task); err != nil {
+			t.Fatalf("runner 1 ExecuteTask on 600 KiB 400: %v", err)
+		}
+		// Fresh runner replay on Completed record is a zero-POST no-op.
+		if err := newMultiRoleRunner(srv.URL, tool).ExecuteTask(ctx, task); err != nil {
+			t.Fatalf("runner 2 redelivery ExecuteTask: %v", err)
+		}
+		if posts.Load() != 1 || tool.callCount() != 0 {
+			t.Fatalf("posts=%d toolCalls=%d, want 1/0", posts.Load(), tool.callCount())
+		}
+		spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(spends) != 1 || spends[0].Status != "error" {
+			t.Fatalf("spends = %+v, want 1 error spend (never indeterminate)", spends)
+		}
+		fails := readLoopFailedEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+		if len(fails) != 1 || fails[0].Reason != persona.FailureReasonModelError {
+			t.Fatalf("LoopFailedEvents = %+v, want 1 model_error failure", fails)
+		}
+		rec, _, err := dispatch.Get(ctx, task.TaskID)
+		if err != nil || rec.State != persona.DispatchStateCompleted {
+			t.Fatalf("final KV record = %+v err=%v, want Completed", rec, err)
+		}
+	})
+
+	t.Run("600 KiB Gemini extra_content and 600 KiB JSON whitespace both persist and replay valid tool calls", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			suffix string
+			body   []byte
+		}{
+			{
+				name:   "600 KiB Gemini extra_content",
+				suffix: "extra-content-600k",
+				body: []byte(fmt.Sprintf(`{
+					"id": "comp-extra-600k",
+					"choices": [{
+						"index": 0,
+						"finish_reason": "tool_calls",
+						"message": {
+							"role": "assistant",
+							"tool_calls": [{
+								"id": "tc-ec-1",
+								"type": "function",
+								"extra_content": {"google":{"thought_signature":%q}},
+								"function": {"name": %q, "arguments": "{\"kind\":\"silent\",\"evidence_refs\":[]}"}
+							}]
+						}
+					}],
+					"usage": {"prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62}
+				}`, strings.Repeat("S", 620*1024), persona.Companion().Tool.Name)),
+			},
+			{
+				name:   "600 KiB insignificant JSON whitespace in arguments",
+				suffix: "json-ws-600k",
+				body: func() []byte {
+					paddedArgs := "{\n" + strings.Repeat(" ", 620*1024) + `"kind":"silent","evidence_refs":[]}`
+					raw, mErr := json.Marshal(map[string]any{
+						"id": "comp-ws-600k",
+						"choices": []map[string]any{{
+							"index":         0,
+							"finish_reason": "tool_calls",
+							"message": map[string]any{
+								"role": "assistant",
+								"tool_calls": []map[string]any{{
+									"id":   "tc-ws-1",
+									"type": "function",
+									"function": map[string]any{
+										"name":      persona.Companion().Tool.Name,
+										"arguments": paddedArgs,
+									},
+								}},
+							},
+						}},
+						"usage": map[string]any{"prompt_tokens": 55, "completion_tokens": 14, "total_tokens": 69},
+					})
+					if mErr != nil {
+						t.Fatal(mErr)
+					}
+					return raw
+				}(),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var posts atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					posts.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write(tc.body)
+				}))
+				defer srv.Close()
+
+				tool := &transientOnceTool{def: persona.Companion().Tool, failNext: 1}
+				task := newCompanionTask(tc.suffix, "")
+				// Runner 1 persists compact Responded record to real NATS KV, flushes spend, hits transient tool error.
+				if err := newMultiRoleRunner(srv.URL, tool).ExecuteTask(ctx, task); err == nil {
+					t.Fatal("expected transient tool error on runner 1")
+				}
+				// Fresh Runner 2 replays from real NATS KV and commits the valid tool call with 0 extra POSTs.
+				if err := newMultiRoleRunner(srv.URL, tool).ExecuteTask(ctx, task); err != nil {
+					t.Fatalf("runner 2 replay ExecuteTask: %v", err)
+				}
+				if posts.Load() != 1 || tool.callCount() != 2 {
+					t.Fatalf("posts=%d toolCalls=%d, want 1/2", posts.Load(), tool.callCount())
+				}
+				spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+				if len(spends) != 1 || spends[0].Status != "ok" {
+					t.Fatalf("spends = %+v, want 1 ok spend", spends)
+				}
+				rec, _, err := dispatch.Get(ctx, task.TaskID)
+				if err != nil || rec.State != persona.DispatchStateCompleted {
+					t.Fatalf("final KV record = %+v err=%v, want Completed", rec, err)
+				}
+			})
+		}
+	})
+
+	t.Run("non-KV-alphabet TaskIDs succeed across roles and enforce post-restart conflict refusal on real KV", func(t *testing.T) {
+		var posts atomic.Int32
+		narrBody := []byte(fmt.Sprintf(`{
+			"id": "narr-ok",
+			"choices": [{
+				"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-n", "type": "function",
+					"function": {"name": %q, "arguments": "{\"prose\":\"Rain falls over the maze.\"}"}}]}
+			}],
+			"usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}
+		}`, persona.Narrator().Tool.Name))
+		compBody := []byte(fmt.Sprintf(`{
+			"id": "comp-ok",
+			"choices": [{
+				"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-c", "type": "function",
+					"function": {"name": %q, "arguments": "{\"kind\":\"silent\",\"evidence_refs\":[]}"}}]}
+			}],
+			"usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}
+		}`, persona.Companion().Tool.Name))
+
+		var serveNarr atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if serveNarr.Load() {
+				_, _ = w.Write(narrBody)
+				return
+			}
+			_, _ = w.Write(compBody)
+		}))
+		defer srv.Close()
+
+		// 1. Companion with non-KV-alphabet TaskID succeeds and populates real NATS KV bucket.
+		const specialCompID = "companion:colon / space * > .."
+		compTool := &transientOnceTool{def: persona.Companion().Tool}
+		narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+		compTask := newCompanionTask("special-comp", specialCompID)
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+			t.Fatalf("companion with non-KV TaskID failed: %v", err)
+		}
+		if posts.Load() != 1 || compTool.callCount() != 1 {
+			t.Fatalf("after companion special ID: posts=%d compCalls=%d, want 1/1", posts.Load(), compTool.callCount())
+		}
+
+		// 2. Ordinary narrator tasks with non-KV-alphabet TaskIDs succeed against the populated bucket.
+		serveNarr.Store(true)
+		for idx, tid := range []string{"narrator:round2", "narrator/turn 1", " narrator-spaces ", "enc_literal", "a..b"} {
+			id := uniqueIdentity(fmt.Sprintf("nonkv-%d", idx))
+			nt, err := persona.Narrator().Task(persona.TaskRequest{
+				Identity: id, Band: vocabulary.BandAuto, Prompt: "Narrate.",
+			})
+			if err != nil {
+				t.Fatalf("Narrator.Task %q: %v", tid, err)
+			}
+			nt.TaskID = tid
+			if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, &nt); err != nil {
+				t.Fatalf("narrator with TaskID %q failed: %v", tid, err)
+			}
+		}
+		if narrTool.callCount() != 5 {
+			t.Fatalf("narrTool calls = %d, want 5", narrTool.callCount())
+		}
+		postsBeforeConflict := posts.Load()
+
+		// 3. Fresh restarted runner permanently refuses BOTH alternate role AND mismatched companion
+		//    digest reusing the non-KV-alphabet companion TaskID, with 0 extra HTTP POSTs.
+		conflictNarr, err := persona.Narrator().Task(persona.TaskRequest{
+			Identity: uniqueIdentity("conflict-nonkv"), Band: vocabulary.BandAuto, Prompt: "Narrate.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conflictNarr.TaskID = specialCompID
+		conflictComp := newCompanionTask("special-comp-diff", specialCompID)
+
+		for _, alt := range []*payload.TaskMessage{&conflictNarr, conflictComp} {
+			err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, alt)
+			var permErr *natsclient.PermanentDeliveryError
+			if !errors.As(err, &permErr) {
+				t.Fatalf("role %s reusing non-KV companion TaskID err = %v, want PermanentDeliveryError", alt.Role, err)
+			}
+		}
+		if posts.Load() != postsBeforeConflict {
+			t.Fatalf("conflict reuse sent %d extra HTTP POSTs, want 0", posts.Load()-postsBeforeConflict)
+		}
+	})
+}
+
+type validatingTransientTool struct {
+	def         payload.ToolDefinition
+	mu          sync.Mutex
+	failValidOn int
+	validSeen   int
+	committed   []string
+}
+
+func (v *validatingTransientTool) ListTools() []payload.ToolDefinition {
+	return []payload.ToolDefinition{v.def}
+}
+
+func (v *validatingTransientTool) Execute(_ context.Context, call persona.ToolCall) (persona.ToolResult, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, hasPadding := call.Arguments["padding"]; hasPadding {
+		return persona.ToolResult{
+			CallID: call.ID, Name: call.Name, Error: "unknown field padding", ErrorKind: persona.ToolErrorInvalidArgs,
+		}, nil
+	}
+	v.validSeen++
+	if v.failValidOn > 0 && v.validSeen == v.failValidOn {
+		return persona.ToolResult{
+			CallID: call.ID, Name: call.Name, Error: "transient graph outage before commit", ErrorKind: persona.ToolErrorNetwork,
+		}, errors.New("transient graph outage before commit")
+	}
+	v.committed = append(v.committed, call.ID)
+	return persona.ToolResult{CallID: call.ID, Name: call.Name, Content: `{"ok":true}`, StopLoop: true}, nil
+}
+
+func (v *validatingTransientTool) committedIDs() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := make([]string, len(v.committed))
+	copy(out, v.committed)
+	return out
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_CompanionKVDispatchFencing_ChunkedMultiToolCallsAndWhitespaceTaskIDs(t *testing.T) {
+	ctx := t.Context()
+	const worldNS = "comp-chunk-ws-world"
+	seClient, decoder, store := setupRunnerInfra(t, worldNS)
+	for _, rec := range []*persona.Record{
+		{ID: worldNS + "/comp", Category: 100, Priority: 10, Roles: []string{"companion"}, Content: "Assist Rowan."},
+		{ID: worldNS + "/narr", Category: 100, Priority: 10, Roles: []string{"narrator"}, Content: "Narrate clearly."},
+	} {
+		if err := store.Upsert(ctx, rec); err != nil {
+			t.Fatalf("Upsert %s: %v", rec.ID, err)
+		}
+	}
+	dispatch, objStore := mustKVDispatchStoreWithBlobs(t, seClient, worldNS)
+
+	newCompanionTask := func(suffix, overrideTaskID string) *payload.TaskMessage {
+		t.Helper()
+		actionID := "act-cw-" + suffix
+		turnID := payload.TurnIDForAction(actionID)
+		task, err := persona.Companion().Task(persona.TaskRequest{
+			Identity: persona.Identity{
+				TurnID:       turnID,
+				TurnEntityID: "c360.dep1." + worldNS + ".engine.turn." + turnID,
+				ActionID:     actionID,
+				SceneID:      "c360.dep1." + worldNS + ".world.location.gatehouse",
+				ContextRef:   "c360.dep1." + worldNS + ".mystery.case.bellweather",
+				PlayerID:     "c360.dep1." + worldNS + ".world.player.rowan",
+				CompanionID:  "c360.dep1." + worldNS + ".world.character.kit",
+				BondID:       "c360.dep1." + worldNS + ".companion.companion-bond.rowan-kit",
+			},
+			Prompt: "Kit evaluates whether to warn Rowan.",
+		})
+		if err != nil {
+			t.Fatalf("Companion.Task: %v", err)
+		}
+		if overrideTaskID != "" {
+			task.TaskID = overrideTaskID
+		}
+		return &task
+	}
+
+	newMultiRoleRunner := func(srvURL string, extraTools ...persona.ToolExecutor) *persona.Runner {
+		t.Helper()
+		tools := persona.NewToolRegistry()
+		for _, tool := range extraTools {
+			if err := tools.RegisterExecutor(tool); err != nil {
+				t.Fatalf("RegisterExecutor: %v", err)
+			}
+		}
+		models := &model.Registry{
+			Endpoints: map[string]*model.EndpointConfig{
+				"mock": {Provider: "openai", URL: srvURL + "/v1", Model: "mock", SupportsTools: true},
+			},
+			Capabilities: map[string]*model.CapabilityConfig{
+				persona.CapabilityCompanion: {Preferred: []string{"mock"}, RequiresTools: true},
+				persona.CapabilityNarration: {Preferred: []string{"mock"}, RequiresTools: true},
+			},
+			Defaults: model.DefaultsConfig{Model: "mock"},
+		}
+		r, err := persona.NewRunner(persona.RunnerConfig{
+			Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+			Dispatch: dispatch,
+			ModelClientFactory: func(res *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+				return modelwire.NewClient(res, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		return r
+	}
+
+	hugeInvalidArgs := `{"kind":"silent","padding":"` + strings.Repeat("x", 800*1024) + `"}`
+	// 4 MiB of literal '<', '>', '&' stays ~4 MiB on the HTTP wire (within
+	// modelwire.MaxResponseBytes = 8 MiB) while Go's default json.Marshal would
+	// expand every byte 6x (~24 MiB) if re-marshaled.
+	htmlHugeInvalidArgs := `{"kind":"silent","padding":"` + strings.Repeat("<<<<", 1024*1024) + `<>&&"}`
+	validSilentArgs := `{"kind":"silent","evidence_refs":[]}`
+	manyValidCalls := make([]map[string]any, 9000)
+	for i := range manyValidCalls {
+		manyValidCalls[i] = map[string]any{
+			"id": fmt.Sprintf("tc-many-%05d", i), "type": "function",
+			"function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": validSilentArgs},
+		}
+	}
+
+	chunkCases := []struct {
+		name           string
+		suffix         string
+		toolCalls      []map[string]any
+		wantCommitID   string
+		wantLiteralLT  bool
+		wantMinWireLen int
+	}{
+		{
+			name:   "valid first plus 800 KiB unused trailing call survives restart on real KV",
+			suffix: "kv-valid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-first-ok", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": validSilentArgs}},
+				{"id": "tc-second-huge", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": hugeInvalidArgs}},
+			},
+			wantCommitID: "tc-first-ok",
+		},
+		{
+			name:         ">1 MiB response of individually valid silent calls survives restart on real KV",
+			suffix:       "kv-many-valid",
+			toolCalls:    manyValidCalls,
+			wantCommitID: "tc-many-00000",
+		},
+		{
+			name:   "invalid 800 KiB first plus valid second preserves ordered dispatch across restart on real KV",
+			suffix: "kv-invalid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-first-huge-bad", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": hugeInvalidArgs}},
+				{"id": "tc-second-ok", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": validSilentArgs}},
+			},
+			wantCommitID: "tc-second-ok",
+		},
+		{
+			name:   "valid first plus 4 MiB literal HTML-sensitive trailing call survives restart on real KV with original usage",
+			suffix: "kv-html-valid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-html-first-ok", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": validSilentArgs}},
+				{"id": "tc-html-second-4m", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": htmlHugeInvalidArgs}},
+			},
+			wantCommitID:   "tc-html-first-ok",
+			wantLiteralLT:  true,
+			wantMinWireLen: 4 << 20,
+		},
+		{
+			name:   "invalid 4 MiB literal HTML-sensitive first call plus valid second preserves order across restart on real KV",
+			suffix: "kv-html-invalid-first",
+			toolCalls: []map[string]any{
+				{"id": "tc-html-first-4m-bad", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": htmlHugeInvalidArgs}},
+				{"id": "tc-html-second-ok", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": validSilentArgs}},
+			},
+			wantCommitID:   "tc-html-second-ok",
+			wantLiteralLT:  true,
+			wantMinWireLen: 4 << 20,
+		},
+	}
+
+	for _, tc := range chunkCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyBuf bytes.Buffer
+			enc := json.NewEncoder(&bodyBuf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(map[string]any{
+				"id": "comp-multi-kv",
+				"choices": []map[string]any{{
+					"index": 0, "finish_reason": "tool_calls",
+					"message": map[string]any{"role": "assistant", "tool_calls": tc.toolCalls},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 30, "total_tokens": 110},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			body := bytes.TrimSpace(bodyBuf.Bytes())
+			if len(body) > modelwire.MaxResponseBytes {
+				t.Fatalf("fixture wire body %d exceeds MaxResponseBytes %d", len(body), modelwire.MaxResponseBytes)
+			}
+			if tc.wantLiteralLT && (!bytes.Contains(body, []byte("<<<<")) || !bytes.Contains(body, []byte("<>&&"))) {
+				t.Fatal("fixture wire body must contain literal unescaped HTML-sensitive bytes")
+			}
+			if tc.wantMinWireLen > 0 && len(body) < tc.wantMinWireLen {
+				t.Fatalf("fixture wire body len = %d, want >= %d", len(body), tc.wantMinWireLen)
+			}
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				posts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+
+			tool := &validatingTransientTool{def: persona.Companion().Tool, failValidOn: 1}
+			task := newCompanionTask(tc.suffix, "")
+			// Runner 1 persists chunked Responded record, flushes spend, then hits transient failure before commit.
+			if err := newMultiRoleRunner(srv.URL, tool).ExecuteTask(ctx, task); err == nil {
+				t.Fatal("expected transient tool error before commit on runner 1")
+			}
+			// Fresh restarted Runner 2 reads SHA-256-verified chunks from real NATS KV and commits exact target call.
+			if err := newMultiRoleRunner(srv.URL, tool).ExecuteTask(ctx, task); err != nil {
+				t.Fatalf("restarted runner 2 ExecuteTask: %v", err)
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("posts = %d, want 1", posts.Load())
+			}
+			committed := tool.committedIDs()
+			if len(committed) != 1 || committed[0] != tc.wantCommitID {
+				t.Fatalf("committed = %v, want [%s]", committed, tc.wantCommitID)
+			}
+			spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, task.TaskID)
+			if len(spends) != 1 || spends[0].Status != "ok" ||
+				spends[0].PromptTokens != 80 || spends[0].CompletionTokens != 30 || spends[0].TotalTokens != 110 {
+				t.Fatalf("spends = %+v, want 1 ok spend with original usage 80/30/110", spends)
+			}
+			rec, _, err := dispatch.Get(ctx, task.TaskID)
+			if err != nil || rec.State != persona.DispatchStateCompleted {
+				t.Fatalf("final KV record = %+v err=%v, want Completed", rec, err)
+			}
+		})
+	}
+
+	t.Run("three-space TaskID succeeds for narrator and deduplicates or rejects conflicts for companion on real KV", func(t *testing.T) {
+		var posts atomic.Int32
+		var serveNarr atomic.Bool
+		narrBody := []byte(fmt.Sprintf(`{
+			"id": "narr-ws",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-n", "type": "function",
+					"function": {"name": %q, "arguments": "{\"prose\":\"Fog hangs over the green.\"}"}}]}}],
+			"usage": {"prompt_tokens": 15, "completion_tokens": 7, "total_tokens": 22}
+		}`, persona.Narrator().Tool.Name))
+		compBody := []byte(fmt.Sprintf(`{
+			"id": "comp-ws",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-c", "type": "function",
+					"function": {"name": %q, "arguments": "{\"kind\":\"silent\",\"evidence_refs\":[]}"}}]}}],
+			"usage": {"prompt_tokens": 15, "completion_tokens": 7, "total_tokens": 22}
+		}`, persona.Companion().Tool.Name))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if serveNarr.Load() {
+				_, _ = w.Write(narrBody)
+				return
+			}
+			_, _ = w.Write(compBody)
+		}))
+		defer srv.Close()
+
+		const threeSpaces = "   "
+		compTool := &transientOnceTool{def: persona.Companion().Tool}
+		narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+
+		// 1. Three-space narrator delivery succeeds end-to-end against populated bucket.
+		serveNarr.Store(true)
+		narrTask, err := persona.Narrator().Task(persona.TaskRequest{
+			Identity: uniqueIdentity("ws-narr"), Band: vocabulary.BandAuto, Prompt: "Narrate.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		narrTask.TaskID = threeSpaces
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, &narrTask); err != nil {
+			t.Fatalf("three-space narrator failed: %v", err)
+		}
+		if narrTool.callCount() != 1 {
+			t.Fatalf("narrator calls = %d, want 1", narrTool.callCount())
+		}
+
+		// 2. Three-space companion survives Create + restart with matching replay deduplicated (1 POST).
+		serveNarr.Store(false)
+		postsBeforeComp := posts.Load()
+		compTask := newCompanionTask("ws-comp", threeSpaces)
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+			t.Fatalf("three-space companion runner 1 failed: %v", err)
+		}
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+			t.Fatalf("three-space companion restart replay failed: %v", err)
+		}
+		if posts.Load()-postsBeforeComp != 1 || compTool.callCount() != 1 {
+			t.Fatalf("three-space companion posts=%d calls=%d, want 1/1", posts.Load()-postsBeforeComp, compTool.callCount())
+		}
+
+		// 3. Conflicting role (narrator) and mismatched companion digest with three-space TaskID refuse permanently with 0 new POSTs.
+		conflictComp := newCompanionTask("ws-comp-other", threeSpaces)
+		postsBeforeConflict := posts.Load()
+		for _, alt := range []*payload.TaskMessage{&narrTask, conflictComp} {
+			err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, alt)
+			var permErr *natsclient.PermanentDeliveryError
+			if !errors.As(err, &permErr) {
+				t.Fatalf("role %s conflicting three-space TaskID err = %v, want PermanentDeliveryError", alt.Role, err)
+			}
+		}
+		if posts.Load() != postsBeforeConflict {
+			t.Fatalf("conflicting three-space deliveries sent %d extra POSTs, want 0", posts.Load()-postsBeforeConflict)
+		}
+	})
+
+	t.Run("8000-byte plain, slash, non-KV, and literal sha_ TaskIDs succeed on real NATS after bucket exists", func(t *testing.T) {
+		var posts atomic.Int32
+		var serveNarr atomic.Bool
+		narrBody := []byte(fmt.Sprintf(`{
+			"id": "narr-long",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-nl", "type": "function",
+					"function": {"name": %q, "arguments": "{\"prose\":\"Rain patters on the slate.\"}"}}]}}],
+			"usage": {"prompt_tokens": 18, "completion_tokens": 9, "total_tokens": 27}
+		}`, persona.Narrator().Tool.Name))
+		compBody := []byte(fmt.Sprintf(`{
+			"id": "comp-long",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-cl", "type": "function",
+					"function": {"name": %q, "arguments": "{\"kind\":\"silent\",\"evidence_refs\":[]}"}}]}}],
+			"usage": {"prompt_tokens": 18, "completion_tokens": 9, "total_tokens": 27}
+		}`, persona.Companion().Tool.Name))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if serveNarr.Load() {
+				_, _ = w.Write(narrBody)
+				return
+			}
+			_, _ = w.Write(compBody)
+		}))
+		defer srv.Close()
+
+		longPlain := strings.Repeat("abcd", 2000)
+		longSlash := strings.Repeat("abc/", 2000)
+		longNonKV := strings.Repeat("a:b ", 2000)
+		longPlainSum := sha256.Sum256([]byte(longPlain))
+		literalMatchingSha := "sha_" + hex.EncodeToString(longPlainSum[:])
+		literalLongSha := "sha_" + strings.Repeat("9", 200)
+
+		// Bucket PERSONA_DISPATCH_<worldNS> already exists from earlier subtests.
+		// 1. Ordinary narrator delivery succeeds with 8000-byte plain, slash, and non-KV TaskIDs.
+		serveNarr.Store(true)
+		for i, longID := range []string{longPlain, longSlash, longNonKV, literalMatchingSha, literalLongSha} {
+			narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+			compTool := &transientOnceTool{def: persona.Companion().Tool}
+			narrTask, err := persona.Narrator().Task(persona.TaskRequest{
+				Identity: uniqueIdentity(fmt.Sprintf("long-narr-%d", i)), Band: vocabulary.BandAuto, Prompt: "Narrate.",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			narrTask.TaskID = longID
+			if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, &narrTask); err != nil {
+				t.Fatalf("narrator long TaskID[%d] (len=%d) failed: %v", i, len(longID), err)
+			}
+			if narrTool.callCount() != 1 {
+				t.Fatalf("narrator long TaskID[%d] tool calls = %d, want 1", i, narrTool.callCount())
+			}
+		}
+
+		// 2. Companion reservation, completion, restart dedup (1 POST), and cross-role/digest conflict refusal (0 extra POSTs).
+		serveNarr.Store(false)
+		for i, longID := range []string{longPlain, longSlash, longNonKV, literalMatchingSha, literalLongSha} {
+			compTool := &transientOnceTool{def: persona.Companion().Tool}
+			narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+			postsBefore := posts.Load()
+			compTask := newCompanionTask(fmt.Sprintf("long-comp-%d", i), longID)
+			if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+				t.Fatalf("companion long TaskID[%d] runner 1 failed: %v", i, err)
+			}
+			if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+				t.Fatalf("companion long TaskID[%d] restart replay failed: %v", i, err)
+			}
+			if posts.Load()-postsBefore != 1 || compTool.callCount() != 1 {
+				t.Fatalf("companion long TaskID[%d] posts=%d calls=%d, want 1/1", i, posts.Load()-postsBefore, compTool.callCount())
+			}
+
+			// Conflicting narrator and mismatched companion digest reusing the exact long TaskID must terminate with 0 POSTs.
+			conflictNarr, err := persona.Narrator().Task(persona.TaskRequest{
+				Identity: uniqueIdentity(fmt.Sprintf("long-conflict-narr-%d", i)), Band: vocabulary.BandAuto, Prompt: "Narrate.",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conflictNarr.TaskID = longID
+			conflictComp := newCompanionTask(fmt.Sprintf("long-conflict-comp-%d", i), longID)
+			postsBeforeConflict := posts.Load()
+			for _, alt := range []*payload.TaskMessage{&conflictNarr, conflictComp} {
+				err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, alt)
+				var permErr *natsclient.PermanentDeliveryError
+				if !errors.As(err, &permErr) {
+					t.Fatalf("long TaskID[%d] conflicting role %s err = %v, want PermanentDeliveryError", i, alt.Role, err)
+				}
+			}
+			if posts.Load() != postsBeforeConflict {
+				t.Fatalf("long TaskID[%d] conflicts sent %d extra POSTs, want 0", i, posts.Load()-postsBeforeConflict)
+			}
+		}
+	})
+
+	t.Run("260 KiB TaskID spills metadata to real ObjectStore and missing/tampered vs transient faults classify accurately", func(t *testing.T) {
+		var posts atomic.Int32
+		var serveNarr atomic.Bool
+		narrBody := []byte(fmt.Sprintf(`{
+			"id": "narr-260k",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-n260", "type": "function",
+					"function": {"name": %q, "arguments": "{\"prose\":\"Lamps flicker along the wall.\"}"}}]}}],
+			"usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+		}`, persona.Narrator().Tool.Name))
+		compBody := []byte(fmt.Sprintf(`{
+			"id": "comp-260k",
+			"choices": [{"index": 0, "finish_reason": "tool_calls",
+				"message": {"role": "assistant", "tool_calls": [{"id": "tc-c260", "type": "function",
+					"function": {"name": %q, "arguments": "{\"kind\":\"silent\",\"evidence_refs\":[]}"}}]}}],
+			"usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+		}`, persona.Companion().Tool.Name))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if serveNarr.Load() {
+				_, _ = w.Write(narrBody)
+				return
+			}
+			_, _ = w.Write(compBody)
+		}))
+		defer srv.Close()
+
+		// 280 KiB TaskID: TaskID + LoopID alone exceeds 512 KiB KV cap, spilling Reserved/Responded/Completed
+		// metadata into real JetStream ObjectStore while remaining broker-admissible (< 1 MiB JetStream message).
+		hugeTaskID := strings.Repeat("huge-meta/", 28000)
+
+		// 1. Ordinary narrator delivery succeeds against populated KV + ObjectStore.
+		serveNarr.Store(true)
+		narrTool := &transientOnceTool{def: persona.Narrator().Tool}
+		compTool := &transientOnceTool{def: persona.Companion().Tool, failNext: 1}
+		narrTask, err := persona.Narrator().Task(persona.TaskRequest{
+			Identity: uniqueIdentity("huge-narr"), Band: vocabulary.BandAuto, Prompt: "Narrate.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		narrTask.TaskID = hugeTaskID
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, &narrTask); err != nil {
+			t.Fatalf("280 KiB narrator failed: %v", err)
+		}
+		if narrTool.callCount() != 1 {
+			t.Fatalf("280 KiB narrator tool calls = %d, want 1", narrTool.callCount())
+		}
+
+		// 2. Companion with 280 KiB TaskID spills Reserved + Responded + Completed into real ObjectStore,
+		// replays across restart with 1 POST and 1 ok spend, and refuses conflicting roles/digests with 0 POSTs.
+		serveNarr.Store(false)
+		postsBefore := posts.Load()
+		compTask := newCompanionTask("huge-meta-comp", hugeTaskID)
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err == nil {
+			t.Fatal("expected transient tool error on runner 1")
+		}
+		if err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, compTask); err != nil {
+			t.Fatalf("280 KiB companion restart replay failed: %v", err)
+		}
+		if posts.Load()-postsBefore != 1 || compTool.callCount() != 2 {
+			t.Fatalf("280 KiB companion posts=%d calls=%d, want 1/2", posts.Load()-postsBefore, compTool.callCount())
+		}
+		spends := readCompanionSpendEventsForTask(t, ctx, seClient, decoder, hugeTaskID)
+		if len(spends) != 1 || spends[0].Status != "ok" || spends[0].TotalTokens != 30 {
+			t.Fatalf("280 KiB companion spends = %+v, want 1 ok spend (30 tokens)", spends)
+		}
+		conflictComp := newCompanionTask("huge-meta-comp-conflict", hugeTaskID)
+		postsBeforeConflict := posts.Load()
+		for _, alt := range []*payload.TaskMessage{&narrTask, conflictComp} {
+			err := newMultiRoleRunner(srv.URL, compTool, narrTool).ExecuteTask(ctx, alt)
+			var permErr *natsclient.PermanentDeliveryError
+			if !errors.As(err, &permErr) {
+				t.Fatalf("280 KiB conflict role %s err = %v, want PermanentDeliveryError", alt.Role, err)
+			}
+		}
+		if posts.Load() != postsBeforeConflict {
+			t.Fatalf("280 KiB conflicts sent %d extra POSTs, want 0", posts.Load()-postsBeforeConflict)
+		}
+
+		// 3. Real JetStream ObjectStore fault classification on spilled response:
+		// transient Open error -> retryable (0 POSTs); tampered bytes -> ErrDispatchCorrupt (0 POSTs);
+		// deleted object -> ErrDispatchCorrupt (0 POSTs).
+		var faultOpen atomic.Bool
+		faultBlobs := &faultableBlobStore{inner: objStore, failOpen: &faultOpen}
+		faultDispatch, err := persona.NewKVDispatchStore(seClient, worldNS, faultBlobs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newFaultRunner := func(tool persona.ToolExecutor) *persona.Runner {
+			tools := persona.NewToolRegistry()
+			if err := tools.RegisterExecutor(tool); err != nil {
+				t.Fatal(err)
+			}
+			models := &model.Registry{
+				Endpoints: map[string]*model.EndpointConfig{
+					"mock": {Provider: "openai", URL: srv.URL + "/v1", Model: "mock", SupportsTools: true},
+				},
+				Capabilities: map[string]*model.CapabilityConfig{
+					persona.CapabilityCompanion: {Preferred: []string{"mock"}, RequiresTools: true},
+				},
+				Defaults: model.DefaultsConfig{Model: "mock"},
+			}
+			r, err := persona.NewRunner(persona.RunnerConfig{
+				Client: seClient, Models: models, Decoder: decoder, Tools: tools, Store: store,
+				Dispatch: faultDispatch,
+				ModelClientFactory: func(res *model.ResolvedEndpoint, ep *model.EndpointConfig) (persona.ChatClient, error) {
+					return modelwire.NewClient(res, ep, modelwire.WithRetryBaseDelay(time.Millisecond))
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}
+
+		bigRespBody, err := json.Marshal(map[string]any{
+			"id": "comp-obj-fault",
+			"choices": []map[string]any{{
+				"index": 0, "finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{
+						{"id": "tc-ok", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": `{"kind":"silent","evidence_refs":[]}`}},
+						{"id": "tc-pad", "type": "function", "function": map[string]any{"name": persona.Companion().Tool.Name, "arguments": `{"kind":"silent","padding":"` + strings.Repeat("z", 600*1024) + `"}`}},
+					},
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var faultPosts atomic.Int32
+		faultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			faultPosts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(bigRespBody)
+		}))
+		defer faultSrv.Close()
+		origURL := srv.URL
+		srv.URL = faultSrv.URL
+		defer func() { srv.URL = origURL }()
+
+		// Seed Responded record pointing to real ObjectStore object, stopping before Completed.
+		faultTask := newCompanionTask("obj-fault-classify", "")
+		faultTool := &transientOnceTool{def: persona.Companion().Tool, failNext: 1}
+		if err := newFaultRunner(faultTool).ExecuteTask(ctx, faultTask); err == nil {
+			t.Fatal("expected initial transient tool failure to keep record in Responded")
+		}
+		if faultPosts.Load() != 1 {
+			t.Fatalf("faultPosts after seed = %d, want 1", faultPosts.Load())
+		}
+		// Compute the exact spilled response object key.
+		respSum := sha256.Sum256(bigRespBody)
+		respObjKey := "persona_dispatch/" + worldNS + "/resp/" + hex.EncodeToString(respSum[:])
+
+		// 3a. Transient ObjectStore error stays retryable (not PermanentDeliveryError) with 0 extra POSTs.
+		faultOpen.Store(true)
+		err = newFaultRunner(faultTool).ExecuteTask(ctx, faultTask)
+		faultOpen.Store(false)
+		var permErr *natsclient.PermanentDeliveryError
+		if err == nil || errors.As(err, &permErr) || errors.Is(err, persona.ErrDispatchCorrupt) {
+			t.Fatalf("transient ObjectStore error = %v, want retryable non-corrupt error", err)
+		}
+		if faultPosts.Load() != 1 {
+			t.Fatalf("transient ObjectStore error resent HTTP POST: posts=%d", faultPosts.Load())
+		}
+
+		// 3b. Tampered ObjectStore bytes (valid wire JSON of the exact same length, mutated payload byte)
+		// fails permanently with ErrDispatchCorrupt and 0 POSTs.
+		tampered := bytes.Clone(bigRespBody)
+		idx := bytes.Index(tampered, []byte("zzzz"))
+		if idx < 0 {
+			t.Fatal("padding marker missing from bigRespBody")
+		}
+		tampered[idx] = 'y'
+		if err := objStore.Put(ctx, respObjKey, tampered); err != nil {
+			t.Fatalf("tamper real ObjectStore object: %v", err)
+		}
+		err = newFaultRunner(faultTool).ExecuteTask(ctx, faultTask)
+		if !errors.As(err, &permErr) || !errors.Is(err, persona.ErrDispatchCorrupt) {
+			t.Fatalf("tampered ObjectStore object err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
+		}
+		if faultPosts.Load() != 1 {
+			t.Fatalf("tampered ObjectStore object resent HTTP POST: posts=%d", faultPosts.Load())
+		}
+
+		// 3c. Definitively deleted ObjectStore object fails permanently with ErrDispatchCorrupt and 0 POSTs.
+		if err := objStore.Delete(ctx, respObjKey); err != nil {
+			t.Fatalf("delete real ObjectStore object: %v", err)
+		}
+		err = newFaultRunner(faultTool).ExecuteTask(ctx, faultTask)
+		if !errors.As(err, &permErr) || !errors.Is(err, persona.ErrDispatchCorrupt) {
+			t.Fatalf("deleted ObjectStore object err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", err)
+		}
+		if faultPosts.Load() != 1 {
+			t.Fatalf("deleted ObjectStore object resent HTTP POST: posts=%d", faultPosts.Load())
+		}
+	})
+}
+
+type faultableBlobStore struct {
+	inner    persona.DispatchBlobStore
+	failOpen *atomic.Bool
+}
+
+func (f *faultableBlobStore) Put(ctx context.Context, key string, data []byte) error {
+	return f.inner.Put(ctx, key, data)
+}
+
+func (f *faultableBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	if f.failOpen.Load() {
+		return nil, errors.New("injected transient objectstore open error")
+	}
+	return f.inner.Open(ctx, key)
 }
