@@ -18,6 +18,7 @@ untouched in [`docs/runbooks/semstreams-beta160-migration.md`](semstreams-beta16
 | NATS server image | `nats:2.15.3-alpine` (`2.15.3`) |
 | Entity ID grammar | ADR-102 six-part `{org}.{platform}.{world_ns}.{domain}.{type}.{local_id}` |
 | Persona fragment store | World-scoped NATS KV bucket `PERSONAS_<world_ns>` |
+| Persona dispatch store | World-scoped NATS KV bucket `PERSONA_DISPATCH_<world_ns>` (uniform 64-hex `sha256(taskID)` keys + `objectstore` spills) |
 | Logical content storage instance | `objectstore` mapped to configured `content_bucket` |
 | Adoption model | Greenfield initial deployment on fresh storage; durable restarts reuse recorded storage |
 
@@ -50,7 +51,9 @@ untouched in [`docs/runbooks/semstreams-beta160-migration.md`](semstreams-beta16
    If unexpected retained state is present, stop before materialization and preserve that storage
    for investigation without deleting, reseeding, or interpreting it.
 4. For an **existing deployment restart**, confirm the process points to its own recorded NATS
-   `2.15.3` storage so durable world facts and in-flight turn phases recover in place.
+   `2.15.3` storage — preserving `PERSONA_DISPATCH_<world_ns>` alongside durable world state and
+   in-flight queues — so world facts, dispatch reservations, and in-flight turn phases recover in
+   place.
 5. Run all token-free validation gates before supplying any model-provider credential.
 
 ## Runtime, graph, and surface contracts
@@ -69,7 +72,16 @@ untouched in [`docs/runbooks/semstreams-beta160-migration.md`](semstreams-beta16
   `agent.task.*` on `AGENT`, enforcing single-tool allowlists, immutable turn metadata, iteration
   caps, attributable spend events on `agent.spend.<role>`, and `LoopFailedEvent` publication before
   acknowledgement on failure or cap exhaustion. World-authored voice fragments live in
-  `PERSONAS_<world_ns>`.
+  `PERSONAS_<world_ns>`. Companion dispatch reservations live in `PERSONA_DISPATCH_<world_ns>`
+  using uniform lowercase 64-hex `sha256(taskID)` keys with oversized responses and metadata spilled
+  to `objectstore` (`persona_dispatch/<world_ns>/{resp,rec}/<sha256>`). Preserve
+  `PERSONA_DISPATCH_<world_ns>` across ordinary merged-world restarts and preserve unexpected
+  retained state for investigation without modification. Unmerged pre-Option-2 candidate buckets
+  (plain, `enc_`, or `sha_` keys or KV `blob_` chunks) are unsupported: for a known pre-Option-2
+  candidate world, stop new work and finish outstanding deliveries on the matching candidate build
+  before retiring its bucket, or discard the disposable candidate world and start on fresh storage
+  (never delete only `PERSONA_DISPATCH_<world_ns>` while retaining replayable tasks, which can cause
+  a second provider POST).
 - **Content storage:** Logical `objectstore` is registered once for trajectory evidence and
   SemMachina content references, mapped to the configured physical `content_bucket`.
 - **World rules & projection writes:** Every production graph writer declares an explicit projection
