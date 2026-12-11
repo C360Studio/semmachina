@@ -1,30 +1,32 @@
 ## ADDED Requirements
 
-### Requirement: Closed scene salience vocabulary and immutable turn-bound pack rule evaluation
+### Requirement: Closed scene salience vocabulary and ordered turn-bound pack rule evaluation
 The engine SHALL project latest resolved scene significance onto `EntityKindScene` via closed
-predicates `scene.salience.{level,marker,turn,at}`, combining pack-authored stateless
-`salience_rules` over public, immutable facts bound to the source turn with the narrator's closed
-`salience` mark while reserving `scene.salience.*` and `chronicle.*` to engine ownership and billed
-dispatch.
+predicates `scene.salience.{level,marker,turn,at}`, evaluating ordered pack `salience_rules` over
+immutable source-turn facts and choosing the first matching pack rule at the highest level (using
+`narrative-turn` only when the narrator's closed `salience` mark is strictly higher, and `none`
+with no positive mark) while reserving `scene.salience.*` and `chronicle.*` to the engine.
 
-#### Scenario: Pack-authored salience rules evaluate turn-bound facts including raw dice sum
-- **WHEN** the active mechanics pack declares `salience_threshold: moderate` and `salience_rules`
-  matching `roll.dice_total in [2, 12]` with `verdict.risk eq "high"` (`high` / `critical-outcome`),
-  `effects.statuses array_contains "dead"` (`high` / `character-death`), or turn-bound
-  `case.solved eq true` (`high` / `case-milestone`), and a completed turn rolls raw `[6, 6]` with
-  `+1` modifier (`roll.dice_total = 12`, `roll.total = 13`)
-- **THEN** the engine evaluates the pack's `salience_rules` over the source turn's immutable facts
-  without hardcoded Go triggers or live mutable `case.lifecycle.phase`, resolves `high`
-  (`critical-outcome`), reconciles `SceneStateContract("salience")`, and enqueues one chronicler task
+#### Scenario: Overlapping equal-level pack rules select the first declared rule's marker deterministically
+- **WHEN** the active mechanics pack declares `salience_threshold: moderate` and ordered
+  `salience_rules` placing `character-death` (`effects.statuses array_contains "dead"`, `high`)
+  before `critical-outcome` (`roll.dice_total in [2, 12]` and `verdict.risk eq "high"`, `high`),
+  and a high-risk turn rolls raw `[6, 6]` with `+1` modifier (`roll.dice_total = 12`,
+  `roll.total = 13`), commits `character.status.current = "dead"`, and exits narration with
+  `salience: "high"`
+- **THEN** both live intake and replay choose the first matching `high` rule's marker
+  (`character-death`, using `narrative-turn` only when narrator `salience` is strictly higher than
+  every matching pack rule, and `none`/`none` when neither pack rules nor narrator mark is positive)
 
-#### Scenario: Investigation turn eligibility stays identical live and when repaired after denouement
-- **WHEN** a mystery pack's `salience_rules` match turn-bound `case.solved eq true` (from the source
-  turn's `turn.accusation.ref` `AccusationCorrect` outcome, defaulting to `false`/`""` when
-  `not-applicable` or absent), turn A completes during investigation with narrator salience `none`,
-  turn B later solves the case (`denouement`), and turn A's manifest is evaluated both live and when
-  repaired after turn B
-- **THEN** turn A evaluates `case.solved = false` (`salience = none`, ineligible) identically both
-  live and after turn B solves the case, while turn B evaluates `case.solved = true` (`eligible`)
+#### Scenario: Investigation turn eligibility uses case.accusation_outcome identically live and on repair
+- **WHEN** a mystery pack's `salience_rules` match `case.accusation_outcome eq "correct"` (from the
+  source turn's `turn.accusation.ref`, normalized to `""` when `not-applicable` or absent, with no
+  `case.solved` alias or live `case.lifecycle.phase`), turn A completes during investigation with
+  narrator salience `none`, turn B later solves the case (`denouement`), and turn A is evaluated
+  both live and when repaired after turn B
+- **THEN** turn A evaluates `case.accusation_outcome = ""` (`level = none, marker = none`,
+  ineligible) identically both live and after turn B solves the case, while turn B evaluates
+  `case.accusation_outcome = "correct"` (`eligible`)
 
 #### Scenario: Package rules cannot read or write salience or chronicle engine namespaces
 - **WHEN** a downloadable world package contains a `processor/rule` definition reading or mutating
@@ -32,21 +34,22 @@ dispatch.
 - **THEN** package loading fails closed before broker touch, naming the offending rule and reserved
   engine boundary
 
-### Requirement: CAMPAIGN_LEDGER intake, repaired-turn ordering, and isolated background execution
+### Requirement: CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 Chronicler intake SHALL consume `PhaseComplete` manifests from `CAMPAIGN_LEDGER`, skipping scene
-salience reconciliation when `EntityKindScene` records a newer `(scene.salience.at, scene.salience.turn)`
-and skipping dispatch if `<prefix>.world.chronicle.<turnID>` exists. `chronicler` SHALL run on
-`agent.background.chronicler` yielding to in-flight `agent.task.*` slots, emit
-`agent.spend.chronicler`, and bypass turn failure directly.
+reconciliation when `EntityKindScene` records a newer `(scene.salience.at, scene.salience.turn)`
+and skipping publish if `<prefix>.world.chronicle.<turnID>` exists. Before calling the provider on
+`agent.background.chronicler`, `persona.Runner` SHALL check `PERSONA_DISPATCH` for the stable task
+identity to suppress duplicates, resume recorded responses, and consume identity on terminal failure.
 
-#### Scenario: Repaired manifest triggers chronicler once without overwriting newer scene salience
-- **WHEN** an older salient turn missed its live `semmachina.turn.resolved` transition, a newer
-  completed turn already projected newer `scene.salience.at` onto the same scene, and
-  `ledger.Writer.Reconcile` later appends the older turn's manifest to `CAMPAIGN_LEDGER` (followed
-  by a delayed redelivery of that manifest after chronicle creation)
-- **THEN** intake preserves the newer turn's `scene.salience.*` triples on the scene entity,
-  dispatches and commits the repaired older turn's chronicle exactly once across the delayed
-  redelivery, and incurs no second model call
+#### Scenario: Two copies queued before entity birth or after terminal failure buy zero extra calls
+- **WHEN** two `chronicler-<turnID>` task deliveries are queued on `agent.background.chronicler`
+  before `<prefix>.world.chronicle.<turnID>` exists—either with the first succeeding or with the
+  first ending in terminal background failure (`max_iterations`/model/tool/timeout, leaving no
+  chronicle entity)—while a newer turn's `scene.salience.at` is already on the scene
+- **THEN** the scene preserves the newer turn's `scene.salience.*` triples, the first chronicler
+  delivery records `DispatchStateCompleted` for `chronicler-<turnID>` in `PERSONA_DISPATCH` (whether
+  committed or terminally failed), and the second delivery is suppressed before provider invocation
+  with zero additional model calls or `agent.spend.chronicler` events
 
 #### Scenario: Background chronicler yields to live turns and bypasses turn failure directly
 - **WHEN** a chronicler task arrives while an `agent.task.*` turn slot is in flight, or exhausts
