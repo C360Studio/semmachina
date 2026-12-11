@@ -17,18 +17,24 @@ import (
 
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/natsclient"
+	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semengine/pkg/projection"
 	"github.com/c360studio/semengine/processor/rule/expression"
 	"github.com/c360studio/semengine/storage"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/accusation"
 	"github.com/c360studio/semmachina/internal/chronicler"
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
 	"github.com/c360studio/semmachina/internal/graphio"
+	"github.com/c360studio/semmachina/internal/ledger"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
 	"github.com/c360studio/semmachina/internal/projectioncontract"
+	"github.com/c360studio/semmachina/internal/stage"
+	"github.com/c360studio/semmachina/internal/turn"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 	"github.com/c360studio/semmachina/internal/world"
 )
@@ -499,6 +505,11 @@ func TestIntake_StaleRepairOrderingPackTieBreakAndTurnBoundAccusationHistory(t *
 	if err != nil {
 		t.Fatalf("NewNarrationRouter: %v", err)
 	}
+	// Freeze each turn's narrator projection at its resolution moment (matching RoleNarrator stage.Spawner).
+	for _, m := range []*payload.TurnManifest{manifestA, manifestB, manifestC} {
+		freezeTurnProjection(t, memContent, router, worldPrefix+".engine.turn."+m.TurnID, m.TurnID)
+	}
+
 	builder, err := persona.NewBuilder(memContent)
 	if err != nil {
 		t.Fatalf("NewBuilder: %v", err)
@@ -507,7 +518,6 @@ func TestIntake_StaleRepairOrderingPackTieBreakAndTurnBoundAccusationHistory(t *
 	intake, err := chronicler.NewIntake(chronicler.IntakeConfig{
 		Graph:     memGraph,
 		Artifacts: memContent,
-		Projector: router,
 		Builder:   builder,
 		Publisher: pub,
 		Threshold: vocabulary.SalienceThresholdModerate,
@@ -625,7 +635,6 @@ func checkStaleRepairReferenceHistory(t *testing.T, rules []world.SalienceRule, 
 		in, inErr := chronicler.NewIntake(chronicler.IntakeConfig{
 			Graph:     g,
 			Artifacts: c,
-			Projector: proj,
 			Builder:   b,
 			Publisher: p,
 			Threshold: vocabulary.SalienceThresholdModerate,
@@ -666,6 +675,7 @@ func checkStaleRepairReferenceHistory(t *testing.T, rules []world.SalienceRule, 
 				requiresRoll:  false,
 				narrationMark: mark,
 			})
+			freezeTurnProjection(t, c, proj, worldPrefix+".engine.turn."+turnID, turnID)
 			wantMarker := vocabulary.SalienceMarkerNone
 			if mark.Positive() {
 				wantMarker = vocabulary.SalienceMarkerNarrativeTurn
@@ -779,23 +789,14 @@ func TestIntake_LiveAndDelayedManifestAgreeAcrossLocationAndCastChange(t *testin
 		if err != nil {
 			t.Fatalf("MarshalTurnProjection: %v", err)
 		}
-		if err := store.PutTurnProjectionBytes(t.Context(), manifestA.TurnID, frozenBytes); err != nil {
-			t.Fatalf("PutTurnProjectionBytes: %v", err)
+		if _, err := store.ClaimTurnProjectionBytes(t.Context(), manifestA.TurnID, frozenBytes); err != nil {
+			t.Fatalf("ClaimTurnProjectionBytes: %v", err)
 		}
 
 		// In the delayed path, Character X leaves, Character Y arrives, and scene.location.current
 		// moves to loc2ID BEFORE Turn A's manifest reaches chronicler.Intake.
-		liveProjector := &castChangingProjector{
-			inner:        projSurface,
-			presentActor: charXID,
-			presentName:  "Wren",
-			locationID:   loc1ID,
-		}
 		if mutateRoomBeforeIntake {
 			g.putScene(sceneID, loc2ID)
-			liveProjector.presentActor = charYID
-			liveProjector.presentName = "LaterStranger"
-			liveProjector.locationID = loc2ID
 		}
 
 		builder, err := persona.NewBuilder(store)
@@ -811,7 +812,6 @@ func TestIntake_LiveAndDelayedManifestAgreeAcrossLocationAndCastChange(t *testin
 		intake, err := chronicler.NewIntake(chronicler.IntakeConfig{
 			Graph:     g,
 			Artifacts: store,
-			Projector: liveProjector,
 			Builder:   builder,
 			Publisher: pub,
 			Exporter:  exporter,
@@ -892,6 +892,264 @@ func TestIntake_LiveAndDelayedManifestAgreeAcrossLocationAndCastChange(t *testin
 	if strings.Contains(delayedMD, charYID) || strings.Contains(delayedMD, loc2ID) {
 		t.Fatalf("exported Markdown leaked present-day cast or location:\n%s", delayedMD)
 	}
+
+	// Sub-case A: Narrator publish-ack loss followed by room & cast change before retry:
+	// Narrator task 1, narrator task 2, chronicler prompt, world.chronicle entity, and
+	// exported Markdown must ALL describe the winning original room & cast (loc1ID / Wren).
+	t.Run("narrator_puback_loss_retry_and_chronicler_share_winning_projection", func(t *testing.T) {
+		store := newMemContentStore(t)
+		g := newFakeChroniclerGraph()
+		g.putScene(sceneID, loc1ID)
+
+		manifestRetry := seedCompletedTurn(t, store, g, seededTurnInput{
+			actionID:      "act-puback-retry",
+			sceneID:       sceneID,
+			playerID:      playerID,
+			recordedAt:    baseTime,
+			plausibility:  vocabulary.PlausibilityPlausible,
+			risk:          vocabulary.RiskHigh,
+			consequence:   vocabulary.ConsequenceEscalation,
+			requiresRoll:  false,
+			narrationMark: vocabulary.SalienceHigh,
+		})
+		turnEntityID := worldPrefix + ".engine.turn." + manifestRetry.TurnID
+
+		// Before narration commits, turn entity has no turn.narration.ref yet so Guard returns DecisionRun.
+		preNarrState, err := g.GetEntity(t.Context(), turnEntityID)
+		if err != nil {
+			t.Fatalf("GetEntity(turn): %v", err)
+		}
+		narratingTriples := make([]message.Triple, 0, len(preNarrState.Triples))
+		var narrRefTriple message.Triple
+		for _, tr := range preNarrState.Triples {
+			if tr.Predicate == vocabulary.TurnNarrationRef.String() {
+				narrRefTriple = tr
+				continue
+			}
+			if tr.Predicate == vocabulary.TurnPhaseCurrent.String() {
+				tr.Object = string(vocabulary.PhaseNarrating)
+			}
+			narratingTriples = append(narratingTriples, tr)
+		}
+		g.entities[turnEntityID] = &graph.EntityState{ID: turnEntityID, Triples: narratingTriples, UpdatedAt: baseTime}
+
+		baseProj := &recordingWorldProjector{
+			graph:      g,
+			sceneID:    sceneID,
+			locationID: loc1ID,
+			playerID:   playerID,
+			actorID:    rookID,
+		}
+		mutatingProj := &castChangingProjector{
+			inner:        baseProj,
+			presentActor: charXID,
+			presentName:  "Wren",
+			locationID:   loc1ID,
+		}
+		builder, err := persona.NewBuilder(store)
+		if err != nil {
+			t.Fatalf("NewBuilder: %v", err)
+		}
+		guard, err := persona.NewGuard(g)
+		if err != nil {
+			t.Fatalf("NewGuard: %v", err)
+		}
+		narratorPub := &firstPublishLosesAckPublisher{}
+		spawner, err := stage.NewSpawner(
+			persona.Narrator(),
+			&stubNarratingRecorder{},
+			guard,
+			mutatingProj,
+			builder,
+			narratorPub,
+			stage.WithTurnProjectionStore(store),
+		)
+		if err != nil {
+			t.Fatalf("NewSpawner(narrator): %v", err)
+		}
+		trig := stage.Trigger{
+			TurnEntityID: turnEntityID,
+			TurnID:       manifestRetry.TurnID,
+			Subject:      "semmachina.turn.narrating",
+		}
+
+		// Attempt 1 publishes narrator task 1 at loc1ID/Wren and loses its PubAck.
+		if err := spawner.Run(t.Context(), trig); err == nil {
+			t.Fatal("first Spawner.Run with lost PubAck returned nil, want error")
+		}
+		// Room and cast mutate to loc2ID / LaterStranger BEFORE Attempt 2 retries.
+		g.putScene(sceneID, loc2ID)
+		mutatingProj.locationID = loc2ID
+		mutatingProj.presentActor = charYID
+		mutatingProj.presentName = "LaterStranger"
+
+		if err := spawner.Run(t.Context(), trig); err != nil {
+			t.Fatalf("second Spawner.Run after lost PubAck: %v", err)
+		}
+		if len(narratorPub.published) != 2 {
+			t.Fatalf("narrator publish count = %d, want 2", len(narratorPub.published))
+		}
+		narrTask1 := decodePublishedTask(t, narratorPub.published[0].data)
+		narrTask2 := decodePublishedTask(t, narratorPub.published[1].data)
+		if narrTask1.Prompt != narrTask2.Prompt {
+			t.Fatalf("narrator retry prompt drifted after room change:\n1: %s\n2: %s",
+				narrTask1.Prompt, narrTask2.Prompt)
+		}
+
+		// Complete the turn and run chronicler intake + executor + Markdown export while room is STILL loc2ID/LaterStranger.
+		completedTriples := append(narratingTriples, narrRefTriple)
+		for idx := range completedTriples {
+			if completedTriples[idx].Predicate == vocabulary.TurnPhaseCurrent.String() {
+				completedTriples[idx].Object = string(vocabulary.PhaseComplete)
+			}
+		}
+		g.entities[turnEntityID] = &graph.EntityState{ID: turnEntityID, Triples: completedTriples, UpdatedAt: baseTime}
+
+		expDir := t.TempDir()
+		exporter, err := chronicler.NewExporter(expDir, "c360", "local", "world1", g, store)
+		if err != nil {
+			t.Fatalf("NewExporter: %v", err)
+		}
+		chronPub := &recordingTaskPublisher{}
+		intake, err := chronicler.NewIntake(chronicler.IntakeConfig{
+			Graph:     g,
+			Artifacts: store,
+			Builder:   builder,
+			Publisher: chronPub,
+			Exporter:  exporter,
+			Threshold: vocabulary.SalienceThresholdModerate,
+			Rules:     rules,
+		})
+		if err != nil {
+			t.Fatalf("NewIntake: %v", err)
+		}
+		if err := intake.HandleManifest(t.Context(), manifestRetry, 1); err != nil {
+			t.Fatalf("HandleManifest: %v", err)
+		}
+		if len(chronPub.published) != 1 {
+			t.Fatalf("chronicler published %d tasks, want 1", len(chronPub.published))
+		}
+		chronTask := decodePublishedTask(t, chronPub.published[0].data)
+
+		exec, err := chronicler.NewExecutor(store, g, exporter, chronicler.WithClock(func() time.Time { return baseTime }))
+		if err != nil {
+			t.Fatalf("NewExecutor: %v", err)
+		}
+		res, err := exec.Execute(t.Context(), persona.ToolCall{
+			ID:        "c-retry",
+			Name:      persona.ChroniclerToolName,
+			Arguments: map[string]any{"title": "Gatehouse Stand", "summary": "Wren held fast.", "prose": "The arch held."},
+			Metadata:  chronTask.Metadata,
+		})
+		if err != nil || res.Error != "" {
+			t.Fatalf("Executor.Execute: res=%+v err=%v", res, err)
+		}
+
+		chronState, err := g.GetEntity(t.Context(), worldPrefix+".world.chronicle."+manifestRetry.TurnID)
+		if err != nil {
+			t.Fatalf("GetEntity(chronicle): %v", err)
+		}
+		mdBytes, err := os.ReadFile(filepath.Join(expDir, "world1", "0001-gatehouse-stand.md"))
+		if err != nil {
+			t.Fatalf("ReadFile(Markdown): %v", err)
+		}
+		for surface, text := range map[string]string{
+			"narrator_task":     narrTask1.Prompt,
+			"chronicler_prompt": chronTask.Prompt,
+			"markdown_export":   string(mdBytes),
+		} {
+			if !strings.Contains(text, loc1ID) || !strings.Contains(text, charXID) {
+				t.Fatalf("%s omitted winning source-turn room/cast:\n%s", surface, text)
+			}
+			if strings.Contains(text, loc2ID) || strings.Contains(text, charYID) || strings.Contains(text, "LaterStranger") {
+				t.Fatalf("%s leaked post-mutation room/cast:\n%s", surface, text)
+			}
+		}
+		if got := tripleString(chronState, vocabulary.ChronicleSourceLocation); got != loc1ID {
+			t.Fatalf("chronicle.source.location = %q, want %q", got, loc1ID)
+		}
+		if gotActors := tripleStrings(chronState, vocabulary.ChronicleSourceActor); !slices.Equal(gotActors, wantActors) {
+			t.Fatalf("chronicle.source.actor = %v, want %v", gotActors, wantActors)
+		}
+	})
+
+	// Sub-case B: Pre-existing completed turn with NO frozen projection snapshot (structural salience rule match):
+	// Intake derives salience strictly from durable turn evidence (reconciling scene.salience.*)
+	// and surfaces ErrHistoricalProjectionUnavailable explicitly before publishing any chronicler
+	// task or historical source edges (never falling back to live LaterStranger / loc2ID).
+	t.Run("absent_snapshot_on_eligible_turn_refuses_live_fallback_and_surfaces_explicit_error", func(t *testing.T) {
+		store := newMemContentStore(t)
+		g := newFakeChroniclerGraph()
+		g.putScene(sceneID, loc2ID) // scene already moved to loc2ID
+
+		manifestLegacy := seedCompletedTurn(t, store, g, seededTurnInput{
+			actionID:      "act-legacy-no-snapshot",
+			sceneID:       sceneID,
+			playerID:      playerID,
+			recordedAt:    baseTime,
+			plausibility:  vocabulary.PlausibilityPlausible,
+			risk:          vocabulary.RiskHigh,
+			consequence:   vocabulary.ConsequenceHarm,
+			requiresRoll:  false,
+			effectStatus:  vocabulary.StatusDead, // matches structural character_death rule!
+			narrationMark: vocabulary.SalienceNone,
+		})
+
+		builder, err := persona.NewBuilder(store)
+		if err != nil {
+			t.Fatalf("NewBuilder: %v", err)
+		}
+		reg := payloadregistry.New()
+		if err := payload.RegisterAllPayloads(reg); err != nil {
+			t.Fatalf("RegisterAllPayloads: %v", err)
+		}
+		pub := &recordingTaskPublisher{}
+		intake, err := chronicler.NewIntake(chronicler.IntakeConfig{
+			Graph:     g,
+			Artifacts: store,
+			Builder:   builder,
+			Publisher: pub,
+			Streams:   &singleSeqStreamLookup{seq: 7},
+			Decoder:   message.NewDecoder(reg),
+			Threshold: vocabulary.SalienceThresholdModerate,
+			Rules:     rules,
+		})
+		if err != nil {
+			t.Fatalf("NewIntake: %v", err)
+		}
+
+		err = intake.HandleManifest(t.Context(), manifestLegacy, 7)
+		if !errors.Is(err, chronicler.ErrHistoricalProjectionUnavailable) || !errors.Is(err, content.ErrArtifactNotFound) {
+			t.Fatalf("HandleManifest(absent snapshot) err = %v, want ErrHistoricalProjectionUnavailable wrapping ErrArtifactNotFound", err)
+		}
+		if len(pub.published) != 0 {
+			t.Fatalf("absent snapshot published %d chronicler task(s), want 0", len(pub.published))
+		}
+		// Durable turn evidence DID establish scene salience without touching historical room/cast.
+		sceneAfter, err := g.GetEntity(t.Context(), sceneID)
+		if err != nil {
+			t.Fatalf("GetEntity(scene): %v", err)
+		}
+		if got := tripleString(sceneAfter, vocabulary.SceneSalienceMarker); got != string(vocabulary.SalienceMarkerCharacterDeath) {
+			t.Fatalf("scene.salience.marker from durable turn evidence = %q, want %q",
+				got, vocabulary.SalienceMarkerCharacterDeath)
+		}
+
+		// Consumer Handle terminates unrecoverable missing-snapshot delivery permanently.
+		rawEnv, err := json.Marshal(message.NewBaseMessage(manifestLegacy.Schema(), manifestLegacy, "ledger"))
+		if err != nil {
+			t.Fatalf("marshal manifest envelope: %v", err)
+		}
+		handleErr := intake.Handle(t.Context(), rawEnv)
+		var permErr *natsclient.PermanentDeliveryError
+		if !errors.As(handleErr, &permErr) || !errors.Is(handleErr, chronicler.ErrHistoricalProjectionUnavailable) {
+			t.Fatalf("Intake.Handle(absent snapshot) err = %v, want PermanentDeliveryError wrapping ErrHistoricalProjectionUnavailable",
+				handleErr)
+		}
+		if len(pub.published) != 0 {
+			t.Fatalf("Intake.Handle(absent snapshot) published %d task(s), want 0", len(pub.published))
+		}
+	})
 }
 
 type castChangingProjector struct {
@@ -967,6 +1225,7 @@ func (j *journalVignetteWriter) PutChronicleVignette(
 
 type memBackend struct {
 	objects map[string][]byte
+	claims  map[string][]byte
 }
 
 func (m *memBackend) InstanceName() string { return content.ManagedStorageInstance }
@@ -985,11 +1244,84 @@ func (m *memBackend) Get(_ context.Context, key string) ([]byte, error) {
 }
 
 func (m *memBackend) ClaimExact(_ context.Context, key string, data []byte) ([]byte, error) {
-	if existing, ok := m.objects[key]; ok {
-		return slices.Clone(existing), nil
+	if m.claims == nil {
+		m.claims = map[string][]byte{}
 	}
-	m.objects[key] = slices.Clone(data)
-	return slices.Clone(data), nil
+	winner, exists := m.claims[key]
+	if !exists {
+		winner = slices.Clone(data)
+		m.claims[key] = winner
+	}
+	if resident, hasObj := m.objects[key]; !hasObj {
+		m.objects[key] = slices.Clone(winner)
+	} else if !slices.Equal(resident, winner) {
+		return nil, content.ErrArtifactCorrupt
+	}
+	return slices.Clone(winner), nil
+}
+
+type stubNarratingRecorder struct{}
+
+func (*stubNarratingRecorder) Advance(
+	_ context.Context, _, _ string, to vocabulary.TurnPhase,
+) (turn.Transition, error) {
+	return turn.Transition{Phase: to, Outcome: turn.OutcomeAdvanced}, nil
+}
+
+type firstPublishLosesAckPublisher struct {
+	published []publishedTask
+}
+
+func (p *firstPublishLosesAckPublisher) PublishToStreamWithMsgID(
+	_ context.Context, subject string, data []byte, msgID string,
+) error {
+	p.published = append(p.published, publishedTask{
+		subject: subject,
+		msgID:   msgID,
+		data:    slices.Clone(data),
+	})
+	if len(p.published) == 1 {
+		return errors.New("simulated lost PubAck after broker stored first narrator task")
+	}
+	return nil
+}
+
+type singleSeqStreamLookup struct {
+	jetstream.Stream
+	seq uint64
+}
+
+func (s *singleSeqStreamLookup) GetStream(_ context.Context, name string) (jetstream.Stream, error) {
+	if name != ledger.Stream {
+		return nil, fmt.Errorf("unexpected stream %q", name)
+	}
+	return s, nil
+}
+
+func (s *singleSeqStreamLookup) GetLastMsgForSubject(_ context.Context, subject string) (*jetstream.RawStreamMsg, error) {
+	return &jetstream.RawStreamMsg{Subject: subject, Sequence: s.seq}, nil
+}
+
+func freezeTurnProjection(
+	t *testing.T,
+	store *content.Store,
+	projector interface {
+		Project(context.Context, epistemic.AuthenticatedAudience) (*epistemic.Projection, error)
+	},
+	turnEntityID, turnID string,
+) {
+	t.Helper()
+	proj, err := projector.Project(t.Context(), epistemic.NarratorAudience(turnID, turnEntityID))
+	if err != nil {
+		t.Fatalf("project turn %s at narration: %v", turnID, err)
+	}
+	raw, err := epistemic.MarshalTurnProjection(turnID, proj)
+	if err != nil {
+		t.Fatalf("MarshalTurnProjection(%s): %v", turnID, err)
+	}
+	if _, err := store.ClaimTurnProjectionBytes(t.Context(), turnID, raw); err != nil {
+		t.Fatalf("ClaimTurnProjectionBytes(%s): %v", turnID, err)
+	}
 }
 
 func newMemContentStore(t *testing.T) *content.Store {
@@ -1177,6 +1509,7 @@ func (p *recordingWorldProjector) Project(
 		TurnID:       turnID,
 		TurnEntityID: turnEntityID,
 		SceneID:      p.sceneID,
+		LocationID:   p.locationID,
 		Actor:        epistemic.Actor{PlayerID: p.playerID, CharacterID: p.actorID},
 		Turn:         epistemic.Entity{ID: turnEntityID, Facts: turnFacts},
 		Scene: epistemic.Entity{

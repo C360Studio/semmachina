@@ -60,11 +60,18 @@ type Entry struct {
 // Validate checks that an Entry has every required provenance and prose field
 // before formatting or writing to disk.
 func (e Entry) Validate() error {
-	if err := types.ValidateEntityID(e.ChronicleID); err != nil {
-		return fmt.Errorf("chronicle export entry chronicle_id: %w", err)
-	}
 	if err := vocabulary.ValidateIDSegment(e.TurnID); err != nil {
 		return fmt.Errorf("chronicle export entry turn_id: %w", err)
+	}
+	chronicleEntity, err := types.ParseEntityID(e.ChronicleID)
+	if err != nil {
+		return fmt.Errorf("chronicle export entry chronicle_id: %w", err)
+	}
+	if chronicleEntity.Domain != vocabulary.DomainWorld ||
+		chronicleEntity.Type != string(vocabulary.EntityKindChronicle) ||
+		chronicleEntity.Instance != e.TurnID {
+		return fmt.Errorf("chronicle export entry chronicle_id %q must be world.chronicle.%s",
+			e.ChronicleID, e.TurnID)
 	}
 	if e.Sequence <= 0 {
 		return fmt.Errorf("chronicle export entry sequence must be positive, got %d", e.Sequence)
@@ -90,27 +97,69 @@ func (e Entry) Validate() error {
 	if !e.SalienceMarker.Valid() || e.SalienceMarker == vocabulary.SalienceMarkerNone {
 		return fmt.Errorf("chronicle export entry salience_marker %q must be a positive registered marker", e.SalienceMarker)
 	}
-	if err := types.ValidateEntityID(e.SceneID); err != nil {
-		return fmt.Errorf("chronicle export entry scene_id: %w", err)
+	if err := validateWorldEntityKind("scene_id", e.SceneID, chronicleEntity, vocabulary.EntityKindScene); err != nil {
+		return err
 	}
-	if err := types.ValidateEntityID(e.LocationID); err != nil {
-		return fmt.Errorf("chronicle export entry location_id: %w", err)
+	if err := validateWorldEntityKind("location_id", e.LocationID, chronicleEntity, vocabulary.EntityKindLocation); err != nil {
+		return err
 	}
 	for _, actorID := range e.ActorIDs {
-		if err := types.ValidateEntityID(actorID); err != nil {
-			return fmt.Errorf("chronicle export entry actor_id %q: %w", actorID, err)
+		if err := validateWorldEntityKind("actor_id", actorID, chronicleEntity, vocabulary.EntityKindCharacter); err != nil {
+			return err
 		}
 	}
-	for _, ref := range []struct {
-		name, value string
+	for _, refSpec := range []struct {
+		name  string
+		value string
+		kind  content.SubjectKind
+		pred  vocabulary.Predicate
+		req   bool
 	}{
-		{"vignette_ref", e.VignetteRef},
-		{"narration_ref", e.NarrationRef},
-		{"verdict_ref", e.VerdictRef},
+		{"vignette_ref", e.VignetteRef, content.SubjectChronicle, vocabulary.ChronicleVignetteRef, true},
+		{"narration_ref", e.NarrationRef, content.SubjectTurn, vocabulary.TurnNarrationRef, true},
+		{"verdict_ref", e.VerdictRef, content.SubjectTurn, vocabulary.TurnVerdictRef, true},
+		{"roll_ref", e.RollRef, content.SubjectTurn, vocabulary.TurnRollRef, false},
+		{"effects_ref", e.EffectsRef, content.SubjectTurn, vocabulary.TurnEffectsRef, false},
 	} {
-		if strings.TrimSpace(ref.value) == "" {
-			return fmt.Errorf("chronicle export entry requires %s", ref.name)
+		if refSpec.value == "" {
+			if refSpec.req {
+				return fmt.Errorf("chronicle export entry requires %s", refSpec.name)
+			}
+			continue
 		}
+		parsed, parseErr := content.ParseRef(refSpec.value)
+		if parseErr != nil || parsed.IsZero() {
+			return fmt.Errorf("chronicle export entry %s %q: %w", refSpec.name, refSpec.value, parseErr)
+		}
+		wantKey, keyErr := content.KeyFor(refSpec.pred, refSpec.kind, e.TurnID)
+		if keyErr != nil {
+			return keyErr
+		}
+		if parsed.Key != wantKey {
+			return fmt.Errorf("chronicle export entry %s %q has key %q, want %q",
+				refSpec.name, refSpec.value, parsed.Key, wantKey)
+		}
+	}
+	return nil
+}
+
+func validateWorldEntityKind(
+	field, value string,
+	anchor types.EntityID,
+	wantKind vocabulary.EntityKind,
+) error {
+	parsed, err := types.ParseEntityID(value)
+	if err != nil {
+		return fmt.Errorf("chronicle export entry %s %q: %w", field, value, err)
+	}
+	if parsed.Org != anchor.Org || parsed.Platform != anchor.Platform || parsed.System != anchor.System {
+		return fmt.Errorf("chronicle export entry %s %q belongs to world %s.%s.%s, want %s.%s.%s",
+			field, value, parsed.Org, parsed.Platform, parsed.System, anchor.Org, anchor.Platform, anchor.System)
+	}
+	wantDomain, ok := vocabulary.DomainForKind(wantKind)
+	if !ok || parsed.Domain != wantDomain || parsed.Type != string(wantKind) {
+		return fmt.Errorf("chronicle export entry %s %q has kind %s.%s, want %s.%s",
+			field, value, parsed.Domain, parsed.Type, wantDomain, wantKind)
 	}
 	return nil
 }

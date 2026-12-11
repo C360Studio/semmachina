@@ -61,10 +61,11 @@ type TaskPublisher interface {
 	PublishToStreamWithMsgID(ctx context.Context, subject string, data []byte, msgID string) error
 }
 
-// TurnProjectionStore freezes the narrator's resolution-time world projection
-// so delayed chronicler intake sees the source turn's exact room and cast.
+// TurnProjectionStore binds one immutable resolution-time world projection to a
+// turn's narration stage and returns the winning snapshot bytes so retries,
+// concurrent attempts, and chronicler intake all see the same room and cast.
 type TurnProjectionStore interface {
-	PutTurnProjectionBytes(ctx context.Context, turnID string, data []byte) error
+	ClaimTurnProjectionBytes(ctx context.Context, turnID string, data []byte) ([]byte, error)
 }
 
 // The claims above, enforced by the compiler rather than by doc comments.
@@ -260,24 +261,52 @@ func (s *Spawner) Run(ctx context.Context, trigger Trigger) error {
 	if err != nil {
 		return fmt.Errorf("project %s context for turn %s: %w", s.spec.Role, trigger.TurnEntityID, err)
 	}
+	var liveAttempt int
 	if s.spec.Role == persona.RoleNarrator && s.projectionStore != nil {
-		frozenBytes, marshalErr := epistemic.MarshalTurnProjection(trigger.TurnID, projection)
+		liveAttempt, err = resumeAttemptFromProjection(projection)
+		if err != nil {
+			return fmt.Errorf("read narrator resume attempt for turn %s: %w", trigger.TurnEntityID, err)
+		}
+		candidateBytes, marshalErr := epistemic.MarshalTurnProjection(trigger.TurnID, projection)
 		if marshalErr != nil {
 			return fmt.Errorf("encode narrator projection for turn %s: %w", trigger.TurnEntityID, marshalErr)
 		}
-		if err := s.projectionStore.PutTurnProjectionBytes(ctx, trigger.TurnID, frozenBytes); err != nil {
-			return fmt.Errorf("freeze narrator projection for turn %s: %w", trigger.TurnEntityID, err)
+		winningBytes, claimErr := s.projectionStore.ClaimTurnProjectionBytes(ctx, trigger.TurnID, candidateBytes)
+		if claimErr != nil {
+			return fmt.Errorf("claim narrator projection for turn %s: %w", trigger.TurnEntityID, claimErr)
+		}
+		projection, err = epistemic.UnmarshalTurnProjection(trigger.TurnID, winningBytes)
+		if err != nil {
+			return fmt.Errorf("decode winning narrator projection for turn %s: %w", trigger.TurnEntityID, err)
 		}
 	}
 	request, err := s.request(ctx, projection)
 	if err != nil {
 		return err
 	}
+	if s.spec.Role == persona.RoleNarrator && s.projectionStore != nil && liveAttempt > request.ResumeAttempt {
+		request.ResumeAttempt = liveAttempt
+	}
 	task, err := s.spec.Task(request)
 	if err != nil {
 		return err
 	}
 	return s.publish(ctx, task)
+}
+
+func resumeAttemptFromProjection(view *epistemic.Projection) (int, error) {
+	if view == nil {
+		return 0, nil
+	}
+	triples := make([]message.Triple, 0, len(view.Turn.Facts))
+	for _, fact := range view.Turn.Facts {
+		triples = append(triples, message.Triple{
+			Subject:   view.Turn.ID,
+			Predicate: fact.Predicate.String(),
+			Object:    fact.Object,
+		})
+	}
+	return payload.ResumeAttemptsFromTriples(triples)
 }
 
 // request renders the prompt this persona is spawned with.

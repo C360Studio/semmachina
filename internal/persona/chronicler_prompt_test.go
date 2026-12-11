@@ -380,6 +380,45 @@ func TestBuilderChronicleAndNarrate_EnforceEffectAudienceAuthorizationAcrossAllI
 		}
 	}
 
+	// Non-empty EffectBatch containing ONLY off-view targets must omit off-view IDs AND
+	// must NOT falsely claim "No structural world changes were committed."
+	offViewOnlyIntents := []payload.EffectIntent{
+		{Type: vocabulary.EffectSetStatus, Target: offViewTargetID, Status: vocabulary.StatusDead},
+		{Type: vocabulary.EffectAddRelationship, Target: testCharacterID, Relation: vocabulary.RelationCarries, Object: offViewObjectID},
+	}
+	f.artifacts.verdicts[verdictRef.Key].Bands = payload.EffectBands{vocabulary.BandAuto: offViewOnlyIntents}
+	f.artifacts.effects[effectsRef.Key] = &payload.EffectBatch{
+		BatchID: payload.BatchIDForTurn(testTurnID),
+		TurnID:  testTurnID,
+		Band:    vocabulary.BandAuto,
+		Intents: offViewOnlyIntents,
+	}
+	offViewOnlyChron, err := f.builder.Chronicle(t.Context(), f.view, manifest)
+	if err != nil {
+		t.Fatalf("Builder.Chronicle (off-view-only batch): %v", err)
+	}
+	offViewOnlyNarr, err := f.builder.Narrate(t.Context(), f.view)
+	if err != nil {
+		t.Fatalf("Builder.Narrate (off-view-only batch): %v", err)
+	}
+	if strings.Contains(offViewOnlyChron.Prompt, "No structural world changes were committed.") {
+		t.Fatalf("Builder.Chronicle falsely claimed zero structural changes when all effects were off-view:\n%s",
+			offViewOnlyChron.Prompt)
+	}
+	for surface, prompt := range map[string]string{
+		"Builder.Chronicle(off-view-only)": offViewOnlyChron.Prompt,
+		"Builder.Narrate(off-view-only)":   offViewOnlyNarr.Prompt,
+	} {
+		if !strings.Contains(prompt, "Nothing visible in this scene changed.") {
+			t.Fatalf("%s missing filtered-empty visibility wording:\n%s", surface, prompt)
+		}
+		for _, forbidden := range forbiddenOffViewIDs {
+			if strings.Contains(prompt, forbidden) {
+				t.Fatalf("%s leaked off-view entity %q:\n%s", surface, forbidden, prompt)
+			}
+		}
+	}
+
 	// Sibling narrationContext check: off-view CompanionDecision.CompanionID must fail closed.
 	compDecisionRef := refFor(t, vocabulary.TurnCompanionDecisionRef)
 	compStageRef := refFor(t, vocabulary.TurnCompanionStageRef)

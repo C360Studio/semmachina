@@ -77,11 +77,10 @@ type TurnArtifactReader interface {
 	GetTurnProjectionBytes(ctx context.Context, turnID string) ([]byte, error)
 }
 
-// WorldProjector projects source-turn world context (via accusation.NarrationRouter
-// when a mystery case is configured, and epistemic.Projector directly otherwise).
-type WorldProjector interface {
-	Project(ctx context.Context, audience epistemic.AuthenticatedAudience) (*epistemic.Projection, error)
-}
+// ErrHistoricalProjectionUnavailable reports that a completed turn lacks its
+// frozen resolution-time narrator projection snapshot, so historical location
+// and cast cannot be recovered honestly from durable turn evidence.
+var ErrHistoricalProjectionUnavailable = errors.New("historical source-turn projection unavailable")
 
 // PromptBuilder renders the audience-safe chronicler task request.
 type PromptBuilder interface {
@@ -126,7 +125,6 @@ var (
 type IntakeConfig struct {
 	Graph     IntakeGraph
 	Artifacts TurnArtifactReader
-	Projector WorldProjector
 	Builder   PromptBuilder
 	Publisher TaskPublisher
 	Consumer  DurableBinder
@@ -141,11 +139,11 @@ type IntakeConfig struct {
 
 // Intake consumes PhaseComplete manifests from CAMPAIGN_LEDGER, reconciles
 // latest scene salience markers (refusing stale repair overwrites), and
-// publishes background chronicler tasks for threshold-eligible turns.
+// publishes background chronicler tasks for threshold-eligible turns whose
+// frozen resolution-time world projection is present.
 type Intake struct {
 	graph     IntakeGraph
 	artifacts TurnArtifactReader
-	projector WorldProjector
 	builder   PromptBuilder
 	publisher TaskPublisher
 	consumer  DurableBinder
@@ -168,8 +166,6 @@ func NewIntake(cfg IntakeConfig) (*Intake, error) {
 		return nil, errors.New("chronicler intake requires a graph store")
 	case cfg.Artifacts == nil:
 		return nil, errors.New("chronicler intake requires a turn artifact reader")
-	case cfg.Projector == nil:
-		return nil, errors.New("chronicler intake requires a world projector")
 	case cfg.Builder == nil:
 		return nil, errors.New("chronicler intake requires a chronicler prompt builder")
 	case cfg.Publisher == nil:
@@ -189,7 +185,6 @@ func NewIntake(cfg IntakeConfig) (*Intake, error) {
 	return &Intake{
 		graph:     cfg.Graph,
 		artifacts: cfg.Artifacts,
-		projector: cfg.Projector,
 		builder:   cfg.Builder,
 		publisher: cfg.Publisher,
 		consumer:  cfg.Consumer,
@@ -265,6 +260,13 @@ func (i *Intake) Handle(ctx context.Context, data []byte) error {
 		return fmt.Errorf("read %s stream sequence for %s: %w", ledger.Stream, subject, err)
 	}
 	if err := i.HandleManifest(ctx, manifest, int64(raw.Sequence)); err != nil {
+		if errors.Is(err, ErrHistoricalProjectionUnavailable) ||
+			errors.Is(err, content.ErrArtifactCorrupt) ||
+			errors.Is(err, content.ErrArtifactReference) {
+			i.logger.Error("chronicler intake refused unrecoverable historical turn manifest without fabricating present-day state",
+				"turn", manifest.TurnID, "sequence", raw.Sequence, "error", err)
+			return natsclient.TerminateDelivery(err)
+		}
 		i.logger.Warn("chronicler intake failed to process turn manifest",
 			"turn", manifest.TurnID, "sequence", raw.Sequence, "error", err)
 		return err
@@ -380,60 +382,92 @@ func (i *Intake) HandleManifest(ctx context.Context, manifest *payload.TurnManif
 	return nil
 }
 
+func parseSourceTurnRef(field, raw, turnID string, pred vocabulary.Predicate) (content.Ref, error) {
+	ref, err := content.ParseRef(raw)
+	if err != nil || ref.IsZero() {
+		return content.Ref{}, fmt.Errorf("%w: parse turn %s %s %q: %v", content.ErrArtifactReference, turnID, field, raw, err)
+	}
+	wantKey, err := content.KeyFor(pred, content.SubjectTurn, turnID)
+	if err != nil {
+		return content.Ref{}, fmt.Errorf("%w: derive %s key: %v", content.ErrArtifactReference, field, err)
+	}
+	if ref.Key != wantKey {
+		return content.Ref{}, fmt.Errorf("%w: turn %s %s %q has key %q, want %q",
+			content.ErrArtifactReference, turnID, field, raw, ref.Key, wantKey)
+	}
+	return ref, nil
+}
+
 func (i *Intake) loadTurnFacts(
 	ctx context.Context,
 	manifest *payload.TurnManifest,
 	turnState *graph.EntityState,
 ) (world.SalienceTurnFacts, vocabulary.SalienceLevel, error) {
-	verdictRef, err := content.ParseRef(manifest.VerdictRef)
+	verdictRef, err := parseSourceTurnRef("verdict_ref", manifest.VerdictRef, manifest.TurnID, vocabulary.TurnVerdictRef)
 	if err != nil {
-		return world.SalienceTurnFacts{}, "", fmt.Errorf("parse turn %s verdict ref: %w", manifest.TurnID, err)
+		return world.SalienceTurnFacts{}, "", err
 	}
 	verdict, err := i.artifacts.GetVerdict(ctx, verdictRef)
 	if err != nil {
 		return world.SalienceTurnFacts{}, "", fmt.Errorf("read turn %s verdict: %w", manifest.TurnID, err)
 	}
+	if verdict.TurnID != manifest.TurnID {
+		return world.SalienceTurnFacts{}, "", fmt.Errorf("%w: verdict %s belongs to turn %s, want %s",
+			content.ErrArtifactCorrupt, verdictRef, verdict.TurnID, manifest.TurnID)
+	}
 
 	var roll *payload.RollResult
 	if manifest.RollRef != "" {
-		rollRef, parseErr := content.ParseRef(manifest.RollRef)
+		rollRef, parseErr := parseSourceTurnRef("roll_ref", manifest.RollRef, manifest.TurnID, vocabulary.TurnRollRef)
 		if parseErr != nil {
-			return world.SalienceTurnFacts{}, "", fmt.Errorf("parse turn %s roll ref: %w", manifest.TurnID, parseErr)
+			return world.SalienceTurnFacts{}, "", parseErr
 		}
 		roll, err = i.artifacts.GetRoll(ctx, rollRef)
 		if err != nil {
 			return world.SalienceTurnFacts{}, "", fmt.Errorf("read turn %s roll: %w", manifest.TurnID, err)
 		}
+		if roll.TurnID != manifest.TurnID {
+			return world.SalienceTurnFacts{}, "", fmt.Errorf("%w: roll %s belongs to turn %s, want %s",
+				content.ErrArtifactCorrupt, rollRef, roll.TurnID, manifest.TurnID)
+		}
 	}
 
 	var effects *payload.EffectBatch
 	if manifest.EffectBatchRef != "" {
-		effectsRef, parseErr := content.ParseRef(manifest.EffectBatchRef)
+		effectsRef, parseErr := parseSourceTurnRef("effects_ref", manifest.EffectBatchRef, manifest.TurnID, vocabulary.TurnEffectsRef)
 		if parseErr != nil {
-			return world.SalienceTurnFacts{}, "", fmt.Errorf("parse turn %s effects ref: %w", manifest.TurnID, parseErr)
+			return world.SalienceTurnFacts{}, "", parseErr
 		}
 		effects, err = i.artifacts.GetEffectBatch(ctx, effectsRef)
 		if err != nil {
 			return world.SalienceTurnFacts{}, "", fmt.Errorf("read turn %s effects: %w", manifest.TurnID, err)
 		}
+		if effects.TurnID != manifest.TurnID {
+			return world.SalienceTurnFacts{}, "", fmt.Errorf("%w: effects %s belongs to turn %s, want %s",
+				content.ErrArtifactCorrupt, effectsRef, effects.TurnID, manifest.TurnID)
+		}
 	}
 
-	narrationRef, err := content.ParseRef(manifest.NarrationRef)
+	narrationRef, err := parseSourceTurnRef("narration_ref", manifest.NarrationRef, manifest.TurnID, vocabulary.TurnNarrationRef)
 	if err != nil {
-		return world.SalienceTurnFacts{}, "", fmt.Errorf("parse turn %s narration ref: %w", manifest.TurnID, err)
+		return world.SalienceTurnFacts{}, "", err
 	}
 	narration, err := i.artifacts.GetNarration(ctx, narrationRef)
 	if err != nil {
 		return world.SalienceTurnFacts{}, "", fmt.Errorf("read turn %s narration: %w", manifest.TurnID, err)
+	}
+	if narration.TurnID != manifest.TurnID {
+		return world.SalienceTurnFacts{}, "", fmt.Errorf("%w: narration %s belongs to turn %s, want %s",
+			content.ErrArtifactCorrupt, narrationRef, narration.TurnID, manifest.TurnID)
 	}
 
 	var accusation *content.AccusationRecord
 	if accRefRaw, refErr := soleStringTriple(turnState, vocabulary.TurnAccusationRef); refErr != nil {
 		return world.SalienceTurnFacts{}, "", refErr
 	} else if accRefRaw != "" {
-		accRef, parseErr := content.ParseRef(accRefRaw)
+		accRef, parseErr := parseSourceTurnRef("accusation_ref", accRefRaw, manifest.TurnID, vocabulary.TurnAccusationRef)
 		if parseErr != nil {
-			return world.SalienceTurnFacts{}, "", fmt.Errorf("parse turn %s accusation ref: %w", manifest.TurnID, parseErr)
+			return world.SalienceTurnFacts{}, "", parseErr
 		}
 		accusation, err = i.artifacts.GetAccusationRecord(ctx, accRef)
 		if err != nil {
@@ -445,9 +479,9 @@ func (i *Intake) loadTurnFacts(
 	if progRefRaw, refErr := soleStringTriple(turnState, vocabulary.TurnCaseProgressRef); refErr != nil {
 		return world.SalienceTurnFacts{}, "", refErr
 	} else if progRefRaw != "" {
-		progRef, parseErr := content.ParseRef(progRefRaw)
+		progRef, parseErr := parseSourceTurnRef("case_progress_ref", progRefRaw, manifest.TurnID, vocabulary.TurnCaseProgressRef)
 		if parseErr != nil {
-			return world.SalienceTurnFacts{}, "", fmt.Errorf("parse turn %s case-progress ref: %w", manifest.TurnID, parseErr)
+			return world.SalienceTurnFacts{}, "", parseErr
 		}
 		caseProgress, err = i.artifacts.GetCaseProgressRecord(ctx, progRef)
 		if err != nil {
@@ -579,50 +613,33 @@ func (i *Intake) resolveSourceTurnContext(
 	facts world.SalienceTurnFacts,
 ) (*epistemic.Projection, string, []string, error) {
 	rawFrozen, err := i.artifacts.GetTurnProjectionBytes(ctx, manifest.TurnID)
-	switch {
-	case err == nil:
-		frozen, decodeErr := epistemic.UnmarshalTurnProjection(manifest.TurnID, rawFrozen)
-		if decodeErr != nil {
-			return nil, "", nil, fmt.Errorf("%w: frozen turn projection for %s: %v",
-				content.ErrArtifactCorrupt, manifest.TurnID, decodeErr)
+	if err != nil {
+		if errors.Is(err, content.ErrArtifactNotFound) {
+			return nil, "", nil, fmt.Errorf(
+				"%w: turn %s has no frozen resolution-time projection snapshot; refusing to stamp present-day location or cast: %w",
+				ErrHistoricalProjectionUnavailable, manifest.TurnID, err)
 		}
-		if verifyErr := verifyFrozenTurnProjection(frozen, manifest, turnEntityID, facts); verifyErr != nil {
-			return nil, "", nil, verifyErr
-		}
-		locationID, locErr := locationFromProjection(frozen)
-		if locErr != nil {
-			return nil, "", nil, fmt.Errorf("resolve source-turn location for turn %s: %w", manifest.TurnID, locErr)
-		}
-		actorIDs, actErr := chronicleActorsFromView(frozen)
-		if actErr != nil {
-			return nil, "", nil, fmt.Errorf("resolve source-turn actors for turn %s: %w", manifest.TurnID, actErr)
-		}
-		return frozen, locationID, actorIDs, nil
-	case errors.Is(err, content.ErrArtifactNotFound):
-	default:
 		return nil, "", nil, fmt.Errorf("read frozen turn projection for %s: %w", manifest.TurnID, err)
 	}
-
-	view, err := i.projector.Project(ctx, epistemic.NarratorAudience(manifest.TurnID, turnEntityID))
-	if err != nil {
-		return nil, "", nil, fmt.Errorf("project source-turn world view for chronicle %s: %w", manifest.TurnID, err)
+	frozen, decodeErr := epistemic.UnmarshalTurnProjection(manifest.TurnID, rawFrozen)
+	if decodeErr != nil {
+		return nil, "", nil, fmt.Errorf("%w: frozen turn projection for %s: %v",
+			content.ErrArtifactCorrupt, manifest.TurnID, decodeErr)
 	}
-	locationID, locErr := locationFromProjection(view)
+	if verifyErr := verifyFrozenTurnProjection(frozen, manifest, turnEntityID, facts); verifyErr != nil {
+		return nil, "", nil, fmt.Errorf("%w: %v", content.ErrArtifactCorrupt, verifyErr)
+	}
+	locationID, locErr := locationFromProjection(frozen)
 	if locErr != nil {
-		sceneState, sceneErr := i.graph.GetEntity(ctx, manifest.SceneID)
-		if sceneErr != nil {
-			return nil, "", nil, fmt.Errorf("read source scene %s for chronicle: %w", manifest.SceneID, sceneErr)
-		}
-		locationID, locErr = requiredStringTriple(sceneState, vocabulary.SceneLocationCurrent)
-		if locErr != nil {
-			return nil, "", nil, fmt.Errorf("resolve chronicle location for scene %s: %w", manifest.SceneID, locErr)
-		}
+		return nil, "", nil, fmt.Errorf("%w: resolve source-turn location for turn %s: %v",
+			ErrHistoricalProjectionUnavailable, manifest.TurnID, locErr)
 	}
-	actorIDs, err := chronicleActorsFromView(view)
-	if err != nil {
-		return nil, "", nil, fmt.Errorf("resolve chronicle source actors for turn %s: %w", manifest.TurnID, err)
+	actorIDs, actErr := chronicleActorsFromView(frozen)
+	if actErr != nil {
+		return nil, "", nil, fmt.Errorf("%w: resolve source-turn actors for turn %s: %v",
+			ErrHistoricalProjectionUnavailable, manifest.TurnID, actErr)
 	}
-	return view, locationID, actorIDs, nil
+	return frozen, locationID, actorIDs, nil
 }
 
 func verifyFrozenTurnProjection(

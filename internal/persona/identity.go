@@ -321,17 +321,29 @@ type ChroniclerMetadata struct {
 	EffectsRef     string
 }
 
-// Validate enforces canonical entity IDs, positive ledger sequence, positive
-// salience classification, and well-formed storage references.
+// Validate enforces canonical entity IDs in one world namespace, expected
+// entity kinds, positive ledger sequence, positive salience classification, and
+// source-turn-bound storage references in their expected artifact slots.
 func (m ChroniclerMetadata) Validate() error {
 	if err := m.Identity.Validate(); err != nil {
 		return err
 	}
-	if err := requireEntityID("location_id", m.LocationID); err != nil {
+	turnEntity, err := types.ParseEntityID(m.Identity.TurnEntityID)
+	if err != nil {
+		return fmt.Errorf("turn_entity_id %q: %w", m.Identity.TurnEntityID, err)
+	}
+	if turnEntity.Domain != vocabulary.DomainEngine || turnEntity.Type != "turn" || turnEntity.Instance != m.Identity.TurnID {
+		return fmt.Errorf("turn_entity_id %q must be an %s.turn entity for turn %q",
+			m.Identity.TurnEntityID, vocabulary.DomainEngine, m.Identity.TurnID)
+	}
+	if err := requireWorldKindEntityID("scene_id", m.Identity.SceneID, turnEntity, vocabulary.EntityKindScene); err != nil {
+		return err
+	}
+	if err := requireWorldKindEntityID("location_id", m.LocationID, turnEntity, vocabulary.EntityKindLocation); err != nil {
 		return err
 	}
 	for i, actorID := range m.ActorIDs {
-		if err := requireEntityID(fmt.Sprintf("actor_ids[%d]", i), actorID); err != nil {
+		if err := requireWorldKindEntityID(fmt.Sprintf("actor_ids[%d]", i), actorID, turnEntity, vocabulary.EntityKindCharacter); err != nil {
 			return err
 		}
 	}
@@ -352,15 +364,17 @@ func (m ChroniclerMetadata) Validate() error {
 	if mkr == vocabulary.SalienceMarkerNone {
 		return fmt.Errorf("salience_marker cannot be none")
 	}
+	var storageInstance string
 	for _, pair := range []struct {
 		name string
 		ref  string
+		pred vocabulary.Predicate
 		req  bool
 	}{
-		{"narration_ref", m.NarrationRef, true},
-		{"verdict_ref", m.VerdictRef, true},
-		{"roll_ref", m.RollRef, false},
-		{"effects_ref", m.EffectsRef, false},
+		{"narration_ref", m.NarrationRef, vocabulary.TurnNarrationRef, true},
+		{"verdict_ref", m.VerdictRef, vocabulary.TurnVerdictRef, true},
+		{"roll_ref", m.RollRef, vocabulary.TurnRollRef, false},
+		{"effects_ref", m.EffectsRef, vocabulary.TurnEffectsRef, false},
 	} {
 		if pair.ref == "" {
 			if pair.req {
@@ -372,6 +386,49 @@ func (m ChroniclerMetadata) Validate() error {
 		if parseErr != nil || parsed.IsZero() {
 			return fmt.Errorf("%s %q is not a valid storage reference: %w", pair.name, pair.ref, parseErr)
 		}
+		wantKey, keyErr := content.KeyFor(pair.pred, content.SubjectTurn, m.Identity.TurnID)
+		if keyErr != nil {
+			return fmt.Errorf("%s expected key derivation failed: %w", pair.name, keyErr)
+		}
+		if parsed.Key != wantKey {
+			return fmt.Errorf("%s %q has key %q, want %q for turn %q",
+				pair.name, pair.ref, parsed.Key, wantKey, m.Identity.TurnID)
+		}
+		if storageInstance == "" {
+			storageInstance = parsed.Instance
+		} else if parsed.Instance != storageInstance {
+			return fmt.Errorf("%s %q names storage instance %q, want %q",
+				pair.name, pair.ref, parsed.Instance, storageInstance)
+		}
+	}
+	return nil
+}
+
+func requireWorldKindEntityID(
+	field, value string,
+	worldAnchor types.EntityID,
+	wantKind vocabulary.EntityKind,
+) error {
+	if err := requireEntityID(field, value); err != nil {
+		return err
+	}
+	parsed, err := types.ParseEntityID(value)
+	if err != nil {
+		return fmt.Errorf("%s %q: %w", field, value, err)
+	}
+	if parsed.Org != worldAnchor.Org || parsed.Platform != worldAnchor.Platform || parsed.System != worldAnchor.System {
+		return fmt.Errorf("%s %q belongs to world %s.%s.%s, want %s.%s.%s",
+			field, value,
+			parsed.Org, parsed.Platform, parsed.System,
+			worldAnchor.Org, worldAnchor.Platform, worldAnchor.System)
+	}
+	wantDomain, ok := vocabulary.DomainForKind(wantKind)
+	if !ok {
+		return fmt.Errorf("entity kind %q has no registered domain", wantKind)
+	}
+	if parsed.Domain != wantDomain || parsed.Type != string(wantKind) {
+		return fmt.Errorf("%s %q has kind %s.%s, want %s.%s",
+			field, value, parsed.Domain, parsed.Type, wantDomain, wantKind)
 	}
 	return nil
 }

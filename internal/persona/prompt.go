@@ -358,14 +358,29 @@ type chronicleArtifacts struct {
 	narration *content.Narration
 }
 
+func parseTurnArtifactRef(field, raw, turnID string, pred vocabulary.Predicate) (content.Ref, error) {
+	ref, err := content.ParseRef(raw)
+	if err != nil || ref.IsZero() {
+		return content.Ref{}, fmt.Errorf("parse manifest %s: %w", field, err)
+	}
+	wantKey, err := content.KeyFor(pred, content.SubjectTurn, turnID)
+	if err != nil {
+		return content.Ref{}, fmt.Errorf("derive expected %s key: %w", field, err)
+	}
+	if ref.Key != wantKey {
+		return content.Ref{}, fmt.Errorf("manifest %s %q has key %q, want %q", field, raw, ref.Key, wantKey)
+	}
+	return ref, nil
+}
+
 func (b *Builder) resolveChronicleArtifacts(
 	ctx context.Context,
 	view *epistemic.Projection,
 	manifest *payload.TurnManifest,
 ) (chronicleArtifacts, Identity, error) {
-	actionRef, err := content.ParseRef(manifest.ActionRef)
-	if err != nil || actionRef.IsZero() {
-		return chronicleArtifacts{}, Identity{}, fmt.Errorf("parse manifest action_ref: %w", err)
+	actionRef, err := parseTurnArtifactRef("action_ref", manifest.ActionRef, view.TurnID, vocabulary.TurnActionRef)
+	if err != nil {
+		return chronicleArtifacts{}, Identity{}, err
 	}
 	action, err := b.artifacts.GetAction(ctx, actionRef)
 	if err != nil {
@@ -376,9 +391,9 @@ func (b *Builder) resolveChronicleArtifacts(
 		return chronicleArtifacts{}, Identity{}, err
 	}
 
-	verdictRef, err := content.ParseRef(manifest.VerdictRef)
-	if err != nil || verdictRef.IsZero() {
-		return chronicleArtifacts{}, Identity{}, fmt.Errorf("parse manifest verdict_ref: %w", err)
+	verdictRef, err := parseTurnArtifactRef("verdict_ref", manifest.VerdictRef, view.TurnID, vocabulary.TurnVerdictRef)
+	if err != nil {
+		return chronicleArtifacts{}, Identity{}, err
 	}
 	verdict, err := b.artifacts.GetVerdict(ctx, verdictRef)
 	if err != nil {
@@ -393,9 +408,9 @@ func (b *Builder) resolveChronicleArtifacts(
 		return chronicleArtifacts{}, Identity{}, err
 	}
 
-	narrationRef, err := content.ParseRef(manifest.NarrationRef)
-	if err != nil || narrationRef.IsZero() {
-		return chronicleArtifacts{}, Identity{}, fmt.Errorf("parse manifest narration_ref: %w", err)
+	narrationRef, err := parseTurnArtifactRef("narration_ref", manifest.NarrationRef, view.TurnID, vocabulary.TurnNarrationRef)
+	if err != nil {
+		return chronicleArtifacts{}, Identity{}, err
 	}
 	narration, err := b.artifacts.GetNarration(ctx, narrationRef)
 	if err != nil {
@@ -416,9 +431,9 @@ func (b *Builder) resolveOptionalChronicleArtifacts(
 ) (*payload.RollResult, *payload.EffectBatch, error) {
 	var roll *payload.RollResult
 	if manifest.RollRef != "" {
-		rollRef, parseErr := content.ParseRef(manifest.RollRef)
-		if parseErr != nil || rollRef.IsZero() {
-			return nil, nil, fmt.Errorf("parse manifest roll_ref: %w", parseErr)
+		rollRef, parseErr := parseTurnArtifactRef("roll_ref", manifest.RollRef, view.TurnID, vocabulary.TurnRollRef)
+		if parseErr != nil {
+			return nil, nil, parseErr
 		}
 		var err error
 		roll, err = b.artifacts.GetRoll(ctx, rollRef)
@@ -432,9 +447,9 @@ func (b *Builder) resolveOptionalChronicleArtifacts(
 
 	var effects *payload.EffectBatch
 	if manifest.EffectBatchRef != "" {
-		effectsRef, parseErr := content.ParseRef(manifest.EffectBatchRef)
-		if parseErr != nil || effectsRef.IsZero() {
-			return nil, nil, fmt.Errorf("parse manifest effect_batch_ref: %w", parseErr)
+		effectsRef, parseErr := parseTurnArtifactRef("effect_batch_ref", manifest.EffectBatchRef, view.TurnID, vocabulary.TurnEffectsRef)
+		if parseErr != nil {
+			return nil, nil, parseErr
 		}
 		var err error
 		effects, err = b.artifacts.GetEffectBatch(ctx, effectsRef)
@@ -479,13 +494,18 @@ func renderChroniclePrompt(
 	}
 
 	out.WriteString("\n# Committed world changes\n\n")
-	rendered := renderAudienceSafeIntents(view, effects)
-	if len(rendered) == 0 {
+	switch {
+	case effects == nil || len(effects.Intents) == 0:
 		out.WriteString("No structural world changes were committed.\n")
-	} else {
+	default:
+		rendered := renderAudienceSafeIntents(view, effects)
 		fmt.Fprintf(&out, "band: %s\n", effects.Band)
-		for _, line := range rendered {
-			fmt.Fprintf(&out, "- %s\n", line)
+		if len(rendered) == 0 {
+			out.WriteString("Nothing visible in this scene changed.\n")
+		} else {
+			for _, line := range rendered {
+				fmt.Fprintf(&out, "- %s\n", line)
+			}
 		}
 	}
 

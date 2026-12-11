@@ -615,6 +615,70 @@ func TestRunner_HandleTaskRefusesMalformedChroniclerTasksBeforeReservationOrBill
 		"forbidden cross-role outcome band": func(tm *payload.TaskMessage) {
 			tm.Metadata[MetadataKeyBand] = "full"
 		},
+		"verdict_ref supplied as narration_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyNarrationRef] = tm.Metadata[MetadataKeyVerdictRef]
+		},
+		"narration_ref supplied as verdict_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyVerdictRef] = tm.Metadata[MetadataKeyNarrationRef]
+		},
+		"effects_ref supplied as roll_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyRollRef] = tm.Metadata[MetadataKeyEffectsRef]
+		},
+		"roll_ref supplied as effects_ref": func(tm *payload.TaskMessage) {
+			turnID := stringMeta(tm.Metadata, MetadataKeyTurnID)
+			tm.Metadata[MetadataKeyEffectsRef] = "obj://objectstore/turn/" + turnID + "/roll"
+		},
+		"vignette subject ref supplied as narration_ref": func(tm *payload.TaskMessage) {
+			turnID := stringMeta(tm.Metadata, MetadataKeyTurnID)
+			tm.Metadata[MetadataKeyNarrationRef] = "obj://objectstore/chronicle/" + turnID + "/vignette"
+		},
+		"foreign turn narration_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyNarrationRef] = "obj://objectstore/turn/turn-foreign/narration"
+		},
+		"foreign turn verdict_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyVerdictRef] = "obj://objectstore/turn/turn-foreign/verdict"
+		},
+		"foreign turn roll_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyRollRef] = "obj://objectstore/turn/turn-foreign/roll"
+		},
+		"foreign turn effects_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyEffectsRef] = "obj://objectstore/turn/turn-foreign/effects"
+		},
+		"mismatched storage instance across narration_ref and verdict_ref": func(tm *payload.TaskMessage) {
+			turnID := stringMeta(tm.Metadata, MetadataKeyTurnID)
+			tm.Metadata[MetadataKeyVerdictRef] = "obj://foreignstore/turn/" + turnID + "/verdict"
+		},
+		"turn_entity_id supplied as location_id": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyLocationID] = tm.Metadata[MetadataKeyTurnEntityID]
+		},
+		"scene_id supplied as location_id": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyLocationID] = tm.Metadata[MetadataKeySceneID]
+		},
+		"location_id supplied as scene_id": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeySceneID] = tm.Metadata[MetadataKeyLocationID]
+		},
+		"location_id supplied in actor_ids": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyActorIDs] = "c360.local.w1.world.character.rook,c360.local.w1.world.location.gatehouse"
+		},
+		"item entity supplied in actor_ids": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyActorIDs] = "c360.local.w1.world.item.crowbar"
+		},
+		"player entity supplied in actor_ids": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyActorIDs] = "c360.local.w1.world.player.one"
+		},
+		"foreign world_ns on scene_id": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeySceneID] = "c360.local.w2.world.scene.gatehouse"
+		},
+		"foreign world_ns on location_id": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyLocationID] = "c360.local.w2.world.location.gatehouse"
+		},
+		"foreign world_ns in actor_ids": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyActorIDs] = "c360.local.w2.world.character.rook"
+		},
+		"wrong domain on turn_entity_id": func(tm *payload.TaskMessage) {
+			turnID := stringMeta(tm.Metadata, MetadataKeyTurnID)
+			tm.Metadata[MetadataKeyTurnEntityID] = "c360.local.w1.world.turn." + turnID
+		},
 	}
 
 	for name, mutate := range malformedCases {

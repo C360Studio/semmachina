@@ -728,23 +728,91 @@ func TestChronicleVignetteAndNarrationSalience_RoundTripAndValidate(t *testing.T
 
 // spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
 func TestTurnProjectionBytes_RoundTripAndContractValidation(t *testing.T) {
-	store, _ := newTestStore(t)
+	store, backend := newTestStore(t)
 	turnID := "turn-act-proj"
-	raw := []byte(`{"purpose":"narrator","turn_id":"turn-act-proj"}`)
+	first := []byte(`{"purpose":"narrator","turn_id":"turn-act-proj","location_id":"loc-original"}`)
+	second := []byte(`{"purpose":"narrator","turn_id":"turn-act-proj","location_id":"loc-changed"}`)
+
 	if _, err := store.GetTurnProjectionBytes(t.Context(), turnID); !errors.Is(err, content.ErrArtifactNotFound) {
 		t.Fatalf("absent turn projection err = %v, want ErrArtifactNotFound", err)
 	}
-	if err := store.PutTurnProjectionBytes(t.Context(), turnID, raw); err != nil {
-		t.Fatalf("PutTurnProjectionBytes: %v", err)
+	claimedFirst, err := store.ClaimTurnProjectionBytes(t.Context(), turnID, first)
+	if err != nil {
+		t.Fatalf("ClaimTurnProjectionBytes(first): %v", err)
+	}
+	if string(claimedFirst) != string(first) {
+		t.Fatalf("first claim returned %q, want %q", claimedFirst, first)
+	}
+
+	// Retry with changed room/cast MUST preserve and return the original winning projection!
+	claimedSecond, err := store.ClaimTurnProjectionBytes(t.Context(), turnID, second)
+	if err != nil {
+		t.Fatalf("ClaimTurnProjectionBytes(second): %v", err)
+	}
+	if string(claimedSecond) != string(first) {
+		t.Fatalf("retry replaced original narrator projection: got %q, want %q", claimedSecond, first)
 	}
 	got, err := store.GetTurnProjectionBytes(t.Context(), turnID)
 	if err != nil {
 		t.Fatalf("GetTurnProjectionBytes: %v", err)
 	}
-	if string(got) != string(raw) {
-		t.Fatalf("round-trip turn projection bytes = %q, want %q", got, raw)
+	if string(got) != string(first) {
+		t.Fatalf("stored turn projection bytes = %q, want original winner %q", got, first)
 	}
-	if err := store.PutTurnProjectionBytes(t.Context(), turnID, []byte("not-json")); err == nil {
-		t.Fatal("PutTurnProjectionBytes accepted invalid JSON")
+
+	// Concurrent claims on a fresh turn converge on one winner across all contenders.
+	const raceTurnID = "turn-act-race"
+	contenderA := []byte(`{"purpose":"narrator","turn_id":"turn-act-race","location_id":"room-a"}`)
+	contenderB := []byte(`{"purpose":"narrator","turn_id":"turn-act-race","location_id":"room-b"}`)
+	start := make(chan struct{})
+	results := make(chan string, 2)
+	errs := make(chan error, 2)
+	for _, candidate := range [][]byte{contenderA, contenderB} {
+		go func(cand []byte) {
+			<-start
+			win, claimErr := store.ClaimTurnProjectionBytes(t.Context(), raceTurnID, cand)
+			if claimErr != nil {
+				errs <- claimErr
+				return
+			}
+			results <- string(win)
+		}(candidate)
+	}
+	close(start)
+	var winners []string
+	for range 2 {
+		select {
+		case claimErr := <-errs:
+			t.Fatalf("concurrent ClaimTurnProjectionBytes failed: %v", claimErr)
+		case w := <-results:
+			winners = append(winners, w)
+		}
+	}
+	if winners[0] != winners[1] {
+		t.Fatalf("concurrent contenders diverged: %q vs %q", winners[0], winners[1])
+	}
+	persistedWinner, err := store.GetTurnProjectionBytes(t.Context(), raceTurnID)
+	if err != nil || string(persistedWinner) != winners[0] {
+		t.Fatalf("GetTurnProjectionBytes after race = (%q, %v), want %q", persistedWinner, err, winners[0])
+	}
+
+	if _, err := store.ClaimTurnProjectionBytes(t.Context(), turnID, []byte("not-json")); err == nil {
+		t.Fatal("ClaimTurnProjectionBytes accepted invalid JSON")
+	}
+
+	// Tampered blob bytes fail closed on SHA-256 verification.
+	claimKey, err := content.TurnProjectionKey(turnID)
+	if err != nil {
+		t.Fatalf("TurnProjectionKey: %v", err)
+	}
+	digestBytes, err := backend.Get(t.Context(), claimKey)
+	if err != nil {
+		t.Fatalf("read claim digest: %v", err)
+	}
+	if err := backend.Put(t.Context(), claimKey+"/"+string(digestBytes), second); err != nil {
+		t.Fatalf("tamper blob: %v", err)
+	}
+	if _, err := store.GetTurnProjectionBytes(t.Context(), turnID); !errors.Is(err, content.ErrArtifactCorrupt) {
+		t.Fatalf("tampered projection blob err = %v, want ErrArtifactCorrupt", err)
 	}
 }

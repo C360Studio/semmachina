@@ -1179,10 +1179,6 @@ func (e *Engine) startChronicler(ctx context.Context) error {
 			return fmt.Errorf("reconcile chronicle markdown files: %w", err)
 		}
 	}
-	_, _, _, routedProjector, err := e.buildProjectionSurfaces()
-	if err != nil {
-		return err
-	}
 	builder, err := persona.NewBuilder(e.content)
 	if err != nil {
 		return err
@@ -1190,7 +1186,6 @@ func (e *Engine) startChronicler(ctx context.Context) error {
 	intake, err := chronicler.NewIntake(chronicler.IntakeConfig{
 		Graph:     e.graph,
 		Artifacts: e.content,
-		Projector: routedProjector,
 		Builder:   builder,
 		Publisher: e.client,
 		Consumer:  e.durable,

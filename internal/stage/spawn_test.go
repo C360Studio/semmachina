@@ -624,58 +624,113 @@ func (stubSubscriber) Subscribe(
 
 type fakeProjectionStore struct {
 	journal *journal
-	saved   map[string]*epistemic.Projection
+	saved   map[string][]byte
 	err     error
 }
 
-func (f *fakeProjectionStore) PutTurnProjectionBytes(_ context.Context, turnID string, data []byte) error {
+func (f *fakeProjectionStore) ClaimTurnProjectionBytes(_ context.Context, turnID string, data []byte) ([]byte, error) {
 	if f.journal != nil {
 		f.journal.note("freeze_projection")
 	}
 	if f.err != nil {
-		return f.err
+		return nil, f.err
 	}
 	if f.saved == nil {
-		f.saved = map[string]*epistemic.Projection{}
+		f.saved = map[string][]byte{}
 	}
-	decoded, err := epistemic.UnmarshalTurnProjection(turnID, data)
+	if _, err := epistemic.UnmarshalTurnProjection(turnID, data); err != nil {
+		return nil, err
+	}
+	if existing, ok := f.saved[turnID]; ok {
+		return slices.Clone(existing), nil
+	}
+	f.saved[turnID] = slices.Clone(data)
+	return slices.Clone(data), nil
+}
+
+type locationAwareNarratePrompter struct {
+	journal *journal
+}
+
+func (p *locationAwareNarratePrompter) Interpret(_ context.Context, view *epistemic.Projection) (persona.TaskRequest, error) {
+	return (&fakePrompter{journal: p.journal}).Interpret(context.Background(), view)
+}
+
+func (p *locationAwareNarratePrompter) Adjudicate(_ context.Context, view *epistemic.Projection) (persona.TaskRequest, error) {
+	return (&fakePrompter{journal: p.journal}).Adjudicate(context.Background(), view)
+}
+
+func (p *locationAwareNarratePrompter) Narrate(_ context.Context, view *epistemic.Projection) (persona.TaskRequest, error) {
+	if p.journal != nil {
+		p.journal.note("prompt:narrate")
+	}
+	attempt, err := payload.ResumeAttemptsFromTriples(projectedTriples(view.Turn))
 	if err != nil {
-		return err
+		return persona.TaskRequest{}, err
 	}
-	f.saved[turnID] = decoded
-	return nil
+	var memberIDs []string
+	for _, m := range view.Members {
+		memberIDs = append(memberIDs, m.ID)
+	}
+	return persona.TaskRequest{
+		Identity:      identityFor(view),
+		ResumeAttempt: attempt,
+		Band:          vocabulary.BandPartial,
+		Prompt:        "location=" + view.LocationID + ";members=" + strings.Join(memberIDs, ","),
+	}, nil
 }
 
 // spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
 func TestSpawner_NarratorFreezesTurnProjectionBeforePublishingTask(t *testing.T) {
+	const (
+		originalLoc = "acme.semmachina.keep.world.location.gatehouse-place"
+		changedLoc  = "acme.semmachina.keep.world.location.courtyard-place"
+		originalNPC = "acme.semmachina.keep.world.character.wren"
+		laterNPC    = "acme.semmachina.keep.world.character.stranger"
+	)
+
 	j := &journal{}
 	projStore := &fakeProjectionStore{journal: j}
-	wantProj := &epistemic.Projection{
-		Purpose:      epistemic.PurposeNarrator,
-		TurnID:       testTurnID,
-		TurnEntityID: testTurnEntityID,
-		SceneID:      testSceneID,
-		LocationID:   "acme.semmachina.keep.world.location.gatehouse-place",
-		Actor:        epistemic.Actor{PlayerID: "acme.semmachina.keep.world.player.one", CharacterID: "acme.semmachina.keep.world.character.rook"},
+	projector := &fakeProjector{
+		journal: j,
+		projection: &epistemic.Projection{
+			Purpose:      epistemic.PurposeNarrator,
+			TurnID:       testTurnID,
+			TurnEntityID: testTurnEntityID,
+			SceneID:      testSceneID,
+			LocationID:   originalLoc,
+			Actor:        epistemic.Actor{PlayerID: "acme.semmachina.keep.world.player.one", CharacterID: "acme.semmachina.keep.world.character.rook"},
+			Members:      []epistemic.Entity{{ID: originalNPC}},
+		},
 	}
-	pub := &fakePublisher{journal: j}
+	innerPub := &fakePublisher{journal: j}
+	ackLossPub := &acknowledgedThenFailedPublisher{client: innerPub}
+	recorder := &fakeRecorder{
+		journal:    j,
+		transition: turn.Transition{Phase: vocabulary.PhaseNarrating, Outcome: turn.OutcomeAdvanced},
+	}
 	narratorSpawner, err := stage.NewSpawner(
 		persona.Narrator(),
-		&fakeRecorder{journal: j, transition: turn.Transition{Phase: vocabulary.PhaseNarrating, Outcome: turn.OutcomeAdvanced}},
+		recorder,
 		&fakeGuard{journal: j, resumption: persona.Resumption{Decision: persona.DecisionRun}},
-		&fakeProjector{journal: j, projection: wantProj},
-		&fakePrompter{journal: j},
-		pub,
+		projector,
+		&locationAwareNarratePrompter{journal: j},
+		ackLossPub,
 		stage.WithTurnProjectionStore(projStore),
 	)
 	if err != nil {
 		t.Fatalf("NewSpawner(narrator): %v", err)
 	}
-	if err := narratorSpawner.Run(t.Context(), testTrigger()); err != nil {
-		t.Fatalf("narrator Run: %v", err)
+
+	// Attempt 1: freezes originalLoc/originalNPC and publishes task 1 to the stream,
+	// then loses the PubAck (error returned while turn.narration.ref is still uncommitted).
+	if err := narratorSpawner.Run(t.Context(), testTrigger()); err == nil {
+		t.Fatal("first narrator Run with simulated lost PubAck returned nil, want publish error")
 	}
-	if projStore.saved[testTurnID] == nil || projStore.saved[testTurnID].LocationID != wantProj.LocationID {
-		t.Fatalf("saved turn projection = %+v, want LocationID %q", projStore.saved[testTurnID], wantProj.LocationID)
+	savedAfterFirst, err := epistemic.UnmarshalTurnProjection(testTurnID, projStore.saved[testTurnID])
+	if err != nil || savedAfterFirst.LocationID != originalLoc {
+		t.Fatalf("saved turn projection after attempt 1 = (%+v, %v), want LocationID %q",
+			savedAfterFirst, err, originalLoc)
 	}
 	freezeIdx := slices.Index(j.calls, "freeze_projection")
 	pubIdx := slices.Index(j.calls, "publish:"+stage.TaskSubjectFor(persona.RoleNarrator))
@@ -683,14 +738,81 @@ func TestSpawner_NarratorFreezesTurnProjectionBeforePublishingTask(t *testing.T)
 		t.Fatalf("journal order = %v, want freeze_projection before publish", j.calls)
 	}
 
-	// Sibling check: Adjudicator spawner never overwrites narrator turn projections.
+	// Mutate live room and cast before the stage retries on the same trigger (and also verify
+	// a later reboot bumping TurnResumeAttempts=1 keeps the winning frozen projection while
+	// advancing task generation).
+	recorder.transition = turn.Transition{
+		Previous: vocabulary.PhaseNarrating,
+		Phase:    vocabulary.PhaseNarrating,
+		Outcome:  turn.OutcomeResumed,
+	}
+	projector.projection = &epistemic.Projection{
+		Purpose:      epistemic.PurposeNarrator,
+		TurnID:       testTurnID,
+		TurnEntityID: testTurnEntityID,
+		SceneID:      testSceneID,
+		LocationID:   changedLoc,
+		Actor:        epistemic.Actor{PlayerID: "acme.semmachina.keep.world.player.one", CharacterID: "acme.semmachina.keep.world.character.rook"},
+		Members:      []epistemic.Entity{{ID: laterNPC}},
+	}
+	if err := narratorSpawner.Run(t.Context(), testTrigger()); err != nil {
+		t.Fatalf("retry narrator Run after lost PubAck: %v", err)
+	}
+	savedAfterRetry, err := epistemic.UnmarshalTurnProjection(testTurnID, projStore.saved[testTurnID])
+	if err != nil || savedAfterRetry.LocationID != originalLoc {
+		t.Fatalf("retry replaced original narrator projection: got (%+v, %v), want LocationID %q",
+			savedAfterRetry, err, originalLoc)
+	}
+	if len(innerPub.payloads) != 2 {
+		t.Fatalf("published %d narrator task payloads across PubAck loss retry, want 2", len(innerPub.payloads))
+	}
+	for idx, rawPayload := range innerPub.payloads {
+		var env struct {
+			Payload payload.TaskMessage `json:"payload"`
+		}
+		if err := json.Unmarshal(rawPayload, &env); err != nil {
+			t.Fatalf("decode narrator task %d: %v", idx, err)
+		}
+		if !strings.Contains(env.Payload.Prompt, originalLoc) || !strings.Contains(env.Payload.Prompt, originalNPC) {
+			t.Fatalf("narrator attempt %d prompt lost winning room/cast: %q", idx+1, env.Payload.Prompt)
+		}
+		if strings.Contains(env.Payload.Prompt, changedLoc) || strings.Contains(env.Payload.Prompt, laterNPC) {
+			t.Fatalf("narrator attempt %d prompt drifted to mutated room/cast: %q", idx+1, env.Payload.Prompt)
+		}
+	}
+
+	// Reboot resume bumping TurnResumeAttempts=1 keeps winning frozen room/cast prompt while minting /resume/1 task ID.
+	projector.projection.Turn = epistemic.Entity{
+		ID: testTurnEntityID,
+		Facts: []epistemic.Fact{{
+			Predicate: vocabulary.TurnResumeAttempts,
+			Object:    float64(1),
+		}},
+	}
+	if err := narratorSpawner.Run(t.Context(), testTrigger()); err != nil {
+		t.Fatalf("resumed narrator Run with TurnResumeAttempts=1: %v", err)
+	}
+	var resumedEnv struct {
+		Payload payload.TaskMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(innerPub.payloads[2], &resumedEnv); err != nil {
+		t.Fatalf("decode resumed narrator task: %v", err)
+	}
+	if wantID := string(persona.RoleNarrator) + "/" + testTurnID + "/resume/1"; resumedEnv.Payload.TaskID != wantID {
+		t.Fatalf("resumed narrator TaskID = %q, want %q", resumedEnv.Payload.TaskID, wantID)
+	}
+	if !strings.Contains(resumedEnv.Payload.Prompt, originalLoc) || strings.Contains(resumedEnv.Payload.Prompt, changedLoc) {
+		t.Fatalf("resumed narrator prompt = %q, want frozen original room %q", resumedEnv.Payload.Prompt, originalLoc)
+	}
+
+	// Sibling check: Adjudicator spawner never touches narrator turn projections.
 	adjJournal := &journal{}
 	adjStore := &fakeProjectionStore{journal: adjJournal}
 	adjSpawner, err := stage.NewSpawner(
 		persona.Adjudicator(),
 		&fakeRecorder{journal: adjJournal, transition: turn.Transition{Phase: vocabulary.PhaseAdjudicating, Outcome: turn.OutcomeAdvanced}},
 		&fakeGuard{journal: adjJournal, resumption: persona.Resumption{Decision: persona.DecisionRun}},
-		&fakeProjector{journal: adjJournal, projection: wantProj},
+		&fakeProjector{journal: adjJournal, projection: savedAfterFirst},
 		&fakePrompter{journal: adjJournal},
 		&fakePublisher{journal: adjJournal},
 		stage.WithTurnProjectionStore(adjStore),
