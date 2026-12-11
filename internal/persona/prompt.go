@@ -654,10 +654,6 @@ func (b *Builder) narrationContext(
 		decision.CompanionID != stage.CompanionID {
 		return narrationArtifactContext{}, fmt.Errorf("companion decision at %s does not match stage turn/player/companion identity", decisionRef)
 	}
-	if _, ok := view.Entity(decision.CompanionID); !ok {
-		return narrationArtifactContext{}, fmt.Errorf(
-			"companion decision cites companion %s outside the authorized narrator projection", decision.CompanionID)
-	}
 	for _, evidenceID := range decision.EvidenceRefs {
 		if _, ok := view.Entity(evidenceID); !ok {
 			return narrationArtifactContext{}, fmt.Errorf(

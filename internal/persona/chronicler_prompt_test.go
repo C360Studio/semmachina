@@ -269,7 +269,6 @@ func TestBuilderChronicleAndNarrate_EnforceEffectAudienceAuthorizationAcrossAllI
 		offViewLocID    = "c360.local.world1.world.location.secret-vault-canary"
 		offViewTargetID = "c360.local.world1.world.character.offview-culprit-canary"
 		offViewObjectID = "c360.local.world1.world.item.offview-murder-wire-canary"
-		offViewCompID   = "c360.local.world1.world.character.offview-companion-canary"
 	)
 
 	f := newPromptFixture(t,
@@ -417,31 +416,5 @@ func TestBuilderChronicleAndNarrate_EnforceEffectAudienceAuthorizationAcrossAllI
 				t.Fatalf("%s leaked off-view entity %q:\n%s", surface, forbidden, prompt)
 			}
 		}
-	}
-
-	// Sibling narrationContext check: off-view CompanionDecision.CompanionID must fail closed.
-	compDecisionRef := refFor(t, vocabulary.TurnCompanionDecisionRef)
-	compStageRef := refFor(t, vocabulary.TurnCompanionStageRef)
-	dec := &payload.CompanionDecision{
-		TurnID: testTurnID, ContextRef: testSceneID, PlayerID: testPlayerID,
-		CompanionID: offViewCompID, Kind: payload.CompanionDecisionHint,
-		HintLevel: vocabulary.HintLevelNudge,
-	}
-	dec.DecisionID = payload.CompanionDecisionID(dec.TurnID, dec.ContextRef, dec.PlayerID, dec.CompanionID)
-	f.artifacts.companionDecisions[compDecisionRef.Key] = dec
-	f.artifacts.companionStages[compStageRef.Key] = &payload.CompanionStageRecord{
-		TurnID: testTurnID, PlayerID: testPlayerID, CompanionID: offViewCompID,
-		BondID: "c360.local.world1.companion.companion-bond.offview",
-		Status: payload.CompanionStageDecision, TriggerKind: vocabulary.CompanionTriggerPlayerHint,
-		TriggerSource: vocabulary.CompanionTriggerSourceCaseDecision, DecisionRef: compDecisionRef.String(),
-	}
-	f.view.Turn.Facts = append(f.view.Turn.Facts, epistemic.Fact{
-		Predicate: vocabulary.TurnCompanionDecisionRef, Object: compDecisionRef.String(),
-	})
-	if _, err := f.builder.Chronicle(t.Context(), f.view, manifest); err == nil {
-		t.Fatal("Builder.Chronicle accepted off-view CompanionDecision.CompanionID")
-	}
-	if _, err := f.builder.Narrate(t.Context(), f.view); err == nil {
-		t.Fatal("Builder.Narrate accepted off-view CompanionDecision.CompanionID")
 	}
 }

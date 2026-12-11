@@ -34,6 +34,10 @@
 - [x] 7.2 Validate exact source-turn ownership and expected artifact slot (`narration`, `verdict`, `roll`, `effects`) on every `ChroniclerMetadata` artifact reference, and validate world identity (`org.platform.world_ns`) plus expected entity kind (`engine.turn`, `world.scene`, `world.location`, `world.character`) on `turn_entity_id`, `scene_id`, `location_id`, and `actor_ids` at the pre-billing `Runner.validateTaskBoundary` gate while keeping genuinely absent optional keys valid (`// spec:` cited) + `task mutate:check` (`verdict: detection`).
 - [x] 7.3 Distinguish zero committed effects from filtered-empty off-view effect batches in `renderChroniclePrompt` (`Nothing visible in this scene changed.`) so hidden off-view world changes are never described as `No structural world changes were committed.`; cover a non-empty `EffectBatch` containing only off-view targets (`// spec:` cited).
 
-## 8. Close
+## 8. Round-4 Review Fix (`#issuecomment-7629516672` / `#issuecomment-7629601016`)
 
-- [ ] 8.1 Archive `openspec/changes/chronicler-salience-egress` to `openspec/changes/archive/<date>-chronicler-salience-egress/` in one docs-only commit after the approving review record and before arming auto-merge.
+- [x] 8.1 Delete the 4-line `view.Entity(decision.CompanionID)` presence check in `Builder.narrationContext` (`internal/persona/prompt.go:657-660`, preserving the `decision.EvidenceRefs` audience check) so `Builder.Narrate` (and `Builder.Chronicle`) succeed when a committed `CompanionDecision` cites a bonded companion absent from the actor's scene projection; cover off-view companion narration in `internal/persona/prompt_test.go` (`// spec:` cited) + `task mutate:check` (`verdict: detection`), and file/link follow-up issues for the 9 `Non-blocking:` items in `#issuecomment-7629516672`.
+
+## 9. Close
+
+- [ ] 9.1 Archive `openspec/changes/chronicler-salience-egress` to `openspec/changes/archive/<date>-chronicler-salience-egress/` in one docs-only commit after the approving review record and before arming auto-merge.

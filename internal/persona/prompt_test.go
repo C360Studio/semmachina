@@ -571,6 +571,61 @@ func TestNarratePrompt_UsesOnlyCommittedAuthorizedRevelationAndCompanionArtifact
 	}
 }
 
+// spec: narration / Narration voices the committed outcome
+func TestNarratePrompt_VoicesBondedCompanionDecisionWhenCompanionIsAbsentFromSceneView(t *testing.T) {
+	const offViewCompanionID = "c360.semmachina.world1.starter.character.mira-other-room"
+
+	fixture := newPromptFixture(t,
+		fact(vocabulary.TurnRollBand, string(vocabulary.BandPartial)),
+		fact(vocabulary.TurnRollTotal, 8),
+		fact(vocabulary.TurnEffectsBatch, payload.BatchIDForTurn(testTurnID)),
+	)
+	fixture.storeVerdict(t, rollingVerdict())
+
+	fixture.view.Neighbours = append(fixture.view.Neighbours, entityWith(narratorEvidenceID,
+		triple(narratorEvidenceID, vocabulary.WorldEntityKind, string(vocabulary.EntityKindEvidence)),
+		triple(narratorEvidenceID, vocabulary.WorldEntityName, "a stamped brass scrap"),
+	))
+	if _, present := fixture.view.Entity(offViewCompanionID); present {
+		t.Fatalf("off-view companion %s unexpectedly present in view", offViewCompanionID)
+	}
+
+	stageRef := refFor(t, vocabulary.TurnCompanionStageRef)
+	decisionRef := refFor(t, vocabulary.TurnCompanionDecisionRef)
+	decision := &payload.CompanionDecision{
+		TurnID: testTurnID, ContextRef: testSceneID, PlayerID: testPlayerID,
+		CompanionID: offViewCompanionID, Kind: payload.CompanionDecisionHint,
+		HintLevel: vocabulary.HintLevelConnect, EvidenceRefs: []string{narratorEvidenceID},
+	}
+	decision.DecisionID = payload.CompanionDecisionID(
+		decision.TurnID, decision.ContextRef, decision.PlayerID, decision.CompanionID)
+	fixture.artifacts.companionDecisions[decisionRef.Key] = decision
+	fixture.artifacts.companionStages[stageRef.Key] = &payload.CompanionStageRecord{
+		TurnID: testTurnID, PlayerID: testPlayerID, CompanionID: offViewCompanionID,
+		BondID: "c360.semmachina.world1.starter.companion-bond.solo-mira",
+		Status: payload.CompanionStageDecision, TriggerKind: vocabulary.CompanionTriggerPlayerHint,
+		TriggerSource: vocabulary.CompanionTriggerSourceCaseDecision, DecisionRef: decisionRef.String(),
+	}
+	fixture.view.Turn.Facts = append(fixture.view.Turn.Facts, epistemic.Fact{
+		Predicate: vocabulary.TurnCompanionDecisionRef, Object: decisionRef.String(),
+	})
+
+	request, err := fixture.builder.Narrate(t.Context(), fixture.view)
+	if err != nil {
+		t.Fatalf("Narrate failed with bonded companion off-view: %v", err)
+	}
+	for _, want := range []string{
+		"companion: " + offViewCompanionID,
+		"kind: " + string(payload.CompanionDecisionHint),
+		"hint level: " + string(vocabulary.HintLevelConnect),
+		"evidence: " + narratorEvidenceID,
+	} {
+		if !strings.Contains(request.Prompt, want) {
+			t.Fatalf("narrator prompt missing off-view companion decision line %q:\n%s", want, request.Prompt)
+		}
+	}
+}
+
 func TestNarratePrompt_FailsClosedOnMissingOrMismatchedCommittedArtifacts(t *testing.T) {
 	for name, mutate := range map[string]func(*testing.T, *promptFixture){
 		"missing knowledge receipt": func(t *testing.T, f *promptFixture) {
