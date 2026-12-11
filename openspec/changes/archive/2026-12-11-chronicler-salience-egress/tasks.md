@@ -40,4 +40,4 @@
 
 ## 9. Close
 
-- [ ] 9.1 Archive `openspec/changes/chronicler-salience-egress` to `openspec/changes/archive/<date>-chronicler-salience-egress/` in one docs-only commit after the approving review record and before arming auto-merge.
+- [x] 9.1 Archive `openspec/changes/chronicler-salience-egress` to `openspec/changes/archive/<date>-chronicler-salience-egress/` in one docs-only commit after the approving review record and before arming auto-merge.
