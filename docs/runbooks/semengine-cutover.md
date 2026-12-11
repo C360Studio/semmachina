@@ -85,6 +85,44 @@ untouched in [`docs/runbooks/semstreams-beta160-migration.md`](semstreams-beta16
   per place; `truncated: true` fails closed). Triples select and accept only `{ subject, predicate,
   object }`, and `extensions.damagedEntities > 0` fails closed.
 
+### Companion dispatch ObjectStore spill accounting and retention
+
+`KVDispatchStore` (`internal/persona/dispatch.go`) keeps every `PERSONA_DISPATCH_<world_ns>` KV
+entry at or below `512 KiB` (`dispatchInlineMaxBytes`) under uniform 64-hex `sha256(taskID)` keys
+and spills oversized payloads to the manager-owned `SemEngine` `ObjectStore` (`content_bucket`)
+using two world-scoped, content-addressed prefixes:
+
+- **Oversized provider responses (`persona_dispatch/<world_ns>/resp/<sha256>`):** When a dispatch
+  record carrying a provider response exceeds `512 KiB`, the raw bounded wire response (capped at
+  `8 MiB` / `modelwire.MaxResponseBytes`) is written and acknowledged to `ObjectStore` before the
+  KV write publishes `resp_ref` (`{key, sha256, bytes}`).
+- **Oversized logical metadata records (`persona_dispatch/<world_ns>/rec/<sha256>`):** When the
+  logical `DispatchRecord` JSON still exceeds `512 KiB` (for example, a broker-admissible large
+  `TaskID` repeated across `TaskID`, `LoopID`, and `Spends`), the encoded metadata record (capped
+  at `8 MiB` / `maxDispatchRecordBlobBytes`) is written and acknowledged to `ObjectStore` before
+  the KV write publishes `{"record_ref": {key, sha256, bytes}}`. A single task with both an
+  oversized response and oversized metadata writes one object under each prefix per phase update.
+
+**Accounting and retention policy:**
+
+- Objects are content-addressed by lowercase 64-hex SHA-256 within `<world_ns>`, so identical
+  payloads deduplicate to one object while each distinct oversized payload adds one retained object
+  (`<= 8 MiB`).
+- `DispatchBlobStore` exposes only `Put` and `Open`; runtime completion and CAS retries perform no
+  object deletion. Unreferenced spill objects remain retained in `ObjectStore` in two normal cases:
+  1. **Losing CAS races or failed KV writes:** Because spill objects are `Put` before the atomic KV
+     `Create` or CAS `Update`, a losing `ErrDispatchExists` / `ErrDispatchConflict` race or failed
+     KV write leaves the newly written object unreferenced. An unreferenced object alone proves no
+     durable outcome because recovery follows only live KV `resp_ref` / `record_ref` pointers.
+  2. **Completed tasks:** Transitioning a dispatch record to `completed` clears inline/referenced
+     response and spend state (or writes a new `rec/<sha256>` envelope) without deleting prior-phase
+     `resp/<sha256>` or `rec/<sha256>` objects.
+- Under the standalone instance-per-world MVP, oversized (`> 512 KiB`) spills are rare and
+  retaining objects avoids delete-vs-replay races. Track whether prefix-scoped sweep/compaction GC
+  over `persona_dispatch/<world_ns>/{resp,rec}/` (cross-referenced against live
+  `PERSONA_DISPATCH_<world_ns>` KV references) is needed if oversized companion responses or large
+  task metadata become frequent enough to pressure `ObjectStore` storage budgets.
+
 ## Token-free validation
 
 Run from the repository root:
