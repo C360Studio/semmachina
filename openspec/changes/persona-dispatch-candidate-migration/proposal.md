@@ -6,7 +6,7 @@ Approved-by:
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- When a world starts on the merged companion dispatch store, only the current merged storage format is supported and no runtime migration or fallback is added for buckets left behind by unmerged development builds; operators starting against retained state from an unmerged development build drain or remove that dispatch bucket before upgrade, as documented in the cutover runbook.
+- When a world runs on the merged companion dispatch store, only the merged storage format is supported and no runtime migration or fallback is added for buckets left by unmerged development builds; operators with a known unmerged development world either stop new work and finish outstanding deliveries on the matching development build before retiring its dispatch bucket or discard the disposable world and start on fresh storage, while preserving unexpected retained state for investigation and preserving the dispatch bucket on ordinary merged restarts.
 
 ## Why
 
@@ -14,8 +14,8 @@ Issue #40 was opened during PR #39 review to decide whether worlds retaining a `
 
 ## What Changes
 
-- Record the owner/judge ruling on pre-Option-2 unmerged candidate `PERSONA_DISPATCH_<world_ns>` compatibility (`design.md` D1 / OQ1).
-- Under the recommended option (Option A), document `PERSONA_DISPATCH_<world_ns>` (uniform 64-hex `sha256(taskID)` keys and `ObjectStore` spills) and the unsupported unmerged-candidate bucket boundary in `docs/runbooks/semengine-cutover.md`, keeping `internal/persona/dispatch.go` unchanged.
+- Record the settled Option A ruling (PR #42 `#issuecomment-7607723501`) declining runtime migration for unmerged pre-Option-2 PR #39 candidate `PERSONA_DISPATCH_<world_ns>` buckets.
+- Update `docs/runbooks/semengine-cutover.md` to document `PERSONA_DISPATCH_<world_ns>` (uniform 64-hex `sha256(taskID)` keys and `ObjectStore` spills), require preserving it on ordinary merged-world restarts and preserving unexpected retained state for investigation, and specify safe retirement for known pre-Option-2 candidate worlds (stop new work and finish outstanding deliveries on the matching candidate before retiring its bucket, or discard the disposable world and start on fresh storage, rather than deleting only the reservation bucket while retaining replayable tasks), leaving `internal/persona/dispatch.go` unchanged.
 
 ## Non-goals
 
