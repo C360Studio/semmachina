@@ -1,6 +1,7 @@
 # Scene Salience Markers, Background Chronicler Persona, and Deterministic Markdown Vignette Egress
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:9b4fdd27c214
 
 ## Decisions you are making by approving
 

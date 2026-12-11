@@ -1,6 +1,6 @@
 ## 1. Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — Approve `proposal.md`, `design.md`, and the `chronicler`, `narration`, `experience-packs`, and `graph-projection-writes` spec deltas at the current `spec:queue` digest.
+- [x] 1.1 Approve `proposal.md`, `design.md`, and the `chronicler`, `narration`, `experience-packs`, and `graph-projection-writes` spec deltas at the current `spec:queue` digest.
 
 ## 2. Closed Salience & Chronicle Vocabulary, Contracts, and Ordered Turn-Bound Salience Rules (D1, D3)
 
