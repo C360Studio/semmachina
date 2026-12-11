@@ -1075,6 +1075,83 @@ func TestProjectionRefusesAnObjectThatCannotBeCanonicallySerialized(t *testing.T
 	}
 }
 
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+func TestPublicChronicleEntitiesProjectThroughPublicAudiences(t *testing.T) {
+	const chronicleID = "acme.semmachina.keep.world.chronicle.turn-1"
+	for name, audience := range map[string]epistemic.AuthenticatedAudience{
+		"public-adjudicator": publicAudience(),
+		"narrator":           narratorAudience(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			scenes, graphReader := fixture()
+			scenes.view.Neighbours = append(scenes.view.Neighbours, sceneEntity(chronicleID,
+				fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindChronicle)),
+				fact(vocabulary.WorldEntityName, "CHRONICLE-TITLE-CANARY"),
+				fact(vocabulary.WorldEntityDescription, "CHRONICLE-SUMMARY-CANARY"),
+				fact(vocabulary.ChronicleVignetteRef, "obj://objectstore/chronicle/turn-1/vignette"),
+				fact(vocabulary.ChronicleEntrySequence, int64(1)),
+				fact(vocabulary.ChronicleSalienceLevel, string(vocabulary.SalienceHigh)),
+				fact(vocabulary.ChronicleSalienceMarker, string(vocabulary.SalienceMarkerCriticalOutcome)),
+				fact(vocabulary.ChronicleSourceScene, sceneID),
+				fact(vocabulary.ChronicleSourceActor, actorID),
+			))
+			projection := mustProject(t, scenes, graphReader, audience)
+			body := string(mustBytes(t, projection))
+			for _, want := range []string{
+				chronicleID,
+				"CHRONICLE-TITLE-CANARY",
+				"CHRONICLE-SUMMARY-CANARY",
+				"obj://objectstore/chronicle/turn-1/vignette",
+			} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("%s projection dropped public chronicle fact %q: %s", name, want, body)
+				}
+			}
+			assertNoDanglingReferences(t, projection)
+		})
+	}
+}
+
+// spec: epistemic-projection / One audience selector controls persona context
+func TestProjectorExposesSceneLocationAndConnectedPublicLocations(t *testing.T) {
+	const (
+		locID    = "acme.semmachina.keep.world.location.library-place"
+		adjLocID = "acme.semmachina.keep.world.location.courtyard-place"
+	)
+	scenes, graphReader := fixture()
+	scenes.view.LocationID = locID
+	scenes.view.Scene = sceneEntity(sceneID,
+		fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindScene)),
+		fact(vocabulary.WorldEntityName, "Bellweather Library"),
+		fact(vocabulary.SceneLocationCurrent, locID),
+	)
+	scenes.view.Location = sceneEntity(locID,
+		fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindLocation)),
+		fact(vocabulary.WorldEntityName, "Library Place"),
+		fact(vocabulary.LocationRelationConnectsTo, adjLocID),
+		fact(vocabulary.GeoLocationLatitude, 41.8819),
+	)
+	scenes.view.Neighbours = append(scenes.view.Neighbours, sceneEntity(adjLocID,
+		fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindLocation)),
+		fact(vocabulary.WorldEntityName, "Courtyard Place"),
+	))
+	projection := mustProject(t, scenes, graphReader, narratorAudience())
+	if projection.LocationID != locID {
+		t.Fatalf("projection.LocationID = %q, want %q", projection.LocationID, locID)
+	}
+	if _, ok := projection.Entity(locID); !ok {
+		t.Fatalf("scene location %s missing from projection", locID)
+	}
+	if _, ok := projection.Entity(adjLocID); !ok {
+		t.Fatalf("connected location %s missing from projection", adjLocID)
+	}
+	body := string(mustBytes(t, projection))
+	if strings.Contains(body, string(vocabulary.GeoLocationLatitude)) {
+		t.Fatalf("public projection unexpectedly included raw geo coordinates: %s", body)
+	}
+	assertNoDanglingReferences(t, projection)
+}
+
 func mustProjector(
 	t *testing.T, scenes *fakeScenes, graphReader *fakeProjectionGraph,
 ) *epistemic.Projector {

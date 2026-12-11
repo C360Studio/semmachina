@@ -73,6 +73,12 @@ const (
 	KindCasePhase Kind = "case_phase"
 	// KindCaseLifecycleEventKind is the closed receipt vocabulary that advances a case.
 	KindCaseLifecycleEventKind Kind = "case_lifecycle_event_kind"
+	// KindSalienceLevel is the closed narrative significance rank of a resolved turn.
+	KindSalienceLevel Kind = "salience_level"
+	// KindSalienceMarker is the closed trigger classification recorded for scene and chronicle salience.
+	KindSalienceMarker Kind = "salience_marker"
+	// KindSalienceThreshold is the closed per-mechanics-pack chronicler activation threshold.
+	KindSalienceThreshold Kind = "salience_threshold"
 )
 
 // UnknownValueError reports a value outside a closed set. Every Parse* helper
@@ -164,6 +170,9 @@ var registeredEnums = []enumSet{
 	companionTriggerSourceEnum,
 	casePhaseEnum,
 	caseLifecycleEventKindEnum,
+	salienceLevelEnum,
+	salienceMarkerEnum,
+	salienceThresholdEnum,
 }
 
 // Sets returns every closed value set keyed by kind. This is the projection

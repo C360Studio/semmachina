@@ -63,6 +63,7 @@ func testModels() *model.Registry {
 			persona.CapabilityCompanion:    {Preferred: []string{"stub"}},
 			persona.CapabilityAdjudication: {Preferred: []string{"stub"}},
 			persona.CapabilityNarration:    {Preferred: []string{"stub"}},
+			persona.CapabilityChronicling:  {Preferred: []string{"stub"}},
 		},
 		Defaults: model.DefaultsConfig{Model: "stub"},
 	}
@@ -184,10 +185,12 @@ func TestNew_RefusesARegistryThatCannotDecodeAPlayerAction(t *testing.T) {
 
 // F20, at boot: an undeclared capability RESOLVES — to the registry's default
 // model — so "it started" proves nothing about which model the adjudicator is on.
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestNew_RefusesAModelRegistryMissingAPersonaCapability(t *testing.T) {
 	for _, capability := range []string{
 		persona.CapabilityCasekeeping, persona.CapabilityCompanion,
 		persona.CapabilityAdjudication, persona.CapabilityNarration,
+		persona.CapabilityChronicling,
 	} {
 		t.Run(capability, func(t *testing.T) {
 			cfg := testConfig(t)

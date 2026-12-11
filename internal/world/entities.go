@@ -177,6 +177,11 @@ func parseEntityLine(text string, lineNumber int, specs vocabulary.AttributeSpec
 	if err != nil {
 		return TemplateEntity{}, lineErr(lineNumber, fmt.Errorf("type: %w", err))
 	}
+	if kind == vocabulary.EntityKindChronicle {
+		return TemplateEntity{}, lineErr(lineNumber,
+			fmt.Errorf("type %q is a runtime chronicle artifact created by the chronicler and cannot be seeded in %s",
+				kind, EntitiesFile))
+	}
 	if len(wire.Triples) == 0 {
 		return TemplateEntity{}, lineErr(lineNumber,
 			fmt.Errorf("entity %q declares no triples", wire.LocalID))

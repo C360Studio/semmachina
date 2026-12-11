@@ -155,10 +155,12 @@ type Plan struct {
 
 // ResolvedExperience is the immutable package selection sealed into a Plan.
 type ResolvedExperience struct {
-	PersonaPack    string
-	MechanicsPack  string
-	PersonaFiles   []string
-	MechanicsFiles []string
+	PersonaPack       string
+	MechanicsPack     string
+	PersonaFiles      []string
+	MechanicsFiles    []string
+	SalienceThreshold vocabulary.SalienceThreshold
+	SalienceRules     []SalienceRule
 }
 
 // IDs returns every entity ID the plan materializes, in plan order.

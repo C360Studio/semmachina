@@ -404,6 +404,7 @@ func TestAllowsObjectKind_EnforcesTheRegisteredRule(t *testing.T) {
 // styled: the merge lane replaces a predicate's WHOLE value set, so a writer
 // that treats `carries` as single-valued deletes every other carried item and
 // reports success. One home for the answer, or the callers disagree.
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
 func TestIsMultiValued_CoversRelationsAndCaseMemberships(t *testing.T) {
 	multi := make(map[vocabulary.Predicate]bool)
 	for _, r := range vocabulary.Relations() {
@@ -417,6 +418,7 @@ func TestIsMultiValued_CoversRelationsAndCaseMemberships(t *testing.T) {
 		vocabulary.EvidenceRevealKindPredicate,
 		vocabulary.EvidenceRevealTarget,
 		vocabulary.LocationRelationConnectsTo,
+		vocabulary.ChronicleSourceActor,
 	} {
 		multi[p] = true
 	}

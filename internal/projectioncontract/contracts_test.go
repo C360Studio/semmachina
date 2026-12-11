@@ -209,3 +209,107 @@ func TestContractsExcludeEveryProtectedMysteryPredicate(t *testing.T) {
 		}
 	}
 }
+
+// spec: graph-projection-writes / Scene salience reconciliation and chronicle birth declare projection ownership
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+func TestSceneSalienceAndChronicleBirthContractsValidateWithOptionalRollRef(t *testing.T) {
+	if err := vocabulary.RegisterPredicates(); err != nil {
+		t.Fatal(err)
+	}
+	wantSceneGroup := []string{
+		vocabulary.SceneSalienceLevel.String(),
+		vocabulary.SceneSalienceMarker.String(),
+		vocabulary.SceneSalienceTurn.String(),
+		vocabulary.SceneSalienceAt.String(),
+	}
+	if got := projectioncontract.Predicates(projectioncontract.SceneSalience); !slices.Equal(got, wantSceneGroup) {
+		t.Fatalf("SceneSalience predicates = %v, want %v", got, wantSceneGroup)
+	}
+
+	wantChronicleBirth := []string{
+		vocabulary.WorldEntityKind.String(),
+		vocabulary.WorldEntityName.String(),
+		vocabulary.WorldEntityDescription.String(),
+		vocabulary.ChronicleVignetteRef.String(),
+		vocabulary.ChronicleEntrySequence.String(),
+		vocabulary.ChronicleSalienceLevel.String(),
+		vocabulary.ChronicleSalienceMarker.String(),
+		vocabulary.ChronicleSourceScene.String(),
+		vocabulary.ChronicleSourceLocation.String(),
+		vocabulary.ChronicleSourceActor.String(),
+		vocabulary.ChronicleProvenanceTurnID.String(),
+		vocabulary.ChronicleProvenanceNarrationRef.String(),
+		vocabulary.ChronicleProvenanceVerdictRef.String(),
+		vocabulary.ChronicleProvenanceRollRef.String(),
+		vocabulary.ChronicleProvenanceEffectsRef.String(),
+	}
+	gotBirth := projectioncontract.BirthPredicates(projectioncontract.ChronicleBirthContract)
+	if !slices.Equal(gotBirth, wantChronicleBirth) {
+		t.Fatalf("ChronicleBirthContract predicates = %v, want %v", gotBirth, wantChronicleBirth)
+	}
+	if slices.Contains(gotBirth, "chronicle.entry.slug") {
+		t.Fatal("ChronicleBirthContract must not store redundant chronicle.entry.slug")
+	}
+
+	nc, err := natsclient.NewClient("nats://127.0.0.1:1")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client, err := projection.NewMutationClient(projection.MutationClientConfig{
+		NATS: nc, Contracts: projectioncontract.Contracts(), Timeout: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewMutationClient: %v", err)
+	}
+	at := time.Date(2026, 8, 12, 12, 0, 0, 0, time.UTC)
+	chronicleID := "c360.dep1.test.world.chronicle.turn-act-1"
+	for _, includeRollRef := range []bool{true, false} {
+		name := "with-roll-ref"
+		if !includeRollRef {
+			name = "without-optional-roll-ref"
+		}
+		t.Run(name, func(t *testing.T) {
+			triples := []message.Triple{
+				{Subject: chronicleID, Predicate: vocabulary.WorldEntityKind.String(), Object: string(vocabulary.EntityKindChronicle)},
+				{Subject: chronicleID, Predicate: vocabulary.WorldEntityName.String(), Object: "The Gatehouse Falls"},
+				{Subject: chronicleID, Predicate: vocabulary.WorldEntityDescription.String(), Object: "Rook forced the gate."},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleVignetteRef.String(), Object: "obj://objectstore/chronicle/turn-act-1/vignette"},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleEntrySequence.String(), Object: int64(1)},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleSalienceLevel.String(), Object: string(vocabulary.SalienceHigh)},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleSalienceMarker.String(), Object: string(vocabulary.SalienceMarkerCriticalOutcome)},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleSourceScene.String(), Object: "c360.dep1.test.world.scene.gatehouse"},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleSourceLocation.String(), Object: "c360.dep1.test.world.location.gatehouse"},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleSourceActor.String(), Object: "c360.dep1.test.world.character.rook"},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleProvenanceTurnID.String(), Object: "turn-act-1"},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleProvenanceNarrationRef.String(), Object: "obj://objectstore/turn/turn-act-1/narration"},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleProvenanceVerdictRef.String(), Object: "obj://objectstore/turn/turn-act-1/verdict"},
+				{Subject: chronicleID, Predicate: vocabulary.ChronicleProvenanceEffectsRef.String(), Object: "obj://objectstore/turn/turn-act-1/effects"},
+			}
+			if includeRollRef {
+				triples = append(triples, message.Triple{
+					Subject: chronicleID, Predicate: vocabulary.ChronicleProvenanceRollRef.String(),
+					Object: "obj://objectstore/turn/turn-act-1/roll",
+				})
+			}
+			_, createErr := client.Create(context.Background(), projection.CreateMutation{
+				Contract: projectioncontract.ChronicleBirthContract,
+				Entity: &graph.EntityState{
+					ID:          chronicleID,
+					MessageType: message.Type{Domain: payload.Domain, Category: payload.CategoryChronicleEntity, Version: payload.SchemaVersion},
+					UpdatedAt:   at,
+				},
+				Triples: triples,
+				Metadata: projection.MutationMetadata{
+					RequestID: "chronicle-birth-proof", Source: "chronicler", Timestamp: at,
+				},
+			})
+			var mutationErr *projection.MutationError
+			if !errors.As(createErr, &mutationErr) {
+				t.Fatalf("Create reached disconnected transport with error %T, want MutationError: %v", createErr, createErr)
+			}
+			if mutationErr.Kind == projection.MutationInvalid {
+				t.Fatalf("canonical mutation client rejected ChronicleBirthContract (%s): %v", name, mutationErr)
+			}
+		})
+	}
+}

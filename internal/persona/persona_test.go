@@ -72,6 +72,8 @@ type fakeArtifacts struct {
 	testimony          map[string]*content.Testimony
 	companionStages    map[string]*payload.CompanionStageRecord
 	companionDecisions map[string]*payload.CompanionDecision
+	rolls              map[string]*payload.RollResult
+	effects            map[string]*payload.EffectBatch
 	narrations         map[string]*content.Narration
 	failures           map[string]*content.FailureDetail
 
@@ -94,6 +96,8 @@ func newFakeArtifacts(j *journal) *fakeArtifacts {
 		testimony:          map[string]*content.Testimony{},
 		companionStages:    map[string]*payload.CompanionStageRecord{},
 		companionDecisions: map[string]*payload.CompanionDecision{},
+		rolls:              map[string]*payload.RollResult{},
+		effects:            map[string]*payload.EffectBatch{},
 		narrations:         map[string]*content.Narration{},
 		failures:           map[string]*content.FailureDetail{},
 	}
@@ -259,6 +263,35 @@ func (a *fakeArtifacts) GetCompanionDecision(
 	return &clone, nil
 }
 
+func (a *fakeArtifacts) GetRoll(_ context.Context, ref content.Ref) (*payload.RollResult, error) {
+	stored, ok := a.rolls[ref.Key]
+	if !ok {
+		return nil, fmt.Errorf("resolve %s: %w", ref, content.ErrArtifactNotFound)
+	}
+	clone := *stored
+	clone.Dice = append([]int(nil), stored.Dice...)
+	return &clone, nil
+}
+
+func (a *fakeArtifacts) GetEffectBatch(_ context.Context, ref content.Ref) (*payload.EffectBatch, error) {
+	stored, ok := a.effects[ref.Key]
+	if !ok {
+		return nil, fmt.Errorf("resolve %s: %w", ref, content.ErrArtifactNotFound)
+	}
+	clone := *stored
+	clone.Intents = append([]payload.EffectIntent(nil), stored.Intents...)
+	return &clone, nil
+}
+
+func (a *fakeArtifacts) GetNarration(_ context.Context, ref content.Ref) (*content.Narration, error) {
+	stored, ok := a.narrations[ref.Key]
+	if !ok {
+		return nil, fmt.Errorf("resolve %s: %w", ref, content.ErrArtifactNotFound)
+	}
+	clone := *stored
+	return &clone, nil
+}
+
 func (a *fakeArtifacts) PutFailureDetail(
 	_ context.Context,
 	turnEntityID string,
@@ -404,10 +437,11 @@ func injected(t *testing.T, spec persona.Spec, band vocabulary.OutcomeBand) map[
 
 // ------------------------------------------------------------------- specs
 
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestSpecs_AreTheFourPlacesAModelIsAllowedToSpeak(t *testing.T) {
 	specs := persona.Specs()
-	if len(specs) != 4 {
-		t.Fatalf("the engine declares %d personas, want casekeeper, companion, adjudicator, and narrator", len(specs))
+	if len(specs) != 5 {
+		t.Fatalf("the engine declares %d personas, want casekeeper, companion, adjudicator, narrator, and chronicler", len(specs))
 	}
 	for _, spec := range specs {
 		if err := spec.Validate(); err != nil {
@@ -417,7 +451,7 @@ func TestSpecs_AreTheFourPlacesAModelIsAllowedToSpeak(t *testing.T) {
 			t.Fatalf("persona %q advertises a tool with no parameters", spec.Role)
 		}
 	}
-	if _, err := persona.SpecFor("chronicler"); err == nil {
+	if _, err := persona.SpecFor("cartographer"); err == nil {
 		t.Fatal("SpecFor accepted a role this engine does not run")
 	}
 }
@@ -568,6 +602,7 @@ func nestedProperties(t *testing.T, tool payload.ToolDefinition) int {
 // rule pack — and this is the only one a compiler never checks against the
 // others. A hand-typed enum here would drift silently and produce exits the
 // applier refuses.
+// spec: chronicler / Closed scene salience vocabulary and ordered turn-bound pack rule evaluation
 func TestVerdictSchema_EnumeratesFromTheVocabularyAndNotFromLiterals(t *testing.T) {
 	tool := persona.Adjudicator().Tool
 	sets := vocabulary.Sets()
@@ -581,7 +616,6 @@ func TestVerdictSchema_EnumeratesFromTheVocabularyAndNotFromLiterals(t *testing.
 			if slices.Equal(values, sortedWant) {
 				found[kind] = true
 				matched = true
-				break
 			}
 		}
 		if !matched {
@@ -1041,6 +1075,7 @@ func TestRegisterTools_RefusesToBuildAnExitWithNowhereToWrite(t *testing.T) {
 // fails as a cap exhaustion, which describes the symptom and hides the cause.
 // Catching it at boot is the difference between a configuration error and a
 // mystery.
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestCheckRegistry_RefusesAnEndpointThatCannotCallTools(t *testing.T) {
 	toolless := &model.Registry{
 		Endpoints: map[string]*model.EndpointConfig{
@@ -1051,6 +1086,7 @@ func TestCheckRegistry_RefusesAnEndpointThatCannotCallTools(t *testing.T) {
 			persona.CapabilityCompanion:    {Preferred: []string{"local"}},
 			persona.CapabilityAdjudication: {Preferred: []string{"local"}},
 			persona.CapabilityNarration:    {Preferred: []string{"local"}},
+			persona.CapabilityChronicling:  {Preferred: []string{"local"}},
 		},
 		Defaults: model.DefaultsConfig{Model: "local"},
 	}
@@ -1070,6 +1106,7 @@ func TestCheckRegistry_RefusesAnEndpointThatCannotCallTools(t *testing.T) {
 			persona.CapabilityCompanion:    {Preferred: []string{"local"}, RequiresTools: true},
 			persona.CapabilityAdjudication: {Preferred: []string{"local"}, RequiresTools: true},
 			persona.CapabilityNarration:    {Preferred: []string{"local"}, RequiresTools: true},
+			persona.CapabilityChronicling:  {Preferred: []string{"local"}, RequiresTools: true},
 		},
 		Defaults: model.DefaultsConfig{Model: "local"},
 	}
@@ -1440,9 +1477,10 @@ func TestPersonaFailures_PreserveFullSupportedLoopIDsAndDistinguishLongSuffixes(
 	})
 }
 
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestRecordCapExhausted_RefusesARoleThisEngineDoesNotRun(t *testing.T) {
 	_, err := persona.RecordCapExhausted(t.Context(), &fakeFailer{}, newFakeArtifacts(&journal{}), testIdentity(),
-		persona.CapExhaustion{Role: "chronicler", Iterations: 3})
+		persona.CapExhaustion{Role: "cartographer", Iterations: 3})
 	if err == nil {
 		t.Fatal("a cap exhaustion was recorded for a persona that does not exist")
 	}

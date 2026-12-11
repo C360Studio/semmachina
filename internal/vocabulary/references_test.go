@@ -40,6 +40,7 @@ func TestStorageRefPredicates_AreTheRefSuffixedOnes(t *testing.T) {
 
 // The five reference predicates the slice writes, named explicitly. A
 // derivation test alone would pass if someone deleted a predicate.
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
 func TestStorageRefPredicates_CoverEveryTurnArtifact(t *testing.T) {
 	want := map[vocabulary.Predicate]string{
 		vocabulary.TurnActionRef:            "action",
@@ -55,6 +56,7 @@ func TestStorageRefPredicates_CoverEveryTurnArtifact(t *testing.T) {
 		vocabulary.TurnNarrationRef:         "narration",
 		vocabulary.TurnFailureRef:           "failure",
 		vocabulary.RevelationTestimonyRef:   "testimony",
+		vocabulary.ChronicleVignetteRef:     "vignette",
 	}
 
 	got := vocabulary.StorageRefPredicates()

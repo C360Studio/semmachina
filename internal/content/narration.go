@@ -44,6 +44,9 @@ type Narration struct {
 	// construction: it lives here rather than on a triple, and no rule or
 	// component may branch on it.
 	Prose string `json:"prose"`
+	// Salience is the narrator's closed narrative-significance mark for this
+	// turn (none, low, moderate, high). Omitted legacy values normalize to none.
+	Salience vocabulary.SalienceLevel `json:"salience"`
 }
 
 // Validate holds the narration to its contract on the way in and on the way
@@ -53,6 +56,12 @@ func (n *Narration) Validate() error {
 		return fmt.Errorf("turn_id: %w", err)
 	}
 	if _, err := vocabulary.ParseOutcomeBand(string(n.Band)); err != nil {
+		return err
+	}
+	if n.Salience == "" {
+		n.Salience = vocabulary.SalienceNone
+	}
+	if _, err := vocabulary.ParseSalienceLevel(string(n.Salience)); err != nil {
 		return err
 	}
 	if n.Prose == "" {

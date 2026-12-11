@@ -127,6 +127,23 @@ var engineOwnedFacts = []vocabulary.Predicate{
 	vocabulary.CaseTransitionSource,
 	vocabulary.CaseTransitionAt,
 	vocabulary.CaseTransitionFrom,
+	// Scene salience markers and chronicle lore entities are runtime engine outputs.
+	vocabulary.SceneSalienceLevel,
+	vocabulary.SceneSalienceMarker,
+	vocabulary.SceneSalienceTurn,
+	vocabulary.SceneSalienceAt,
+	vocabulary.ChronicleVignetteRef,
+	vocabulary.ChronicleEntrySequence,
+	vocabulary.ChronicleSalienceLevel,
+	vocabulary.ChronicleSalienceMarker,
+	vocabulary.ChronicleSourceScene,
+	vocabulary.ChronicleSourceLocation,
+	vocabulary.ChronicleSourceActor,
+	vocabulary.ChronicleProvenanceTurnID,
+	vocabulary.ChronicleProvenanceNarrationRef,
+	vocabulary.ChronicleProvenanceVerdictRef,
+	vocabulary.ChronicleProvenanceRollRef,
+	vocabulary.ChronicleProvenanceEffectsRef,
 }
 
 // AuthorWritable reports whether a template package may declare p.

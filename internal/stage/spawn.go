@@ -9,6 +9,7 @@ import (
 
 	"github.com/c360studio/semengine/message"
 
+	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
@@ -60,11 +61,19 @@ type TaskPublisher interface {
 	PublishToStreamWithMsgID(ctx context.Context, subject string, data []byte, msgID string) error
 }
 
+// TurnProjectionStore binds one immutable resolution-time world projection to a
+// turn's narration stage and returns the winning snapshot bytes so retries,
+// concurrent attempts, and chronicler intake all see the same room and cast.
+type TurnProjectionStore interface {
+	ClaimTurnProjectionBytes(ctx context.Context, turnID string, data []byte) ([]byte, error)
+}
+
 // The claims above, enforced by the compiler rather than by doc comments.
 var (
-	_ ResumeGuard      = (*persona.Guard)(nil)
-	_ ContextProjector = (*epistemic.Projector)(nil)
-	_ Prompter         = (*persona.Builder)(nil)
+	_ ResumeGuard         = (*persona.Guard)(nil)
+	_ ContextProjector    = (*epistemic.Projector)(nil)
+	_ Prompter            = (*persona.Builder)(nil)
+	_ TurnProjectionStore = (*content.Store)(nil)
 )
 
 // spawnPhases pairs each persona with the phase its stage enters.
@@ -91,11 +100,12 @@ type Spawner struct {
 	tasks     TaskPublisher
 	logger    *slog.Logger
 
-	caseConfigured bool
-	caseScope      epistemic.Scope
-	caseStore      persona.CaseDecisionStore
-	caseWriter     persona.TurnWriter
-	now            func() time.Time
+	caseConfigured  bool
+	caseScope       epistemic.Scope
+	caseStore       persona.CaseDecisionStore
+	caseWriter      persona.TurnWriter
+	projectionStore TurnProjectionStore
+	now             func() time.Time
 }
 
 // SpawnerOption configures a Spawner.
@@ -122,6 +132,14 @@ func WithCaseInterpretation(
 		s.caseScope = scope
 		s.caseStore = store
 		s.caseWriter = writer
+	}
+}
+
+// WithTurnProjectionStore freezes the narrator stage's resolved world
+// projection in ObjectStore before spawning narration.
+func WithTurnProjectionStore(store TurnProjectionStore) SpawnerOption {
+	return func(s *Spawner) {
+		s.projectionStore = store
 	}
 }
 
@@ -243,15 +261,52 @@ func (s *Spawner) Run(ctx context.Context, trigger Trigger) error {
 	if err != nil {
 		return fmt.Errorf("project %s context for turn %s: %w", s.spec.Role, trigger.TurnEntityID, err)
 	}
+	var liveAttempt int
+	if s.spec.Role == persona.RoleNarrator && s.projectionStore != nil {
+		liveAttempt, err = resumeAttemptFromProjection(projection)
+		if err != nil {
+			return fmt.Errorf("read narrator resume attempt for turn %s: %w", trigger.TurnEntityID, err)
+		}
+		candidateBytes, marshalErr := epistemic.MarshalTurnProjection(trigger.TurnID, projection)
+		if marshalErr != nil {
+			return fmt.Errorf("encode narrator projection for turn %s: %w", trigger.TurnEntityID, marshalErr)
+		}
+		winningBytes, claimErr := s.projectionStore.ClaimTurnProjectionBytes(ctx, trigger.TurnID, candidateBytes)
+		if claimErr != nil {
+			return fmt.Errorf("claim narrator projection for turn %s: %w", trigger.TurnEntityID, claimErr)
+		}
+		projection, err = epistemic.UnmarshalTurnProjection(trigger.TurnID, winningBytes)
+		if err != nil {
+			return fmt.Errorf("decode winning narrator projection for turn %s: %w", trigger.TurnEntityID, err)
+		}
+	}
 	request, err := s.request(ctx, projection)
 	if err != nil {
 		return err
+	}
+	if s.spec.Role == persona.RoleNarrator && s.projectionStore != nil && liveAttempt > request.ResumeAttempt {
+		request.ResumeAttempt = liveAttempt
 	}
 	task, err := s.spec.Task(request)
 	if err != nil {
 		return err
 	}
 	return s.publish(ctx, task)
+}
+
+func resumeAttemptFromProjection(view *epistemic.Projection) (int, error) {
+	if view == nil {
+		return 0, nil
+	}
+	triples := make([]message.Triple, 0, len(view.Turn.Facts))
+	for _, fact := range view.Turn.Facts {
+		triples = append(triples, message.Triple{
+			Subject:   view.Turn.ID,
+			Predicate: fact.Predicate.String(),
+			Object:    fact.Object,
+		})
+	}
+	return payload.ResumeAttemptsFromTriples(triples)
 }
 
 // request renders the prompt this persona is spawned with.

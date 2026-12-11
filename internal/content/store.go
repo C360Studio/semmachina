@@ -766,6 +766,24 @@ func (s *Store) GetFailureDetail(ctx context.Context, ref Ref) (*FailureDetail, 
 	return detail, nil
 }
 
+// PutChronicleVignette validates and stores a chronicler vignette at
+// chronicle/<turnID>/vignette before the world.chronicle entity is created.
+func (s *Store) PutChronicleVignette(ctx context.Context, vignette *ChronicleVignette) (Ref, error) {
+	if vignette == nil {
+		return Ref{}, errors.New("cannot store a nil chronicle vignette")
+	}
+	return s.put(ctx, vocabulary.ChronicleVignetteRef, SubjectChronicle, vignette.TurnID, vignette)
+}
+
+// GetChronicleVignette reads and validates a stored chronicle vignette.
+func (s *Store) GetChronicleVignette(ctx context.Context, ref Ref) (*ChronicleVignette, error) {
+	vignette := &ChronicleVignette{}
+	if err := s.get(ctx, vocabulary.ChronicleVignetteRef, ref, vignette); err != nil {
+		return nil, err
+	}
+	return vignette, nil
+}
+
 // artifact is what this store can hold: something that states its own contract.
 //
 // Validate is required on the way IN and on the way OUT. In, because an

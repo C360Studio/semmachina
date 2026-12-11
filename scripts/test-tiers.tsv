@@ -2,6 +2,7 @@
 acceptance	internal/boot/boot_integration_test.go
 integration	cmd/bellweather-surface-stack/gateway_integration_test.go
 e2e	internal/e2e/bellweather_test.go
+e2e	internal/e2e/chronicler_test.go
 e2e	internal/e2e/delivery_test.go
 e2e	internal/e2e/experience_test.go
 e2e	internal/e2e/harness_test.go

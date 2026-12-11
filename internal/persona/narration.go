@@ -14,6 +14,7 @@ import (
 	"github.com/c360studio/semmachina/internal/graphio"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/projectioncontract"
+	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
 // NarrationStore is the durable home of a turn's prose.
@@ -95,12 +96,17 @@ func (e *NarrationExecutor) Execute(ctx context.Context, call ToolCall) (ToolRes
 		return internalFailure(call, "resolve the outcome band this narration voices", err)
 	}
 
-	args, err := parseNarrationArgs(call.Arguments)
+	args, salience, err := parseNarrationArgs(call.Arguments)
 	if err != nil {
 		return correctable(call, err), nil
 	}
 
-	narration := &content.Narration{TurnID: identity.TurnID, Band: band, Prose: args.Prose}
+	narration := &content.Narration{
+		TurnID:   identity.TurnID,
+		Band:     band,
+		Prose:    args.Prose,
+		Salience: salience,
+	}
 	if err := narration.Validate(); err != nil {
 		return correctable(call, err), nil
 	}
@@ -144,6 +150,7 @@ func (e *NarrationExecutor) Execute(ctx context.Context, call ToolCall) (ToolRes
 			"turn_id":       identity.TurnID,
 			"narration_ref": ref.String(),
 			"band":          string(band),
+			"salience":      string(salience),
 			"prose_bytes":   len(narration.Prose),
 		},
 	}, nil
@@ -152,17 +159,11 @@ func (e *NarrationExecutor) Execute(ctx context.Context, call ToolCall) (ToolRes
 // source names this tool as the producer of the triple it writes.
 func (e *NarrationExecutor) source() string { return sourceFor(RoleNarrator) }
 
-// narrationArgs is the tool's argument shape: prose, and deliberately nothing
-// else.
-//
-// The narration spec bounds the exit to "the prose reference and rule-opaque
-// metadata", and this engine's narrator emits no metadata at all. That is a
-// choice, not an omission: nothing in the slice reads narrator metadata, and a
-// field with no consumer in a closed exit vocabulary is how a closed vocabulary
-// stops meaning anything. When the chronicler (roadmap stage 4) needs salience
-// marks, they arrive with the consumer that reads them.
+// narrationArgs is the tool's argument shape: prose plus the narrator's closed
+// salience mark (which defaults to none when omitted).
 type narrationArgs struct {
-	Prose string `json:"prose"`
+	Prose    string  `json:"prose"`
+	Salience *string `json:"salience"`
 }
 
 // parseNarrationArgs decodes the narrator's arguments strictly.
@@ -172,14 +173,25 @@ type narrationArgs struct {
 // that emits `{"prose": "...", "effects": [...]}` must be told no — not have its
 // effects silently dropped while the call reports success, which is the shape
 // where the fiction and the world quietly disagree.
-func parseNarrationArgs(arguments map[string]any) (narrationArgs, error) {
+func parseNarrationArgs(arguments map[string]any) (narrationArgs, vocabulary.SalienceLevel, error) {
+	if raw, present := arguments["salience"]; present && raw == nil {
+		_, err := vocabulary.ParseSalienceLevel("")
+		return narrationArgs{}, "", err
+	}
 	var args narrationArgs
 	if err := decodeStrict(arguments, &args); err != nil {
-		return narrationArgs{}, fmt.Errorf(
-			"%w. This tool takes `prose` and nothing else: the outcome is already decided and already "+
-				"committed, so there is nothing here to propose", err)
+		return narrationArgs{}, "", fmt.Errorf(
+			"%w. This tool takes `prose` and closed `salience` and nothing else: the outcome is already "+
+				"decided and already committed, so there is nothing here to propose", err)
 	}
-	return args, nil
+	if args.Salience == nil {
+		return args, vocabulary.SalienceNone, nil
+	}
+	salience, err := vocabulary.ParseSalienceLevel(*args.Salience)
+	if err != nil {
+		return narrationArgs{}, "", err
+	}
+	return args, salience, nil
 }
 
 // narrationTriples projects the narration's single mark on the graph.

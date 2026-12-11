@@ -29,6 +29,8 @@ const (
 	EffectTargetContract         = "effect-target-state"
 	KnowledgeBirthContract       = "knowledge-birth"
 	RevelationBirthContract      = "revelation-birth"
+	SceneStateContract           = "scene-state"
+	ChronicleBirthContract       = "chronicle-birth"
 )
 
 // Projection targets identify a contract and one of its predicate groups.
@@ -54,6 +56,7 @@ var (
 	EffectTargetStatus        = Target{EffectTargetContract, "status"}
 	EffectTargetLocation      = Target{EffectTargetContract, "location"}
 	EffectTargetRelationships = Target{EffectTargetContract, "relationships"}
+	SceneSalience             = Target{SceneStateContract, "salience"}
 )
 
 func strings(predicates ...vocabulary.Predicate) []string {
@@ -77,6 +80,7 @@ func Contracts() []projection.Contract {
 	campaignType := types.Type{Domain: payload.Domain, Category: payload.CategoryCampaignEntity, Version: payload.SchemaVersion}
 	knowledgeType := types.Type{Domain: payload.Domain, Category: "knowledge_grant_entity", Version: payload.SchemaVersion}
 	revelationType := types.Type{Domain: payload.Domain, Category: "revelation_receipt_entity", Version: payload.SchemaVersion}
+	chronicleType := types.Type{Domain: payload.Domain, Category: payload.CategoryChronicleEntity, Version: payload.SchemaVersion}
 	return []projection.Contract{
 		{Name: CampaignBirthContract, MessageType: campaignType, EntityPattern: campaignPattern,
 			BirthPredicates: strings(vocabulary.CampaignSeedValue, vocabulary.CampaignTemplateID, vocabulary.CampaignExperiencePersonaPack, vocabulary.CampaignExperienceMechanicsPack)},
@@ -111,6 +115,28 @@ func Contracts() []projection.Contract {
 			EntityPattern: "*.*.*." + vocabulary.DomainEpistemic + ".knowledge.*", BirthPredicates: strings(vocabulary.WorldEntityKind, vocabulary.KnowledgeActorHolder, vocabulary.KnowledgeEvidenceRef)},
 		{Name: RevelationBirthContract, MessageType: revelationType,
 			EntityPattern: "*.*.*." + vocabulary.DomainEpistemic + ".revelation.*", BirthPredicates: strings(vocabulary.WorldEntityKind, vocabulary.RevelationEvidenceRef, vocabulary.RevelationActorHolder, vocabulary.RevelationTurnID, vocabulary.RevelationSourceActor, vocabulary.RevelationTestimonyRef)},
+		{Name: SceneStateContract, MessageType: worldType,
+			EntityPattern: "*.*.*." + vocabulary.DomainWorld + ".scene.*",
+			Groups:        []projection.PredicateGroup{group("salience", vocabulary.SceneSalienceLevel, vocabulary.SceneSalienceMarker, vocabulary.SceneSalienceTurn, vocabulary.SceneSalienceAt)}},
+		{Name: ChronicleBirthContract, MessageType: chronicleType,
+			EntityPattern: "*.*.*." + vocabulary.DomainWorld + ".chronicle.*",
+			BirthPredicates: strings(
+				vocabulary.WorldEntityKind,
+				vocabulary.WorldEntityName,
+				vocabulary.WorldEntityDescription,
+				vocabulary.ChronicleVignetteRef,
+				vocabulary.ChronicleEntrySequence,
+				vocabulary.ChronicleSalienceLevel,
+				vocabulary.ChronicleSalienceMarker,
+				vocabulary.ChronicleSourceScene,
+				vocabulary.ChronicleSourceLocation,
+				vocabulary.ChronicleSourceActor,
+				vocabulary.ChronicleProvenanceTurnID,
+				vocabulary.ChronicleProvenanceNarrationRef,
+				vocabulary.ChronicleProvenanceVerdictRef,
+				vocabulary.ChronicleProvenanceRollRef,
+				vocabulary.ChronicleProvenanceEffectsRef,
+			)},
 	}
 }
 

@@ -10,6 +10,11 @@
       "name": "narrator",
       "description": "The narrator, prose only, no mutation-capable tool. Matched the same way.",
       "match": {"model": "semmachina-mock-narrator"}
+    },
+    {
+      "name": "chronicler",
+      "description": "The background chronicler, recording salient completed turns into durable prose vignettes.",
+      "match": {"model": "semmachina-mock-chronicler"}
     }
   ],
   "scenarios": [
@@ -708,6 +713,312 @@
               "kind": "text",
               "content": "Rook could probably lever the winch, though Hollis might notice. Let's say it's a 7 or better to get through.",
               "usage": {"prompt_tokens": 1240, "completion_tokens": 34}
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "chronicler-sequence",
+      "description": "Three completed turns on starter: (1) an eligible no-roll turn elevated by narrator salience 'moderate' with absent roll-ref, (2) an ordinary unchronicled turn leaving a ledger-sequence gap, and (3) a pinned modified natural-12 high-risk turn that also marks Hollis dead while narrator marks 'high', proving deterministic first-matching pack-rule marker selection ('character-death' before 'critical-outcome'), ObjectStore-first chronicle birth, spend attribution, numeric ledger-sequence Markdown export (0001 and 0003), and zero-model-call startup file repair.",
+      "scripts": [
+        {
+          "role": "adjudicator",
+          "steps": [
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1120, "completion_tokens": 90},
+              "tool_calls": [
+                {
+                  "name": "submit_verdict",
+                  "arguments": {
+                    "scalars": {
+                      "plausibility": "certain",
+                      "risk": "none",
+                      "consequence": "none",
+                      "requires_roll": false
+                    },
+                    "modifiers": [],
+                    "bands": {
+                      "auto": [
+                        {
+                          "type": "add_relationship",
+                          "target": "c360.local.world1.world.character.rook",
+                          "relation": "carries",
+                          "object": "c360.local.world1.world.item.rations"
+                        }
+                      ]
+                    },
+                    "rationale": "The supper sits unguarded within reach; no roll is needed."
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1100, "completion_tokens": 80},
+              "tool_calls": [
+                {
+                  "name": "submit_verdict",
+                  "arguments": {
+                    "scalars": {
+                      "plausibility": "certain",
+                      "risk": "none",
+                      "consequence": "none",
+                      "requires_roll": false
+                    },
+                    "modifiers": [],
+                    "bands": {
+                      "auto": []
+                    },
+                    "rationale": "Listening to the rain under the arch changes nothing."
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1260, "completion_tokens": 180},
+              "tool_calls": [
+                {
+                  "name": "submit_verdict",
+                  "arguments": {
+                    "scalars": {
+                      "plausibility": "plausible",
+                      "risk": "high",
+                      "consequence": "harm",
+                      "requires_roll": true
+                    },
+                    "modifiers": [
+                      {"source": "equipment", "value": 1, "note": "the crowbar bites on the winch housing"}
+                    ],
+                    "bands": {
+                      "miss": [
+                        {
+                          "type": "set_status",
+                          "target": "c360.local.world1.world.character.rook",
+                          "status": "wounded"
+                        }
+                      ],
+                      "partial": [
+                        {
+                          "type": "set_attribute",
+                          "target": "c360.local.world1.world.character.rook",
+                          "attribute": "stamina",
+                          "value": 4
+                        }
+                      ],
+                      "full": [
+                        {
+                          "type": "set_status",
+                          "target": "c360.local.world1.world.character.hollis",
+                          "status": "dead"
+                        }
+                      ]
+                    },
+                    "rationale": "Dropping the counterweight onto the sentry puts lethal force on a single lever throw."
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "narrator",
+          "steps": [
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 940, "completion_tokens": 76},
+              "tool_calls": [
+                {
+                  "name": "submit_narration",
+                  "arguments": {
+                    "prose": "Rook tucks the warm loaf inside his coat, committing himself to the road ahead.",
+                    "salience": "moderate"
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 920, "completion_tokens": 64},
+              "tool_calls": [
+                {
+                  "name": "submit_narration",
+                  "arguments": {
+                    "prose": "Rain drips steadily from the iron portcullis while nobody moves.",
+                    "salience": "none"
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1020, "completion_tokens": 92},
+              "tool_calls": [
+                {
+                  "name": "submit_narration",
+                  "arguments": {
+                    "prose": "The winch pawl snaps clean and the counterweight drops; Hollis falls beside the cold iron drum and does not rise.",
+                    "salience": "high"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "chronicler",
+          "steps": [
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1340, "completion_tokens": 140},
+              "tool_calls": [
+                {
+                  "name": "submit_chronicle",
+                  "arguments": {
+                    "title": "Bread Taken at Dusk",
+                    "summary": "Rook claims the gatehouse rations before committing to the road.",
+                    "prose": "At dusk beneath the dripping gatehouse arch, Rook slipped the sentry's warm bread beneath his coat and chose the northern road."
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1480, "completion_tokens": 165},
+              "tool_calls": [
+                {
+                  "name": "submit_chronicle",
+                  "arguments": {
+                    "title": "Hollis's Last Watch",
+                    "summary": "Hollis falls dead beside the shattered gatehouse winch.",
+                    "prose": "When the iron pawl gave way, the counterweight thundered down through lantern smoke, ending Hollis's watch on the wet cobbles."
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "chronicler-dedup-and-exhaustion",
+      "description": "Two salient completed turns exercising PERSONA_DISPATCH background deduplication: turn 1 succeeds once when two copies of chronicler-<turn1> sit on AGENT before entity birth, and turn 2 exhausts ChroniclerMaxIterations=2 in prose without calling submit_chronicle, leaving turn 2 complete while consuming chronicler-<turn2> so a post-failure duplicate delivery buys zero extra provider calls.",
+      "scripts": [
+        {
+          "role": "adjudicator",
+          "steps": [
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1100, "completion_tokens": 80},
+              "tool_calls": [
+                {
+                  "name": "submit_verdict",
+                  "arguments": {
+                    "scalars": {
+                      "plausibility": "certain",
+                      "risk": "none",
+                      "consequence": "none",
+                      "requires_roll": false
+                    },
+                    "modifiers": [],
+                    "bands": {
+                      "auto": [
+                        {
+                          "type": "add_relationship",
+                          "target": "c360.local.world1.world.character.rook",
+                          "relation": "carries",
+                          "object": "c360.local.world1.world.item.rations"
+                        }
+                      ]
+                    },
+                    "rationale": "Unguarded supper within reach."
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1100, "completion_tokens": 80},
+              "tool_calls": [
+                {
+                  "name": "submit_verdict",
+                  "arguments": {
+                    "scalars": {
+                      "plausibility": "certain",
+                      "risk": "none",
+                      "consequence": "none",
+                      "requires_roll": false
+                    },
+                    "modifiers": [],
+                    "bands": {
+                      "auto": []
+                    },
+                    "rationale": "A quiet vow at the gate."
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "narrator",
+          "steps": [
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 920, "completion_tokens": 70},
+              "tool_calls": [
+                {
+                  "name": "submit_narration",
+                  "arguments": {
+                    "prose": "Rook claims the rations as the gatehouse bell tolls once.",
+                    "salience": "high"
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 920, "completion_tokens": 70},
+              "tool_calls": [
+                {
+                  "name": "submit_narration",
+                  "arguments": {
+                    "prose": "Rook swears under the iron arch that he will not return.",
+                    "salience": "high"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "role": "chronicler",
+          "steps": [
+            {
+              "kind": "tool_call",
+              "usage": {"prompt_tokens": 1300, "completion_tokens": 130},
+              "tool_calls": [
+                {
+                  "name": "submit_chronicle",
+                  "arguments": {
+                    "title": "The Tolling Bell",
+                    "summary": "Rook takes the rations beneath the single toll of the gatehouse bell.",
+                    "prose": "One stroke of the gatehouse bell echoed down the wet road as Rook took the rations and turned north."
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "text",
+              "content": "I am drafting notes instead of calling submit_chronicle on iteration 1.",
+              "usage": {"prompt_tokens": 1300, "completion_tokens": 30}
+            },
+            {
+              "kind": "text",
+              "content": "Still answering in prose on iteration 2 so ChroniclerMaxIterations exhausts.",
+              "usage": {"prompt_tokens": 1350, "completion_tokens": 30}
             }
           ]
         }

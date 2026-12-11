@@ -152,9 +152,11 @@ const (
 	SubjectTurn SubjectKind = "turn"
 	// SubjectRevelation stores private testimony by deterministic testimony identity.
 	SubjectRevelation SubjectKind = "revelation"
+	// SubjectChronicle stores salient turn vignettes under chronicle/<turnID>/vignette.
+	SubjectChronicle SubjectKind = "chronicle"
 )
 
-var subjectKinds = []SubjectKind{SubjectTurn, SubjectRevelation}
+var subjectKinds = []SubjectKind{SubjectTurn, SubjectRevelation, SubjectChronicle}
 
 // SubjectKinds returns the closed subject-kind set.
 func SubjectKinds() []SubjectKind { return slices.Clone(subjectKinds) }

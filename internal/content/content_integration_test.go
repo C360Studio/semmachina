@@ -341,3 +341,66 @@ func TestIntegration_AFailureDetailIsResolvableFromItsReference(t *testing.T) {
 		t.Fatalf("the resolved detail reads %+v", got)
 	}
 }
+
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+func TestIntegration_ClaimTurnProjectionBytesLinearizesAcrossRetriesAndConcurrentHandles(t *testing.T) {
+	bucket := testBucket(t)
+	firstStore, _ := liveStore(t, bucket)
+	secondStore, _ := liveStore(t, bucket)
+
+	// Large (>8 KiB MaxCompanionDecisionBytes) valid JSON payloads prove that
+	// content-addressed ObjectStore + 64-byte digest claim handles full-sized
+	// projections up to MaxTurnProjectionBytes without hitting the KV claim ceiling.
+	padding := bytes.Repeat([]byte("a"), 12<<10)
+	projRoomA := []byte(fmt.Sprintf(`{"purpose":"narrator","turn_id":"turn-proj-live","location_id":"room-a","pad":%q}`, padding))
+	projRoomB := []byte(fmt.Sprintf(`{"purpose":"narrator","turn_id":"turn-proj-live","location_id":"room-b","pad":%q}`, padding))
+
+	start := make(chan struct{})
+	type outcome struct {
+		winner []byte
+		err    error
+	}
+	outcomes := make(chan outcome, 2)
+	go func() {
+		<-start
+		w, err := firstStore.ClaimTurnProjectionBytes(t.Context(), "turn-proj-live", projRoomA)
+		outcomes <- outcome{winner: w, err: err}
+	}()
+	go func() {
+		<-start
+		w, err := secondStore.ClaimTurnProjectionBytes(t.Context(), "turn-proj-live", projRoomB)
+		outcomes <- outcome{winner: w, err: err}
+	}()
+	close(start)
+
+	out1 := <-outcomes
+	out2 := <-outcomes
+	if out1.err != nil || out2.err != nil {
+		t.Fatalf("concurrent ClaimTurnProjectionBytes errors: (%v, %v)", out1.err, out2.err)
+	}
+	if !bytes.Equal(out1.winner, out2.winner) {
+		t.Fatal("independent NATS handles returned different winning turn projections")
+	}
+
+	freshStore, _ := liveStore(t, bucket)
+	stored, err := freshStore.GetTurnProjectionBytes(t.Context(), "turn-proj-live")
+	if err != nil {
+		t.Fatalf("GetTurnProjectionBytes: %v", err)
+	}
+	if !bytes.Equal(stored, out1.winner) {
+		t.Fatal("stored turn projection disagreed with claimed winner")
+	}
+
+	// Sequential retry with the losing room MUST return the winning room rather than replacing it.
+	loser := projRoomB
+	if bytes.Equal(out1.winner, projRoomB) {
+		loser = projRoomA
+	}
+	retryWinner, err := freshStore.ClaimTurnProjectionBytes(t.Context(), "turn-proj-live", loser)
+	if err != nil {
+		t.Fatalf("retry ClaimTurnProjectionBytes: %v", err)
+	}
+	if !bytes.Equal(retryWinner, out1.winner) {
+		t.Fatal("retry replaced original winning turn projection on real NATS ObjectStore")
+	}
+}

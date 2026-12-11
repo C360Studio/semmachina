@@ -97,6 +97,7 @@ func newIdentityGuardTestRunner(t *testing.T, chat *countingChatClient) *Runner 
 			CapabilityNarration:    {Preferred: []string{"mock"}},
 			CapabilityCasekeeping:  {Preferred: []string{"mock"}},
 			CapabilityCompanion:    {Preferred: []string{"mock"}},
+			CapabilityChronicling:  {Preferred: []string{"mock"}},
 		},
 		Defaults: model.DefaultsConfig{Model: "mock"},
 	}

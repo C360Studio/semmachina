@@ -45,12 +45,13 @@ const (
 	EntityKindKnowledge     EntityKind = "knowledge"
 	EntityKindRevelation    EntityKind = "revelation"
 	EntityKindCompanionBond EntityKind = "companion-bond"
+	EntityKindChronicle     EntityKind = "chronicle"
 )
 
 var entityKindEnum = newEnum(KindEntityKind,
 	EntityKindCharacter, EntityKindItem, EntityKindScene, EntityKindLocation, EntityKindPlayer,
 	EntityKindCase, EntityKindEvidence, EntityKindEvent, EntityKindBelief,
-	EntityKindKnowledge, EntityKindRevelation, EntityKindCompanionBond)
+	EntityKindKnowledge, EntityKindRevelation, EntityKindCompanionBond, EntityKindChronicle)
 
 // EntityKinds returns the closed entity-kind set.
 func EntityKinds() []EntityKind { return entityKindEnum.all() }
@@ -76,12 +77,12 @@ func ParseEntityKind(s string) (EntityKind, error) { return entityKindEnum.parse
 // returning false rather than an empty list.
 var worldFactSubjectKinds = map[Predicate][]EntityKind{
 	WorldEntityName: {EntityKindCharacter, EntityKindItem, EntityKindScene, EntityKindLocation, EntityKindPlayer,
-		EntityKindCase, EntityKindEvidence, EntityKindEvent},
+		EntityKindCase, EntityKindEvidence, EntityKindEvent, EntityKindChronicle},
 	WorldEntityKind: {EntityKindCharacter, EntityKindItem, EntityKindScene, EntityKindLocation, EntityKindPlayer,
 		EntityKindCase, EntityKindEvidence, EntityKindEvent, EntityKindBelief, EntityKindKnowledge,
-		EntityKindRevelation, EntityKindCompanionBond},
+		EntityKindRevelation, EntityKindCompanionBond, EntityKindChronicle},
 	WorldEntityDescription: {EntityKindCharacter, EntityKindItem, EntityKindScene, EntityKindLocation, EntityKindPlayer,
-		EntityKindCase, EntityKindEvidence, EntityKindEvent, EntityKindBelief},
+		EntityKindCase, EntityKindEvidence, EntityKindEvent, EntityKindBelief, EntityKindChronicle},
 
 	PlayerCharacterCurrent: {EntityKindPlayer},
 
@@ -146,6 +147,22 @@ var worldFactSubjectKinds = map[Predicate][]EntityKind{
 	CompanionBondPolicy:             {EntityKindCompanionBond},
 	CompanionBondHintLevel:          {EntityKindCompanionBond},
 	CompanionBondHintResetRevision:  {EntityKindCompanionBond},
+	SceneSalienceLevel:              {EntityKindScene},
+	SceneSalienceMarker:             {EntityKindScene},
+	SceneSalienceTurn:               {EntityKindScene},
+	SceneSalienceAt:                 {EntityKindScene},
+	ChronicleVignetteRef:            {EntityKindChronicle},
+	ChronicleEntrySequence:          {EntityKindChronicle},
+	ChronicleSalienceLevel:          {EntityKindChronicle},
+	ChronicleSalienceMarker:         {EntityKindChronicle},
+	ChronicleSourceScene:            {EntityKindChronicle},
+	ChronicleSourceLocation:         {EntityKindChronicle},
+	ChronicleSourceActor:            {EntityKindChronicle},
+	ChronicleProvenanceTurnID:       {EntityKindChronicle},
+	ChronicleProvenanceNarrationRef: {EntityKindChronicle},
+	ChronicleProvenanceVerdictRef:   {EntityKindChronicle},
+	ChronicleProvenanceRollRef:      {EntityKindChronicle},
+	ChronicleProvenanceEffectsRef:   {EntityKindChronicle},
 }
 
 // referenceObjectKinds records which entity kinds may be the OBJECT of each
@@ -193,6 +210,9 @@ var referenceObjectKinds = map[Predicate][]EntityKind{
 	RevelationSourceActor:   {EntityKindCharacter},
 	CompanionBondPlayer:     {EntityKindPlayer},
 	CompanionBondCharacter:  {EntityKindCharacter},
+	ChronicleSourceScene:    {EntityKindScene},
+	ChronicleSourceLocation: {EntityKindLocation},
+	ChronicleSourceActor:    {EntityKindCharacter},
 }
 
 // sceneMembershipPredicates is the closed set of edges that put an entity at a
@@ -272,7 +292,7 @@ func IsMultiValued(p Predicate) bool {
 	if slices.Contains([]Predicate{
 		CaseMemberSuspect, CaseMemberEvidence, CaseMemberTimeline,
 		EvidenceRevealKindPredicate, EvidenceRevealTarget,
-		LocationRelationConnectsTo,
+		LocationRelationConnectsTo, ChronicleSourceActor,
 	}, p) {
 		return true
 	}
@@ -369,6 +389,7 @@ var entityKindDomains = map[EntityKind]string{
 	EntityKindKnowledge:     DomainEpistemic,
 	EntityKindRevelation:    DomainEpistemic,
 	EntityKindCompanionBond: DomainCompanion,
+	EntityKindChronicle:     DomainWorld,
 }
 
 // DomainForKind returns the ADR-102 domain segment for a registered EntityKind.

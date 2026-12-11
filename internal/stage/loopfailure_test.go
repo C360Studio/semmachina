@@ -277,13 +277,14 @@ func TestLoopFailureWatcher_IgnoresALoopThatIsNotThisEngines(t *testing.T) {
 	}
 }
 
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestLoopFailureWatcher_RefusesALoopClaimingARoleThisEngineDoesNotRun(t *testing.T) {
 	failer := &fakeFailer{}
 	watcher := newLoopFailureWatcher(t, failer, &fakeDetails{})
 
 	event := &payload.LoopFailedEvent{
-		LoopID: "loop-1", TaskID: "chronicler-" + testTurnID,
-		Reason: stage.ReasonMaxIterations, Role: "chronicler", Iterations: 3, Metadata: engineMetadata(),
+		LoopID: "loop-1", TaskID: "cartographer-" + testTurnID,
+		Reason: stage.ReasonMaxIterations, Role: "cartographer", Iterations: 3, Metadata: engineMetadata(),
 	}
 	data, err := json.Marshal(message.NewBaseMessage(event.Schema(), event, "agentic-loop"))
 	if err != nil {
@@ -302,6 +303,37 @@ func TestLoopFailureWatcher_RefusesALoopClaimingARoleThisEngineDoesNotRun(t *tes
 	}
 	if len(failer.failures) != 0 {
 		t.Error("an unknown role still failed a turn")
+	}
+}
+
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
+func TestLoopFailureWatcher_IgnoresBackgroundChroniclerWithoutFailingTurn(t *testing.T) {
+	for _, reason := range []string{stage.ReasonMaxIterations, "model_error", "tool_error", "timeout"} {
+		t.Run(reason, func(t *testing.T) {
+			failer := &fakeFailer{}
+			details := &fakeDetails{}
+			watcher := newLoopFailureWatcher(t, failer, details)
+
+			event := &payload.LoopFailedEvent{
+				LoopID:     "chronicler-" + testTurnID,
+				TaskID:     "chronicler-" + testTurnID,
+				Reason:     reason,
+				Role:       string(persona.RoleChronicler),
+				Iterations: persona.ChroniclerMaxIterations,
+				Error:      "chronicler failure",
+				Metadata:   engineMetadata(),
+			}
+			data, err := json.Marshal(message.NewBaseMessage(event.Schema(), event, persona.RunnerSource))
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			if err := watcher.Handle(t.Context(), data); err != nil {
+				t.Fatalf("Handle(%s): %v", reason, err)
+			}
+			if len(failer.failures) != 0 {
+				t.Fatalf("background chronicler failure (%s) failed %d completed turn(s)", reason, len(failer.failures))
+			}
+		})
 	}
 }
 
@@ -446,10 +478,12 @@ func TestAgentStreamConfig_StatesEveryEvictionLimit(t *testing.T) {
 // upstream adding a lane on this stream fails here rather than at somebody's
 // first live turn.
 // spec: runtime-composition / Owned bounded persona runner
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestAgentStreamConfig_CapturesEverySubjectThePersonaRunnerUses(t *testing.T) {
 	subjects := stage.AgentStreamConfig().Subjects
 	required := []string{
 		persona.TaskSubjectFilter,
+		persona.BackgroundTaskSubjectFilter,
 		stage.LoopFailedSubject,
 		persona.SpendSubjectFilter,
 	}

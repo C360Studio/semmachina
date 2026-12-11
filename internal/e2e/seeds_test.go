@@ -214,3 +214,39 @@ func TestPinnedBandFixtures_CoverEveryRollBandExactlyOnce(t *testing.T) {
 		}
 	}
 }
+
+const (
+	chroniclerSeqWorldNS  = "e2echronseq"
+	chroniclerNat12Key    = "chron-nat12-022"
+	chroniclerNat12TurnID = "turn-5I6I2KNIL3HQHAFIG4ARFK3UXOSEWXTRBTEZJ4L2XSCALIY22JXQ"
+)
+
+// spec: chronicler / Closed scene salience vocabulary and ordered turn-bound pack rule evaluation
+func TestPinnedChroniclerNaturalTwelveFixture_RollsModifiedThirteen(t *testing.T) {
+	seed := pinnedSeed(t)
+	roller, err := dice.NewRoller(vocabulary.Mechanic2d6PbtaV1)
+	if err != nil {
+		t.Fatalf("dice.NewRoller: %v", err)
+	}
+	mods := []payload.Modifier{
+		{Source: vocabulary.ModifierEquipment, Value: 1, Note: "the crowbar bites on the winch housing"},
+	}
+	playerID := "c360.local." + chroniclerSeqWorldNS + ".world.player." + playerLocalID
+	actionID, err := gateway.ActionIDFor(playerID, chroniclerNat12Key)
+	if err != nil {
+		t.Fatalf("gateway.ActionIDFor: %v", err)
+	}
+	turnID := payload.TurnIDForAction(actionID)
+	if turnID != chroniclerNat12TurnID {
+		t.Fatalf("derived turnID = %q, want pinned %q", turnID, chroniclerNat12TurnID)
+	}
+	campaignID := "c360.local." + chroniclerSeqWorldNS + ".engine.campaign.main"
+	roll, err := roller.Roll(seed, campaignID, turnID, mods)
+	if err != nil {
+		t.Fatalf("roller.Roll: %v", err)
+	}
+	if len(roll.Dice) != 2 || roll.Dice[0] != 6 || roll.Dice[1] != 6 || roll.ModifierTotal != 1 ||
+		roll.Total != 13 || roll.Band != vocabulary.BandFull {
+		t.Fatalf("pinned natural-12 roll = %+v, want Dice=[6 6] ModifierTotal=1 Total=13 Band=full", roll)
+	}
+}

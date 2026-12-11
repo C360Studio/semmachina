@@ -650,3 +650,169 @@ func TestNewStore_RefusesAnInstanceNameTheReferenceBudgetCannotCarry(t *testing.
 		}
 	}
 }
+
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+// spec: narration / Closed exit contract
+func TestChronicleVignetteAndNarrationSalience_RoundTripAndValidate(t *testing.T) {
+	store, _ := newTestStore(t)
+	turnID := "turn-act-1"
+	turnEntityID := compose(t, "turn", turnID)
+	chronicleID := compose(t, "chronicle", turnID)
+
+	vignette := &content.ChronicleVignette{
+		TurnID:         turnID,
+		ChronicleID:    chronicleID,
+		Sequence:       3,
+		Title:          "The Gatehouse Falls",
+		Summary:        "Rook levered the gate open under sentry fire.",
+		Prose:          "Iron groaned against stone until the gatehouse bar finally snapped.",
+		SalienceLevel:  vocabulary.SalienceHigh,
+		SalienceMarker: vocabulary.SalienceMarkerCriticalOutcome,
+	}
+	ref, err := store.PutChronicleVignette(t.Context(), vignette)
+	if err != nil {
+		t.Fatalf("PutChronicleVignette: %v", err)
+	}
+	if ref.Key != "chronicle/turn-act-1/vignette" {
+		t.Fatalf("vignette key = %q, want chronicle/turn-act-1/vignette", ref.Key)
+	}
+	got, err := store.GetChronicleVignette(t.Context(), ref)
+	if err != nil {
+		t.Fatalf("GetChronicleVignette: %v", err)
+	}
+	if *got != *vignette {
+		t.Fatalf("round-trip vignette = %+v, want %+v", got, vignette)
+	}
+
+	// Reject malformed vignettes before writing to ObjectStore.
+	badCases := map[string]func(*content.ChronicleVignette){
+		"zero sequence": func(v *content.ChronicleVignette) { v.Sequence = 0 },
+		"blank title":   func(v *content.ChronicleVignette) { v.Title = "  " },
+		"oversize summary": func(v *content.ChronicleVignette) {
+			v.Summary = strings.Repeat("s", content.MaxChronicleSummaryBytes+1)
+		},
+		"none salience level":  func(v *content.ChronicleVignette) { v.SalienceLevel = vocabulary.SalienceNone },
+		"none salience marker": func(v *content.ChronicleVignette) { v.SalienceMarker = vocabulary.SalienceMarkerNone },
+		"mismatched chronicle entity": func(v *content.ChronicleVignette) {
+			v.ChronicleID = compose(t, "chronicle", "turn-act-other")
+		},
+	}
+	for name, mutate := range badCases {
+		t.Run(name, func(t *testing.T) {
+			cp := *vignette
+			mutate(&cp)
+			if _, err := store.PutChronicleVignette(t.Context(), &cp); err == nil {
+				t.Fatalf("PutChronicleVignette accepted %s", name)
+			}
+		})
+	}
+
+	// Legacy Narration JSON without salience normalizes to none on readback.
+	legacyNarration := &content.Narration{
+		TurnID: turnID,
+		Band:   vocabulary.BandFull,
+		Prose:  "The gate gives way.",
+	}
+	nRef, err := store.PutNarration(t.Context(), turnEntityID, legacyNarration)
+	if err != nil {
+		t.Fatalf("PutNarration: %v", err)
+	}
+	gotNarration, err := store.GetNarration(t.Context(), nRef)
+	if err != nil {
+		t.Fatalf("GetNarration: %v", err)
+	}
+	if gotNarration.Salience != vocabulary.SalienceNone {
+		t.Fatalf("legacy narration Salience = %q, want none", gotNarration.Salience)
+	}
+}
+
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+func TestTurnProjectionBytes_RoundTripAndContractValidation(t *testing.T) {
+	store, backend := newTestStore(t)
+	turnID := "turn-act-proj"
+	first := []byte(`{"purpose":"narrator","turn_id":"turn-act-proj","location_id":"loc-original"}`)
+	second := []byte(`{"purpose":"narrator","turn_id":"turn-act-proj","location_id":"loc-changed"}`)
+
+	if _, err := store.GetTurnProjectionBytes(t.Context(), turnID); !errors.Is(err, content.ErrArtifactNotFound) {
+		t.Fatalf("absent turn projection err = %v, want ErrArtifactNotFound", err)
+	}
+	claimedFirst, err := store.ClaimTurnProjectionBytes(t.Context(), turnID, first)
+	if err != nil {
+		t.Fatalf("ClaimTurnProjectionBytes(first): %v", err)
+	}
+	if string(claimedFirst) != string(first) {
+		t.Fatalf("first claim returned %q, want %q", claimedFirst, first)
+	}
+
+	// Retry with changed room/cast MUST preserve and return the original winning projection!
+	claimedSecond, err := store.ClaimTurnProjectionBytes(t.Context(), turnID, second)
+	if err != nil {
+		t.Fatalf("ClaimTurnProjectionBytes(second): %v", err)
+	}
+	if string(claimedSecond) != string(first) {
+		t.Fatalf("retry replaced original narrator projection: got %q, want %q", claimedSecond, first)
+	}
+	got, err := store.GetTurnProjectionBytes(t.Context(), turnID)
+	if err != nil {
+		t.Fatalf("GetTurnProjectionBytes: %v", err)
+	}
+	if string(got) != string(first) {
+		t.Fatalf("stored turn projection bytes = %q, want original winner %q", got, first)
+	}
+
+	// Concurrent claims on a fresh turn converge on one winner across all contenders.
+	const raceTurnID = "turn-act-race"
+	contenderA := []byte(`{"purpose":"narrator","turn_id":"turn-act-race","location_id":"room-a"}`)
+	contenderB := []byte(`{"purpose":"narrator","turn_id":"turn-act-race","location_id":"room-b"}`)
+	start := make(chan struct{})
+	results := make(chan string, 2)
+	errs := make(chan error, 2)
+	for _, candidate := range [][]byte{contenderA, contenderB} {
+		go func(cand []byte) {
+			<-start
+			win, claimErr := store.ClaimTurnProjectionBytes(t.Context(), raceTurnID, cand)
+			if claimErr != nil {
+				errs <- claimErr
+				return
+			}
+			results <- string(win)
+		}(candidate)
+	}
+	close(start)
+	var winners []string
+	for range 2 {
+		select {
+		case claimErr := <-errs:
+			t.Fatalf("concurrent ClaimTurnProjectionBytes failed: %v", claimErr)
+		case w := <-results:
+			winners = append(winners, w)
+		}
+	}
+	if winners[0] != winners[1] {
+		t.Fatalf("concurrent contenders diverged: %q vs %q", winners[0], winners[1])
+	}
+	persistedWinner, err := store.GetTurnProjectionBytes(t.Context(), raceTurnID)
+	if err != nil || string(persistedWinner) != winners[0] {
+		t.Fatalf("GetTurnProjectionBytes after race = (%q, %v), want %q", persistedWinner, err, winners[0])
+	}
+
+	if _, err := store.ClaimTurnProjectionBytes(t.Context(), turnID, []byte("not-json")); err == nil {
+		t.Fatal("ClaimTurnProjectionBytes accepted invalid JSON")
+	}
+
+	// Tampered blob bytes fail closed on SHA-256 verification.
+	claimKey, err := content.TurnProjectionKey(turnID)
+	if err != nil {
+		t.Fatalf("TurnProjectionKey: %v", err)
+	}
+	digestBytes, err := backend.Get(t.Context(), claimKey)
+	if err != nil {
+		t.Fatalf("read claim digest: %v", err)
+	}
+	if err := backend.Put(t.Context(), claimKey+"/"+string(digestBytes), second); err != nil {
+		t.Fatalf("tamper blob: %v", err)
+	}
+	if _, err := store.GetTurnProjectionBytes(t.Context(), turnID); !errors.Is(err, content.ErrArtifactCorrupt) {
+		t.Fatalf("tampered projection blob err = %v, want ErrArtifactCorrupt", err)
+	}
+}

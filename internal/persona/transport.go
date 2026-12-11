@@ -17,6 +17,15 @@ const (
 	// TaskSubjectFilter is the subject filter bound by persona.Runner and
 	// inspected by resume.WorkQueues.
 	TaskSubjectFilter = TaskSubjectPrefix + "*"
+	// BackgroundTaskSubjectPrefix is the per-role subject prefix for serialized
+	// background persona tasks (such as chronicler) invisible to resume.WorkQueues.
+	BackgroundTaskSubjectPrefix = "agent.background."
+	// BackgroundTaskSubjectFilter is the subject filter bound by persona.Runner's
+	// serialized background consumer on AGENT.
+	BackgroundTaskSubjectFilter = BackgroundTaskSubjectPrefix + "*"
+	// BackgroundRunnerConsumerName is the durable consumer name bound on AGENT for
+	// serialized background persona tasks.
+	BackgroundRunnerConsumerName = "semmachina-persona-background"
 	// AgentSubjectFilter captures all persona runner subjects (tasks, spend,
 	// and failures) on the AGENT stream.
 	AgentSubjectFilter = "agent.>"
@@ -31,3 +40,6 @@ func AgentStreamSubjects() []string {
 
 // TaskSubjectFor returns the subject a role's tasks are published on.
 func TaskSubjectFor(role Role) string { return TaskSubjectPrefix + string(role) }
+
+// BackgroundTaskSubjectFor returns the background subject a role's tasks are published on.
+func BackgroundTaskSubjectFor(role Role) string { return BackgroundTaskSubjectPrefix + string(role) }

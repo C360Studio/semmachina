@@ -389,6 +389,7 @@ func TestStarterWorld_ResolvesIntoAValidPlan(t *testing.T) {
 	}
 }
 
+// spec: experience-packs / Mechanics packs declare optional salience thresholds and ordered turn-bound rules
 func TestStarterWorld_DeclaresTwoSelectableExperiencePairs(t *testing.T) {
 	pkg := starterPackage(t)
 	if pkg.Catalog.DefaultPersonaPack != "default" || pkg.Catalog.DefaultMechanicsPack != "default" {
@@ -397,10 +398,12 @@ func TestStarterWorld_DeclaresTwoSelectableExperiencePairs(t *testing.T) {
 	}
 	wantPersonas := map[string][]string{
 		"default": {
-			"personas/adjudicator.json", "personas/companion.json", "personas/narrator.json",
+			"personas/adjudicator.json", "personas/chronicler.json",
+			"personas/companion.json", "personas/narrator.json",
 		},
 		"alternate": {
-			"personas/adjudicator.json", "personas/companion.json", "personas/narrator-alternate.json",
+			"personas/adjudicator.json", "personas/chronicler.json",
+			"personas/companion.json", "personas/narrator-alternate.json",
 		},
 	}
 	wantMechanics := map[string][]string{
@@ -420,9 +423,10 @@ func TestStarterWorld_DeclaresTwoSelectableExperiencePairs(t *testing.T) {
 
 	for _, tc := range []struct {
 		pack, narrator, marker, absentMarker, mechanic string
+		threshold                                      vocabulary.SalienceThreshold
 	}{
-		{"default", "personas/narrator.json", "[starter-narrator:plain]", "[starter-narrator:alternate]", "rules/10-wounded-earns-mercy.json"},
-		{"alternate", "personas/narrator-alternate.json", "[starter-narrator:alternate]", "[starter-narrator:plain]", "rules/20-wounded-drops-gear.json"},
+		{"default", "personas/narrator.json", "[starter-narrator:plain]", "[starter-narrator:alternate]", "rules/10-wounded-earns-mercy.json", vocabulary.SalienceThresholdModerate},
+		{"alternate", "personas/narrator-alternate.json", "[starter-narrator:alternate]", "[starter-narrator:plain]", "rules/20-wounded-drops-gear.json", vocabulary.SalienceThresholdHigh},
 	} {
 		plan, err := pkg.Resolve(world.InstanceConfig{
 			Org: "c360", Platform: "dep1", WorldNS: "fixture-" + tc.pack,
@@ -433,7 +437,8 @@ func TestStarterWorld_DeclaresTwoSelectableExperiencePairs(t *testing.T) {
 			t.Fatalf("resolve %s experience: %v", tc.pack, err)
 		}
 		if plan.Experience.PersonaPack != tc.pack || plan.Experience.MechanicsPack != tc.pack ||
-			!slices.Equal(plan.Experience.MechanicsFiles, []string{tc.mechanic}) {
+			!slices.Equal(plan.Experience.MechanicsFiles, []string{tc.mechanic}) ||
+			plan.Experience.SalienceThreshold != tc.threshold || len(plan.Experience.SalienceRules) == 0 {
 			t.Errorf("resolved %s experience = %+v", tc.pack, plan.Experience)
 		}
 		data, err := fs.ReadFile(mustStarterFS(t), tc.narrator)

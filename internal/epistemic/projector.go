@@ -388,10 +388,14 @@ func publicProjection(view *scene.View, purpose Purpose) *Projection {
 		turnPredicates = narrationTurnPredicates
 	}
 	projection := &Projection{
-		Purpose: purpose, TurnID: view.TurnID, TurnEntityID: view.TurnEntityID, SceneID: view.SceneID,
+		Purpose: purpose, TurnID: view.TurnID, TurnEntityID: view.TurnEntityID,
+		SceneID: view.SceneID, LocationID: view.LocationID,
 		Actor: Actor{PlayerID: view.Actor.PlayerID, CharacterID: view.Actor.CharacterID},
 		Turn:  projectSceneEntity(view.Turn, turnPredicates),
 		Scene: projectSceneEntity(view.Scene, publicWorldPredicates),
+	}
+	if view.Location.ID != "" && publicEntityKind(view.Location) {
+		projection.Neighbours = append(projection.Neighbours, projectSceneEntity(view.Location, publicWorldPredicates))
 	}
 	for _, member := range view.Members {
 		if publicEntityKind(member) {
@@ -454,7 +458,8 @@ func publicEntityKind(entity scene.Entity) bool {
 	}
 	switch vocabulary.EntityKind(kind) {
 	case vocabulary.EntityKindCharacter, vocabulary.EntityKindItem,
-		vocabulary.EntityKindScene, vocabulary.EntityKindPlayer:
+		vocabulary.EntityKindScene, vocabulary.EntityKindLocation,
+		vocabulary.EntityKindPlayer, vocabulary.EntityKindChronicle:
 		return true
 	default:
 		return false
@@ -534,6 +539,8 @@ var publicWorldPredicates = predicateSet(
 	vocabulary.PlayerCharacterCurrent,
 	vocabulary.CharacterStatusCurrent,
 	vocabulary.WorldLocationCurrent,
+	vocabulary.SceneLocationCurrent,
+	vocabulary.LocationRelationConnectsTo,
 	vocabulary.CharacterAttributeHealth,
 	vocabulary.CharacterAttributeStamina,
 	vocabulary.CharacterAttributeResolve,
@@ -544,6 +551,18 @@ var publicWorldPredicates = predicateSet(
 	vocabulary.WorldRelationKnows,
 	vocabulary.WorldRelationCarries,
 	vocabulary.WorldRelationOwesDebt,
+	vocabulary.ChronicleVignetteRef,
+	vocabulary.ChronicleEntrySequence,
+	vocabulary.ChronicleSalienceLevel,
+	vocabulary.ChronicleSalienceMarker,
+	vocabulary.ChronicleSourceScene,
+	vocabulary.ChronicleSourceLocation,
+	vocabulary.ChronicleSourceActor,
+	vocabulary.ChronicleProvenanceTurnID,
+	vocabulary.ChronicleProvenanceNarrationRef,
+	vocabulary.ChronicleProvenanceVerdictRef,
+	vocabulary.ChronicleProvenanceRollRef,
+	vocabulary.ChronicleProvenanceEffectsRef,
 )
 
 var publicTurnPredicates = predicateSet(

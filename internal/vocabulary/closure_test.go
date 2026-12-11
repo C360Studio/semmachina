@@ -137,6 +137,9 @@ func enumerations() map[string][]string {
 		"CompanionTriggerSource": sets[vocabulary.KindCompanionTriggerSource],
 		"CasePhase":              sets[vocabulary.KindCasePhase],
 		"CaseLifecycleEventKind": sets[vocabulary.KindCaseLifecycleEventKind],
+		"SalienceLevel":          sets[vocabulary.KindSalienceLevel],
+		"SalienceMarker":         sets[vocabulary.KindSalienceMarker],
+		"SalienceThreshold":      sets[vocabulary.KindSalienceThreshold],
 		"Predicate":              strs(vocabulary.AllPredicates()),
 		// Kind names the sets; it is not itself a rule-matched value set.
 		"Kind": nil,

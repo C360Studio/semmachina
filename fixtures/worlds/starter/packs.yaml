@@ -6,17 +6,70 @@ persona_packs:
   default:
     files:
       - personas/adjudicator.json
+      - personas/chronicler.json
       - personas/companion.json
       - personas/narrator.json
   alternate:
     files:
       - personas/adjudicator.json
+      - personas/chronicler.json
       - personas/companion.json
       - personas/narrator-alternate.json
 mechanics_packs:
   default:
     files:
       - rules/10-wounded-earns-mercy.json
+    salience_threshold: moderate
+    salience_rules:
+      - id: character_death
+        level: high
+        marker: character-death
+        conditions:
+          - field: effects.statuses
+            operator: array_contains
+            value: dead
+      - id: critical_outcome
+        level: high
+        marker: critical-outcome
+        logic: and
+        conditions:
+          - field: roll.dice_total
+            operator: in
+            value: [2, 12]
+          - field: verdict.risk
+            operator: eq
+            value: high
+      - id: escalation_reaction
+        level: moderate
+        marker: world-reaction
+        logic: and
+        conditions:
+          - field: verdict.risk
+            operator: eq
+            value: high
+          - field: verdict.consequence
+            operator: eq
+            value: escalation
   alternate:
     files:
       - rules/20-wounded-drops-gear.json
+    salience_threshold: high
+    salience_rules:
+      - id: character_death
+        level: high
+        marker: character-death
+        conditions:
+          - field: effects.statuses
+            operator: array_contains
+            value: dead
+      - id: critical_outcome
+        level: high
+        marker: critical-outcome
+        logic: and
+        conditions:
+          - field: roll.dice_total
+            operator: in
+            value: [2, 12]
+          - field: verdict.risk
+            operator: eq
+            value: high

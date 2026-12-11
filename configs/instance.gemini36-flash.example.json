@@ -49,6 +49,11 @@
         "description": "The narration exit uses the same Gemini 3.6 Flash endpoint.",
         "preferred": ["gemini-flash"],
         "requires_tools": true
+      },
+      "chronicling": {
+        "description": "Background chronicling routed to the same Gemini 3.6 Flash endpoint.",
+        "preferred": ["gemini-flash"],
+        "requires_tools": true
       }
     },
     "defaults": {

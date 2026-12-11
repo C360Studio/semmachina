@@ -36,7 +36,9 @@ func bindSelectedExperience(
 		owned.Roles = append([]string(nil), record.Roles...)
 		personas = append(personas, owned)
 	}
-	if err := world.ValidatePersonaRoleCoverage(plan.Experience.PersonaPack, personas); err != nil {
+	if err := world.ValidatePersonaRoleCoverageForThreshold(
+		plan.Experience.PersonaPack, plan.Experience.SalienceThreshold, personas,
+	); err != nil {
 		return nil, nil, fmt.Errorf("bind selected personas: %w", err)
 	}
 
