@@ -284,9 +284,11 @@ var wantDependencies = map[boot.StepID][]boot.StepID{
 	boot.StepStallWatcher: {boot.StepStages, boot.StepResume},
 	boot.StepEgress:       {boot.StepStageStream, boot.StepResume},
 	boot.StepLedger:       {boot.StepWorld, boot.StepResume},
+	boot.StepChronicler:   {boot.StepLedger, boot.StepAgentic, boot.StepWorld},
 	boot.StepActionStream: {boot.StepStreams},
 	boot.StepIntake: {
-		boot.StepActionStream, boot.StepStages, boot.StepStallWatcher, boot.StepEgress, boot.StepLedger, boot.StepWorld,
+		boot.StepActionStream, boot.StepStages, boot.StepStallWatcher, boot.StepEgress, boot.StepLedger,
+		boot.StepChronicler, boot.StepWorld,
 	},
 	boot.StepIngress: {boot.StepIntake},
 }
@@ -301,6 +303,8 @@ var wantDependencies = map[boot.StepID][]boot.StepID{
 //     fails even though the sequence would still run happily without it;
 //   - every prerequisite precedes its dependant in the slice, so a reordering
 //     fails even when the declarations are untouched.
+//
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestEngineSequence_MatchesItsDeclaredDependencyGraph(t *testing.T) {
 	steps := newTestEngine(t, testConfig(t)).Steps()
 

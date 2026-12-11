@@ -110,6 +110,11 @@ type Config struct {
 	// this bucket at runtime.
 	ContentBucket string `json:"content_bucket,omitempty"`
 
+	// ChronicleDir is the optional host filesystem directory under which committed
+	// chronicle vignettes export atomically to <chronicle_dir>/<world_ns>/<04d-seq>-<slug>.md.
+	// Empty disables filesystem Markdown export while preserving ObjectStore and graph truth.
+	ChronicleDir string `json:"chronicle_dir,omitempty"`
+
 	// Models is the model registry the personas resolve through.
 	//
 	// A registry rather than an endpoint, because that is the seam that makes

@@ -71,9 +71,10 @@ type streamPublisher interface {
 }
 
 type pendingSlot struct {
-	taskDigest [sha256.Size]byte
-	inFlight   bool
-	turn       *bufferedTurn
+	taskDigest   [sha256.Size]byte
+	inFlight     bool
+	isBackground bool
+	turn         *bufferedTurn
 }
 
 type bufferedTurn struct {
@@ -99,51 +100,58 @@ type ChatClient interface {
 
 // RunnerConfig wires SemMachina's owned in-process bounded persona runner.
 type RunnerConfig struct {
-	Client             *natsclient.Client
-	Models             model.RegistryReader
-	Decoder            *message.Decoder
-	Tools              *ToolRegistry
-	Store              PromptStore
-	Dispatch           DispatchStore
-	ConsumerName       string
-	MaxIterations      int
-	MaxPendingTurns    int
-	AckWait            time.Duration
-	Heartbeat          time.Duration
-	RetryDelay         time.Duration
-	Logger             *slog.Logger
-	Clock              func() time.Time
-	ModelClientFactory func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error)
+	Client                 *natsclient.Client
+	Models                 model.RegistryReader
+	Decoder                *message.Decoder
+	Tools                  *ToolRegistry
+	Store                  PromptStore
+	Dispatch               DispatchStore
+	ConsumerName           string
+	BackgroundConsumerName string
+	MaxIterations          int
+	MaxPendingTurns        int
+	AckWait                time.Duration
+	Heartbeat              time.Duration
+	RetryDelay             time.Duration
+	Logger                 *slog.Logger
+	Clock                  func() time.Time
+	ModelClientFactory     func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error)
 }
 
 // Runner consumes persona tasks from AGENT (agent.task.*), executes bounded
 // model+tool loops in process, emits attributable spend events (M7), and
 // publishes LoopFailedEvent before acking any terminal failure (M5).
 type Runner struct {
-	client        *natsclient.Client
-	publisher     streamPublisher
-	models        model.RegistryReader
-	decoder       *message.Decoder
-	tools         *ToolRegistry
-	store         PromptStore
-	dispatch      DispatchStore
-	instanceID    string
-	consumerName  string
-	maxIterations int
-	maxPending    int
-	ackWait       time.Duration
-	heartbeat     time.Duration
-	retryDelay    time.Duration
-	logger        *slog.Logger
-	now           func() time.Time
-	newClient     func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error)
-	bindConsumer  func(context.Context, natsclient.StreamConsumerConfig, natsclient.HeartbeatDeliveryPolicy) (interface{ Stop() }, error)
+	client                    *natsclient.Client
+	publisher                 streamPublisher
+	models                    model.RegistryReader
+	decoder                   *message.Decoder
+	tools                     *ToolRegistry
+	store                     PromptStore
+	dispatch                  DispatchStore
+	instanceID                string
+	consumerName              string
+	backgroundConsumerName    string
+	maxIterations             int
+	maxPending                int
+	ackWait                   time.Duration
+	heartbeat                 time.Duration
+	retryDelay                time.Duration
+	logger                    *slog.Logger
+	now                       func() time.Time
+	newClient                 func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error)
+	bindConsumer              func(context.Context, natsclient.StreamConsumerConfig, natsclient.HeartbeatDeliveryPolicy) (interface{ Stop() }, error)
+	beforeChroniclerModelCall func(int)
+	bgSem                     chan struct{}
 
-	mu           sync.Mutex
-	nextStartGen uint64
-	publishedGen uint64
-	handle       interface{ Stop() }
-	pending      map[string]*pendingSlot
+	mu                  sync.Mutex
+	nextStartGen        uint64
+	publishedGen        uint64
+	handle              interface{ Stop() }
+	bgHandle            interface{ Stop() }
+	pending             map[string]*pendingSlot
+	interactiveInFlight int
+	interactiveIdleCh   chan struct{}
 }
 
 // NewRunner validates cfg and constructs an idle Runner.
@@ -164,6 +172,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if cfg.ConsumerName == "" {
 		cfg.ConsumerName = RunnerConsumerName
+	}
+	if cfg.BackgroundConsumerName == "" {
+		cfg.BackgroundConsumerName = BackgroundRunnerConsumerName
 	}
 	if cfg.MaxIterations <= 0 {
 		cfg.MaxIterations = defaultRunnerCeiling()
@@ -194,24 +205,26 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	var inst [16]byte
 	_, _ = rand.Read(inst[:])
 	return &Runner{
-		client:        cfg.Client,
-		publisher:     cfg.Client,
-		models:        cfg.Models,
-		decoder:       cfg.Decoder,
-		tools:         cfg.Tools,
-		store:         cfg.Store,
-		dispatch:      cfg.Dispatch,
-		instanceID:    hex.EncodeToString(inst[:]),
-		consumerName:  cfg.ConsumerName,
-		maxIterations: cfg.MaxIterations,
-		maxPending:    cfg.MaxPendingTurns,
-		ackWait:       cfg.AckWait,
-		heartbeat:     cfg.Heartbeat,
-		retryDelay:    cfg.RetryDelay,
-		logger:        cfg.Logger,
-		now:           cfg.Clock,
-		newClient:     cfg.ModelClientFactory,
-		pending:       make(map[string]*pendingSlot),
+		client:                 cfg.Client,
+		publisher:              cfg.Client,
+		models:                 cfg.Models,
+		decoder:                cfg.Decoder,
+		tools:                  cfg.Tools,
+		store:                  cfg.Store,
+		dispatch:               cfg.Dispatch,
+		instanceID:             hex.EncodeToString(inst[:]),
+		consumerName:           cfg.ConsumerName,
+		backgroundConsumerName: cfg.BackgroundConsumerName,
+		maxIterations:          cfg.MaxIterations,
+		maxPending:             cfg.MaxPendingTurns,
+		ackWait:                cfg.AckWait,
+		heartbeat:              cfg.Heartbeat,
+		retryDelay:             cfg.RetryDelay,
+		logger:                 cfg.Logger,
+		now:                    cfg.Clock,
+		newClient:              cfg.ModelClientFactory,
+		bgSem:                  make(chan struct{}, 1),
+		pending:                make(map[string]*pendingSlot),
 	}, nil
 }
 
@@ -270,7 +283,7 @@ func (r *Runner) Start(ctx context.Context) error {
 	gen := r.nextStartGen
 	r.mu.Unlock()
 
-	var handle interface{ Stop() }
+	var handle, bgHandle interface{ Stop() }
 	if r.bindConsumer != nil {
 		handle, err = r.bindConsumer(ctx, cfg, policy)
 	} else {
@@ -279,32 +292,62 @@ func (r *Runner) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("persona runner: bind consumer %s: %w", r.consumerName, err)
 	}
+	if r.bindConsumer == nil {
+		bgCfg := r.BackgroundConsumerConfig()
+		bgPolicy, bgPolicyErr := natsclient.ValidateHeartbeatDeliveryPolicy(ctx, bgCfg, r.heartbeat, retry, work)
+		if bgPolicyErr != nil {
+			if handle != nil {
+				handle.Stop()
+			}
+			return fmt.Errorf("persona runner: validate background consumer policy: %w", bgPolicyErr)
+		}
+		bgHandle, err = graphio.BindHeartbeatConsumer(ctx, r.client, bgCfg, bgPolicy, r.logger)
+		if err != nil {
+			if handle != nil {
+				handle.Stop()
+			}
+			return fmt.Errorf("persona runner: bind background consumer %s: %w", bgCfg.ConsumerName, err)
+		}
+	}
 	r.mu.Lock()
 	if gen <= r.publishedGen {
 		r.mu.Unlock()
 		if handle != nil {
 			handle.Stop()
 		}
+		if bgHandle != nil {
+			bgHandle.Stop()
+		}
 		return nil
 	}
 	r.publishedGen = gen
 	prev := r.handle
+	prevBg := r.bgHandle
 	r.handle = handle
+	r.bgHandle = bgHandle
 	r.mu.Unlock()
 	if prev != nil {
 		prev.Stop()
 	}
+	if prevBg != nil {
+		prevBg.Stop()
+	}
 	return nil
 }
 
-// Stop releases the runner's durable consumer subscription.
+// Stop releases the runner's durable consumer subscriptions.
 func (r *Runner) Stop() {
 	r.mu.Lock()
 	r.nextStartGen++
 	r.publishedGen = r.nextStartGen
 	handle := r.handle
+	bgHandle := r.bgHandle
 	r.handle = nil
+	r.bgHandle = nil
 	r.mu.Unlock()
+	if bgHandle != nil {
+		bgHandle.Stop()
+	}
 	if handle != nil {
 		handle.Stop()
 	}
@@ -396,10 +439,11 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 	if err != nil {
 		return natsclient.TerminateDelivery(err)
 	}
+	isBackground := Role(task.Role) == RoleChronicler
 	// Atomically check TaskMessage digest binding and reserve bounded pending
 	// capacity BEFORE any buffered spend flush, provider call, tool dispatch,
 	// or LoopFailedEvent publication.
-	slot, buf, err := r.reserveOrLoadSlot(task.TaskID, digest)
+	slot, buf, err := r.reserveOrLoadSlotWithMode(task.TaskID, digest, isBackground)
 	if err != nil {
 		return err
 	}
@@ -433,6 +477,12 @@ func (r *Runner) ExecuteTask(ctx context.Context, task *payload.TaskMessage) err
 			ctx, task, loopID, digestHex, budget, perCallTimeout,
 			spendSubject, wireTools, allowedTools, toolChoice,
 			existingRec, existingRev, hasDurable,
+		)
+	}
+	if isBackground {
+		return r.executeChroniclerTask(
+			ctx, task, loopID, digestHex, budget, perCallTimeout,
+			spendSubject, wireTools, allowedTools, toolChoice,
 		)
 	}
 
@@ -1241,7 +1291,15 @@ func taskMessageDigest(task *payload.TaskMessage) ([sha256.Size]byte, error) {
 	return sha256.Sum256(raw), nil
 }
 
-func (r *Runner) reserveOrLoadSlot(taskID string, digest [sha256.Size]byte) (*pendingSlot, *bufferedTurn, error) {
+func (r *Runner) reserveOrLoadSlot(
+	taskID string, digest [sha256.Size]byte,
+) (*pendingSlot, *bufferedTurn, error) {
+	return r.reserveOrLoadSlotWithMode(taskID, digest, false)
+}
+
+func (r *Runner) reserveOrLoadSlotWithMode(
+	taskID string, digest [sha256.Size]byte, isBackground bool,
+) (*pendingSlot, *bufferedTurn, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if slot, exists := r.pending[taskID]; exists {
@@ -1255,6 +1313,10 @@ func (r *Runner) reserveOrLoadSlot(taskID string, digest [sha256.Size]byte) (*pe
 			return nil, nil, fmt.Errorf("task %q is already in flight on this runner", taskID)
 		}
 		slot.inFlight = true
+		slot.isBackground = isBackground
+		if !isBackground {
+			r.markInteractiveBusyLocked()
+		}
 		return slot, slot.turn, nil
 	}
 	limit := r.maxPending
@@ -1264,17 +1326,36 @@ func (r *Runner) reserveOrLoadSlot(taskID string, digest [sha256.Size]byte) (*pe
 	if len(r.pending) >= limit {
 		return nil, nil, fmt.Errorf("%w (%d/%d)", ErrPendingCapacityFull, len(r.pending), limit)
 	}
-	slot := &pendingSlot{taskDigest: digest, inFlight: true}
+	slot := &pendingSlot{taskDigest: digest, inFlight: true, isBackground: isBackground}
 	r.pending[taskID] = slot
+	if !isBackground {
+		r.markInteractiveBusyLocked()
+	}
 	return slot, nil, nil
+}
+
+func (r *Runner) markInteractiveBusyLocked() {
+	r.interactiveInFlight++
+	if r.interactiveIdleCh == nil {
+		r.interactiveIdleCh = make(chan struct{})
+	}
 }
 
 func (r *Runner) releaseSlot(taskID string, owned *pendingSlot) {
 	r.mu.Lock()
 	if slot, ok := r.pending[taskID]; ok && slot == owned {
+		wasInFlight := slot.inFlight
+		wasBackground := slot.isBackground
 		slot.inFlight = false
 		if slot.turn == nil {
 			delete(r.pending, taskID)
+		}
+		if wasInFlight && !wasBackground && r.interactiveInFlight > 0 {
+			r.interactiveInFlight--
+			if r.interactiveInFlight == 0 && r.interactiveIdleCh != nil {
+				close(r.interactiveIdleCh)
+				r.interactiveIdleCh = nil
+			}
 		}
 	}
 	r.mu.Unlock()

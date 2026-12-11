@@ -195,6 +195,18 @@ func enginePredicateNamespaces() ([]reservedDomain, error) {
 			why: "case lifecycle phase and event receipts are structural engine state; downloadable world rules " +
 				"must not spoof or branch on the case state machine",
 		},
+		{
+			predicate: vocabulary.SceneSalienceLevel,
+			width:     domainAndCategory,
+			why: "scene salience markers record resolved turn significance evaluated by the engine; downloadable " +
+				"world rules must neither branch on nor overwrite scene.salience.*",
+		},
+		{
+			predicate: vocabulary.ChronicleVignetteRef,
+			width:     wholeDomain,
+			why: "chronicle lore entries and their provenance are engine-committed artifacts produced by the " +
+				"background chronicler; downloadable world rules must not read or write chronicle.*",
+		},
 	}
 
 	domains := make([]reservedDomain, 0, len(sources))

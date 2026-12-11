@@ -18,6 +18,7 @@ import (
 	"github.com/c360studio/semmachina/internal/accusation"
 	"github.com/c360studio/semmachina/internal/campaign"
 	"github.com/c360studio/semmachina/internal/caseflow"
+	"github.com/c360studio/semmachina/internal/chronicler"
 	"github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/dice"
@@ -87,6 +88,8 @@ const (
 	StepEgress StepID = "egress"
 	// StepLedger creates the archive, reconciles it, and binds its consumer.
 	StepLedger StepID = "ledger"
+	// StepChronicler reconciles missing Markdown exports and binds the CAMPAIGN_LEDGER salience consumer.
+	StepChronicler StepID = "chronicler"
 	// StepActionStream creates the player-action stream.
 	StepActionStream StepID = "action-stream"
 	// StepIntake binds the player-action consumer.
@@ -133,13 +136,14 @@ type Engine struct {
 
 	instantiation campaign.Instantiation
 
-	verdictContract  persona.VerdictContract
-	personaStore     *persona.Store
-	personaRunner    *persona.Runner
-	tools            *persona.ToolRegistry
-	companionExhaust *companion.Executor
-	gatewaySv        *gateway.Gateway
-	listener         net.Listener
+	verdictContract    persona.VerdictContract
+	personaStore       *persona.Store
+	personaRunner      *persona.Runner
+	tools              *persona.ToolRegistry
+	companionExhaust   *companion.Executor
+	chroniclerExporter *chronicler.Exporter
+	gatewaySv          *gateway.Gateway
+	listener           net.Listener
 
 	// ComponentManager barriers are stopped in reverse activation order. The
 	// Sequence remains the composition root and owns ordering between managers.
@@ -502,13 +506,20 @@ func (e *Engine) steps() []Step {
 			Run:   e.startEgress,
 		},
 		{ID: StepLedger, Needs: []StepID{StepWorld, StepResume}, Run: e.startLedger},
+		{
+			ID:    StepChronicler,
+			Needs: []StepID{StepLedger, StepAgentic, StepWorld},
+			Run:   e.startChronicler,
+		},
 		{ID: StepActionStream, Needs: []StepID{StepStreams}, Run: e.ensureActionStream},
 		{
 			ID: StepIntake,
 			// The last step before a stranger can add work, and the one the
 			// marker gate exists for: a partial-world boot that consumed an action
 			// would create a turn against a world it is about to re-import.
-			Needs: []StepID{StepActionStream, StepStages, StepStallWatcher, StepEgress, StepLedger, StepWorld},
+			Needs: []StepID{
+				StepActionStream, StepStages, StepStallWatcher, StepEgress, StepLedger, StepChronicler, StepWorld,
+			},
 			Check: e.checkImportMarked,
 			Run:   e.startIntake,
 		},
@@ -916,42 +927,50 @@ func (e *Engine) checkStagePreconditions(ctx context.Context) error {
 	return e.checkAgenticBridges(ctx)
 }
 
-// startStages binds every executable stage of the turn loop.
-func (e *Engine) startStages(ctx context.Context) error {
+func (e *Engine) buildProjectionSurfaces() (epistemic.Scope, *companion.Authority, *epistemic.Projector, stage.ContextProjector, error) {
 	assembler, err := scene.NewAssembler(e.graph)
 	if err != nil {
-		return err
+		return epistemic.Scope{}, nil, nil, nil, err
 	}
 	scope, err := e.epistemicScope()
 	if err != nil {
-		return err
+		return epistemic.Scope{}, nil, nil, nil, err
 	}
 	denouement, err := accusation.NewDenouementAuthorizer(e.graph, e.content)
 	if err != nil {
-		return err
+		return epistemic.Scope{}, nil, nil, nil, err
 	}
 	authority, err := companion.NewAuthority(e.graph)
 	if err != nil {
-		return err
+		return epistemic.Scope{}, nil, nil, nil, err
 	}
 	narrationEvidence, err := companion.NewNarrationResolver(e.graph, e.content, authority)
 	if err != nil {
-		return err
+		return epistemic.Scope{}, nil, nil, nil, err
 	}
 	projector, err := epistemic.NewProjector(assembler, e.graph, scope,
 		epistemic.WithDenouementAuthorizer(denouement),
 		epistemic.WithCompanionBondValidator(authority),
 		epistemic.WithNarrationEvidenceResolver(narrationEvidence))
 	if err != nil {
-		return err
+		return epistemic.Scope{}, nil, nil, nil, err
 	}
-	var stageProjector stage.ContextProjector = projector
+	var routed stage.ContextProjector = projector
 	if scope.CaseID() != "" {
 		router, routerErr := accusation.NewNarrationRouter(e.graph, e.content, projector, scope.CaseID())
 		if routerErr != nil {
-			return routerErr
+			return epistemic.Scope{}, nil, nil, nil, routerErr
 		}
-		stageProjector = router
+		routed = router
+	}
+	return scope, authority, projector, routed, nil
+}
+
+// startStages binds every executable stage of the turn loop.
+func (e *Engine) startStages(ctx context.Context) error {
+	scope, authority, projector, stageProjector, err := e.buildProjectionSurfaces()
+	if err != nil {
+		return err
 	}
 	guard, err := persona.NewGuard(e.graph)
 	if err != nil {
@@ -1149,6 +1168,42 @@ func (e *Engine) startLedger(ctx context.Context) error {
 		return err
 	}
 	return writer.Start(ctx)
+}
+
+// startChronicler repairs any missing Markdown chronicle exports from committed
+// truth and binds the durable CAMPAIGN_LEDGER salience/chronicler intake consumer.
+func (e *Engine) startChronicler(ctx context.Context) error {
+	if e.chroniclerExporter.Enabled() {
+		if _, err := e.chroniclerExporter.ReconcileFiles(ctx); err != nil {
+			return fmt.Errorf("reconcile chronicle markdown files: %w", err)
+		}
+	}
+	_, _, _, routedProjector, err := e.buildProjectionSurfaces()
+	if err != nil {
+		return err
+	}
+	builder, err := persona.NewBuilder(e.content)
+	if err != nil {
+		return err
+	}
+	intake, err := chronicler.NewIntake(chronicler.IntakeConfig{
+		Graph:     e.graph,
+		Artifacts: e.content,
+		Projector: routedProjector,
+		Builder:   builder,
+		Publisher: e.client,
+		Consumer:  e.durable,
+		Streams:   e.client,
+		Decoder:   semessage.NewDecoder(e.cfg.Registry),
+		Threshold: e.plan.Experience.SalienceThreshold,
+		Rules:     e.plan.Experience.SalienceRules,
+		Exporter:  e.chroniclerExporter,
+		Logger:    e.log(),
+	})
+	if err != nil {
+		return err
+	}
+	return intake.Start(ctx)
 }
 
 // startIntake binds the player-action consumer: the moment a submitted action

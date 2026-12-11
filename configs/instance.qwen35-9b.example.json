@@ -47,6 +47,11 @@
         "description": "The narration exit uses the same local model for the first live-smoke run.",
         "preferred": ["local-qwen"],
         "requires_tools": true
+      },
+      "chronicling": {
+        "description": "Background chronicling retargeted to the local qwen3.5:9b live-smoke model.",
+        "preferred": ["local-qwen"],
+        "requires_tools": true
       }
     },
     "defaults": {

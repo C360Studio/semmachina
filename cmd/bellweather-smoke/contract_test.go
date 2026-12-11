@@ -68,6 +68,7 @@ func TestEachPaidRunUsesAFreshColdOpenNamespace(t *testing.T) {
 	}
 }
 
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestBellweatherGeminiConfigPinsTheOperatorScenario(t *testing.T) {
 	root := repositoryRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, bellweatherConfigPath))
@@ -109,10 +110,10 @@ func TestBellweatherGeminiConfigPinsTheOperatorScenario(t *testing.T) {
 		t.Fatalf("Bellweather model routes = endpoints %v default %q, want only gemini-flash-lite",
 			cfg.Models.Endpoints, cfg.Models.Defaults.Model)
 	}
-	if len(cfg.Models.Capabilities) != 4 {
-		t.Fatalf("Bellweather capabilities = %v, want exactly the four smoke capabilities", cfg.Models.Capabilities)
+	if len(cfg.Models.Capabilities) != 5 {
+		t.Fatalf("Bellweather capabilities = %v, want exactly the five smoke capabilities", cfg.Models.Capabilities)
 	}
-	for _, capability := range []string{"casekeeping", "companion_decision", "fiction_adjudication", "narration"} {
+	for _, capability := range []string{"casekeeping", "companion_decision", "fiction_adjudication", "narration", "chronicling"} {
 		declaration := cfg.Models.Capabilities[capability]
 		if declaration == nil || len(declaration.Preferred) != 1 ||
 			declaration.Preferred[0] != "gemini-flash-lite" || !declaration.RequiresTools {

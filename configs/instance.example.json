@@ -55,6 +55,11 @@
         "description": "Prose only, no schema burden. The larger slot buys writing quality and nothing else.",
         "preferred": ["large"],
         "requires_tools": true
+      },
+      "chronicling": {
+        "description": "Background long-form prose vignette synthesis for salient turns on the larger prose slot.",
+        "preferred": ["large"],
+        "requires_tools": true
       }
     },
     "defaults": {

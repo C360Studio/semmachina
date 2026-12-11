@@ -650,3 +650,78 @@ func TestNewStore_RefusesAnInstanceNameTheReferenceBudgetCannotCarry(t *testing.
 		}
 	}
 }
+
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+// spec: narration / Closed exit contract
+func TestChronicleVignetteAndNarrationSalience_RoundTripAndValidate(t *testing.T) {
+	store, _ := newTestStore(t)
+	turnID := "turn-act-1"
+	turnEntityID := compose(t, "turn", turnID)
+	chronicleID := compose(t, "chronicle", turnID)
+
+	vignette := &content.ChronicleVignette{
+		TurnID:         turnID,
+		ChronicleID:    chronicleID,
+		Sequence:       3,
+		Title:          "The Gatehouse Falls",
+		Summary:        "Rook levered the gate open under sentry fire.",
+		Prose:          "Iron groaned against stone until the gatehouse bar finally snapped.",
+		SalienceLevel:  vocabulary.SalienceHigh,
+		SalienceMarker: vocabulary.SalienceMarkerCriticalOutcome,
+	}
+	ref, err := store.PutChronicleVignette(t.Context(), vignette)
+	if err != nil {
+		t.Fatalf("PutChronicleVignette: %v", err)
+	}
+	if ref.Key != "chronicle/turn-act-1/vignette" {
+		t.Fatalf("vignette key = %q, want chronicle/turn-act-1/vignette", ref.Key)
+	}
+	got, err := store.GetChronicleVignette(t.Context(), ref)
+	if err != nil {
+		t.Fatalf("GetChronicleVignette: %v", err)
+	}
+	if *got != *vignette {
+		t.Fatalf("round-trip vignette = %+v, want %+v", got, vignette)
+	}
+
+	// Reject malformed vignettes before writing to ObjectStore.
+	badCases := map[string]func(*content.ChronicleVignette){
+		"zero sequence": func(v *content.ChronicleVignette) { v.Sequence = 0 },
+		"blank title":   func(v *content.ChronicleVignette) { v.Title = "  " },
+		"oversize summary": func(v *content.ChronicleVignette) {
+			v.Summary = strings.Repeat("s", content.MaxChronicleSummaryBytes+1)
+		},
+		"none salience level":  func(v *content.ChronicleVignette) { v.SalienceLevel = vocabulary.SalienceNone },
+		"none salience marker": func(v *content.ChronicleVignette) { v.SalienceMarker = vocabulary.SalienceMarkerNone },
+		"mismatched chronicle entity": func(v *content.ChronicleVignette) {
+			v.ChronicleID = compose(t, "chronicle", "turn-act-other")
+		},
+	}
+	for name, mutate := range badCases {
+		t.Run(name, func(t *testing.T) {
+			cp := *vignette
+			mutate(&cp)
+			if _, err := store.PutChronicleVignette(t.Context(), &cp); err == nil {
+				t.Fatalf("PutChronicleVignette accepted %s", name)
+			}
+		})
+	}
+
+	// Legacy Narration JSON without salience normalizes to none on readback.
+	legacyNarration := &content.Narration{
+		TurnID: turnID,
+		Band:   vocabulary.BandFull,
+		Prose:  "The gate gives way.",
+	}
+	nRef, err := store.PutNarration(t.Context(), turnEntityID, legacyNarration)
+	if err != nil {
+		t.Fatalf("PutNarration: %v", err)
+	}
+	gotNarration, err := store.GetNarration(t.Context(), nRef)
+	if err != nil {
+		t.Fatalf("GetNarration: %v", err)
+	}
+	if gotNarration.Salience != vocabulary.SalienceNone {
+		t.Fatalf("legacy narration Salience = %q, want none", gotNarration.Salience)
+	}
+}

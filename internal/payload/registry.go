@@ -129,6 +129,13 @@ func entityProvenanceSpecs() []payloadSpec {
 				return &entityProvenancePayload{schema: message.Type{Domain: Domain, Category: "revelation_receipt_entity", Version: SchemaVersion}}
 			},
 		},
+		{
+			domain: Domain, category: CategoryChronicleEntity, version: SchemaVersion,
+			description: "Chronicle lore entity provenance envelope for atomic entity.create",
+			factory: func() any {
+				return &entityProvenancePayload{schema: message.Type{Domain: Domain, Category: CategoryChronicleEntity, Version: SchemaVersion}}
+			},
+		},
 	}
 }
 

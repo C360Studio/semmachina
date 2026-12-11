@@ -293,7 +293,7 @@ var (
 	// be able to reach rather than restating AgentStreamConfig back to itself. If
 	// AgentStreamSubjects ever narrows, these two still have to hold.
 	agentStreamSubjects = append(persona.AgentStreamSubjects(),
-		stage.LoopFailedSubject, persona.TaskSubjectFilter, persona.SpendSubjectFilter)
+		stage.LoopFailedSubject, persona.TaskSubjectFilter, persona.BackgroundTaskSubjectFilter, persona.SpendSubjectFilter)
 )
 
 // checkAgenticBridges proves the owned persona runner's durable task consumer

@@ -26,6 +26,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/caseflow"
+	"github.com/c360studio/semmachina/internal/chronicler"
 	"github.com/c360studio/semmachina/internal/companion"
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -662,6 +663,21 @@ func (e *Engine) registerAgenticTools() error {
 		return fmt.Errorf("register the %s tool: %w", persona.CompanionDecisionToolName, err)
 	}
 	e.companionExhaust = executor
+
+	chronExporter, err := chronicler.NewExporter(
+		e.cfg.ChronicleDir, e.cfg.Org, e.cfg.Platform, e.cfg.WorldNS, e.graph, e.content,
+	)
+	if err != nil {
+		return err
+	}
+	e.chroniclerExporter = chronExporter
+	chronExecutor, err := chronicler.NewExecutor(e.content, e.graph, chronExporter)
+	if err != nil {
+		return err
+	}
+	if err := e.tools.RegisterExecutor(chronExecutor); err != nil {
+		return fmt.Errorf("register the %s tool: %w", persona.ChroniclerToolName, err)
+	}
 	return nil
 }
 

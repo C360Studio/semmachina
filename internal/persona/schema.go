@@ -19,6 +19,8 @@ const (
 	CaseDecisionToolName = "submit_case_decision"
 	// CompanionDecisionToolName is the companion persona's structural exit.
 	CompanionDecisionToolName = "submit_companion_decision"
+	// ChroniclerToolName is the background chronicler persona's single exit.
+	ChroniclerToolName = "submit_chronicle"
 )
 
 func companionDecisionToolDefinition() payload.ToolDefinition {
@@ -240,22 +242,69 @@ func intentArraySchema(contract VerdictContract, description string) map[string]
 
 // narrationToolDefinition builds the narrator's terminal-tool definition.
 func narrationToolDefinition() payload.ToolDefinition {
+	levels := vocabulary.SalienceLevels()
+	salienceValues := make([]string, len(levels))
+	for i, lvl := range levels {
+		salienceValues[i] = string(lvl)
+	}
+	slices.Sort(salienceValues)
+
 	return payload.ToolDefinition{
 		Name: NarrationToolName,
-		Description: "Exit with the prose for this turn. Call this exactly once. You are voicing an outcome " +
-			"that has already been decided and already changed the world: narrate it, and do not decide, " +
-			"soften, or add to it.",
+		Description: "Exit with the prose and narrative salience mark for this turn. Call this exactly once. " +
+			"You are voicing an outcome that has already been decided and already changed the world: narrate it, " +
+			"and do not decide, soften, or add to it.",
 		Strict: true,
 		Parameters: map[string]any{
 			"type":                 "object",
 			"additionalProperties": false,
-			"required":             []string{"prose"},
+			"required":             []string{"prose", "salience"},
 			"properties": map[string]any{
 				"prose": map[string]any{
 					"type": "string",
 					"description": fmt.Sprintf(
 						"The narration the player reads. Plain prose — no headings, no lists, no mechanics. "+
 							"Two to four sentences for an ordinary turn; %d bytes is the hard limit.",
+						content.MaxProseBytes),
+				},
+				"salience": map[string]any{
+					"type":        "string",
+					"enum":        salienceValues,
+					"description": "Closed narrative significance of this turn (`none` for routine turns, or `low`, `moderate`, `high` for turning points).",
+				},
+			},
+		},
+	}
+}
+
+// chroniclerToolDefinition builds the background chronicler's flat strict terminal tool.
+func chroniclerToolDefinition() payload.ToolDefinition {
+	return payload.ToolDefinition{
+		Name: ChroniclerToolName,
+		Description: "Exit once with the title, one-sentence searchable summary, and durable prose vignette " +
+			"for this salient turn. Do not invent facts outside the committed world and turn outcome.",
+		Strict: true,
+		Parameters: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"title", "summary", "prose"},
+			"properties": map[string]any{
+				"title": map[string]any{
+					"type": "string",
+					"description": fmt.Sprintf(
+						"Concise chapter/vignette title (at most %d bytes).",
+						content.MaxChronicleTitleBytes),
+				},
+				"summary": map[string]any{
+					"type": "string",
+					"description": fmt.Sprintf(
+						"One-sentence searchable summary of what happened (at most %d bytes).",
+						content.MaxChronicleSummaryBytes),
+				},
+				"prose": map[string]any{
+					"type": "string",
+					"description": fmt.Sprintf(
+						"Polished long-form prose vignette recording this turning point (at most %d bytes).",
 						content.MaxProseBytes),
 				},
 			},

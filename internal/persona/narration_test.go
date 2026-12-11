@@ -171,12 +171,14 @@ func TestNarration_RepeatedExitConverges(t *testing.T) {
 // through, and the answer has to be a refusal rather than a silent drop: a
 // change the fiction promised and the world never received is the shape where
 // narration and state quietly disagree.
+// spec: narration / Closed exit contract
 func TestNarration_RefusesAnythingThatIsNotProse(t *testing.T) {
 	cases := map[string]string{
 		"a proposed effect":              `{"prose": "The gate gives.", "effects": [{"type": "set_status", "target": "c360.semmachina.world1.starter.character.rook", "status": "dead"}]}`,
 		"a band it was not asked for":    `{"prose": "The gate gives.", "band": "full"}`,
 		"an identifier the engine knows": `{"prose": "The gate gives.", "turn_id": "turn-act-9"}`,
-		"a salience mark nobody reads":   `{"prose": "The gate gives.", "salience": "high"}`,
+		"an out-of-vocabulary salience":  `{"prose": "The gate gives.", "salience": "legendary"}`,
+		"an explicit null salience":      `{"prose": "The gate gives.", "salience": null}`,
 	}
 	for name, literal := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -192,8 +194,50 @@ func TestNarration_RefusesAnythingThatIsNotProse(t *testing.T) {
 			if h.artifacts.narrationPuts != 0 || h.graph.merges != 0 {
 				t.Fatal("a refused narration wrote something")
 			}
-			if !strings.Contains(result.Error, "prose") {
-				t.Fatalf("the correction is %q; it must say what this tool actually takes", result.Error)
+		})
+	}
+}
+
+// spec: narration / Closed exit contract
+func TestNarration_RecordsClosedSalienceAndDefaultsOmittedSalienceToNone(t *testing.T) {
+	cases := map[string]struct {
+		literal string
+		want    vocabulary.SalienceLevel
+	}{
+		"omitted defaults to none": {
+			literal: `{"prose": "The gate lifts a hand's width and stops."}`,
+			want:    vocabulary.SalienceNone,
+		},
+		"explicit high": {
+			literal: `{"prose": "The gate crashes down in splinters.", "salience": "high"}`,
+			want:    vocabulary.SalienceHigh,
+		},
+		"explicit moderate": {
+			literal: `{"prose": "The lock yields with a sharp crack.", "salience": "moderate"}`,
+			want:    vocabulary.SalienceModerate,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newNarrationHarness(t, vocabulary.BandFull)
+			before := len(h.graph.entities[testTurnEntityID].Triples)
+			result, err := h.exit(t, tc.literal)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if result.ErrorKind != "" {
+				t.Fatalf("valid narration refused: %s", result.Error)
+			}
+			ref := h.artifacts.ref(t, vocabulary.TurnNarrationRef, testTurnID)
+			stored := h.artifacts.narrations[ref.Key]
+			if stored == nil {
+				t.Fatalf("nothing stored at %s", ref)
+			}
+			if stored.Salience != tc.want {
+				t.Fatalf("stored Salience = %q, want %q", stored.Salience, tc.want)
+			}
+			if got := len(h.graph.entities[testTurnEntityID].Triples) - before; got != 1 {
+				t.Fatalf("narration wrote %d triples onto turn, want only turn.narration.ref", got)
 			}
 		})
 	}

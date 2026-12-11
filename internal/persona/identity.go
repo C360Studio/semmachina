@@ -2,9 +2,13 @@ package persona
 
 import (
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/c360studio/semengine/pkg/types"
 
+	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
@@ -61,6 +65,17 @@ const (
 	// knowledge for exactly the same reason the identifiers are: a narrator asked
 	// which band it was voicing could answer wrongly, and nothing would notice.
 	MetadataKeyBand = "semmachina.outcome.band"
+
+	// Chronicler-only engine-injected provenance and source-edge coordinates.
+	MetadataKeyLocationID     = "semmachina.chronicler.location_id"
+	MetadataKeyActorIDs       = "semmachina.chronicler.actor_ids"
+	MetadataKeyLedgerSequence = "semmachina.chronicler.ledger_sequence"
+	MetadataKeySalienceLevel  = "semmachina.chronicler.salience_level"
+	MetadataKeySalienceMarker = "semmachina.chronicler.salience_marker"
+	MetadataKeyNarrationRef   = "semmachina.chronicler.narration_ref"
+	MetadataKeyVerdictRef     = "semmachina.chronicler.verdict_ref"
+	MetadataKeyRollRef        = "semmachina.chronicler.roll_ref"
+	MetadataKeyEffectsRef     = "semmachina.chronicler.effects_ref"
 )
 
 // Identity is who a persona task is about.
@@ -269,4 +284,162 @@ func metadataString(metadata map[string]any, key string) (string, error) {
 		return "", fmt.Errorf("tool call metadata %q is empty", key)
 	}
 	return value, nil
+}
+
+// ChroniclerMetadata carries the runtime-injected provenance and source-edge
+// coordinates for one background chronicler execution.
+type ChroniclerMetadata struct {
+	Identity       Identity
+	LocationID     string
+	ActorIDs       []string
+	LedgerSequence int64
+	SalienceLevel  vocabulary.SalienceLevel
+	SalienceMarker vocabulary.SalienceMarker
+	NarrationRef   string
+	VerdictRef     string
+	RollRef        string
+	EffectsRef     string
+}
+
+// Validate enforces canonical entity IDs, positive ledger sequence, positive
+// salience classification, and well-formed storage references.
+func (m ChroniclerMetadata) Validate() error {
+	if err := m.Identity.Validate(); err != nil {
+		return err
+	}
+	if err := requireEntityID("location_id", m.LocationID); err != nil {
+		return err
+	}
+	for i, actorID := range m.ActorIDs {
+		if err := requireEntityID(fmt.Sprintf("actor_ids[%d]", i), actorID); err != nil {
+			return err
+		}
+	}
+	if m.LedgerSequence < 1 {
+		return fmt.Errorf("ledger_sequence must be >= 1, got %d", m.LedgerSequence)
+	}
+	lvl, err := vocabulary.ParseSalienceLevel(string(m.SalienceLevel))
+	if err != nil {
+		return err
+	}
+	if !lvl.Positive() {
+		return fmt.Errorf("salience_level must be positive, got %q", m.SalienceLevel)
+	}
+	mkr, err := vocabulary.ParseSalienceMarker(string(m.SalienceMarker))
+	if err != nil {
+		return err
+	}
+	if mkr == vocabulary.SalienceMarkerNone {
+		return fmt.Errorf("salience_marker cannot be none")
+	}
+	for _, pair := range []struct {
+		name string
+		ref  string
+		req  bool
+	}{
+		{"narration_ref", m.NarrationRef, true},
+		{"verdict_ref", m.VerdictRef, true},
+		{"roll_ref", m.RollRef, false},
+		{"effects_ref", m.EffectsRef, false},
+	} {
+		if pair.ref == "" {
+			if pair.req {
+				return fmt.Errorf("%s is required", pair.name)
+			}
+			continue
+		}
+		parsed, parseErr := content.ParseRef(pair.ref)
+		if parseErr != nil || parsed.IsZero() {
+			return fmt.Errorf("%s %q is not a valid storage reference: %w", pair.name, pair.ref, parseErr)
+		}
+	}
+	return nil
+}
+
+// StampTo writes validated chronicler provenance onto task metadata.
+func (m ChroniclerMetadata) StampTo(dst map[string]any) error {
+	if err := m.Validate(); err != nil {
+		return err
+	}
+	actors := slices.Clone(m.ActorIDs)
+	slices.Sort(actors)
+	actors = slices.Compact(actors)
+	dst[MetadataKeyLocationID] = m.LocationID
+	dst[MetadataKeyActorIDs] = strings.Join(actors, ",")
+	dst[MetadataKeyLedgerSequence] = strconv.FormatInt(m.LedgerSequence, 10)
+	dst[MetadataKeySalienceLevel] = string(m.SalienceLevel)
+	dst[MetadataKeySalienceMarker] = string(m.SalienceMarker)
+	dst[MetadataKeyNarrationRef] = m.NarrationRef
+	dst[MetadataKeyVerdictRef] = m.VerdictRef
+	if m.RollRef != "" {
+		dst[MetadataKeyRollRef] = m.RollRef
+	}
+	if m.EffectsRef != "" {
+		dst[MetadataKeyEffectsRef] = m.EffectsRef
+	}
+	return nil
+}
+
+// ChroniclerMetadataFrom extracts and validates chronicler provenance off tool-call metadata.
+func ChroniclerMetadataFrom(metadata map[string]any) (ChroniclerMetadata, error) {
+	id, err := IdentityFrom(metadata)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	locationID, err := metadataString(metadata, MetadataKeyLocationID)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	seqStr, err := metadataString(metadata, MetadataKeyLedgerSequence)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	seq, err := strconv.ParseInt(seqStr, 10, 64)
+	if err != nil {
+		return ChroniclerMetadata{}, fmt.Errorf("parse %s %q: %w", MetadataKeyLedgerSequence, seqStr, err)
+	}
+	lvlStr, err := metadataString(metadata, MetadataKeySalienceLevel)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	mkrStr, err := metadataString(metadata, MetadataKeySalienceMarker)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	narrationRef, err := metadataString(metadata, MetadataKeyNarrationRef)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	verdictRef, err := metadataString(metadata, MetadataKeyVerdictRef)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	var actors []string
+	if rawActors, ok := metadata[MetadataKeyActorIDs].(string); ok && strings.TrimSpace(rawActors) != "" {
+		for _, part := range strings.Split(rawActors, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				actors = append(actors, trimmed)
+			}
+		}
+		slices.Sort(actors)
+		actors = slices.Compact(actors)
+	}
+	rollRef, _ := metadata[MetadataKeyRollRef].(string)
+	effectsRef, _ := metadata[MetadataKeyEffectsRef].(string)
+	out := ChroniclerMetadata{
+		Identity:       id,
+		LocationID:     locationID,
+		ActorIDs:       actors,
+		LedgerSequence: seq,
+		SalienceLevel:  vocabulary.SalienceLevel(lvlStr),
+		SalienceMarker: vocabulary.SalienceMarker(mkrStr),
+		NarrationRef:   narrationRef,
+		VerdictRef:     verdictRef,
+		RollRef:        rollRef,
+		EffectsRef:     effectsRef,
+	}
+	if err := out.Validate(); err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	return out, nil
 }

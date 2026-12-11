@@ -63,6 +63,7 @@ func serveScenario(t *testing.T, scenario string) *stub {
 			persona.CapabilityCompanion:    {Preferred: []string{"mock-adjudicator"}, RequiresTools: true},
 			persona.CapabilityAdjudication: {Preferred: []string{"mock-adjudicator"}, RequiresTools: true},
 			persona.CapabilityNarration:    {Preferred: []string{"mock-narrator"}, RequiresTools: true},
+			persona.CapabilityChronicling:  {Preferred: []string{"mock-narrator"}, RequiresTools: true},
 		},
 		Defaults: model.DefaultsConfig{Model: "mock-adjudicator"},
 	}

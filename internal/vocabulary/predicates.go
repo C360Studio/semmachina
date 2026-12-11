@@ -405,6 +405,24 @@ const (
 	CompanionBondPolicy            Predicate = "companion.bond.policy"
 	CompanionBondHintLevel         Predicate = "companion.bond.hint-level"
 	CompanionBondHintResetRevision Predicate = "companion.bond.hint-reset-revision"
+
+	SceneSalienceLevel  Predicate = "scene.salience.level"
+	SceneSalienceMarker Predicate = "scene.salience.marker"
+	SceneSalienceTurn   Predicate = "scene.salience.turn"
+	SceneSalienceAt     Predicate = "scene.salience.at"
+
+	ChronicleVignetteRef            Predicate = "chronicle.vignette.ref"
+	ChronicleEntrySequence          Predicate = "chronicle.entry.sequence"
+	ChronicleSalienceLevel          Predicate = "chronicle.salience.level"
+	ChronicleSalienceMarker         Predicate = "chronicle.salience.marker"
+	ChronicleSourceScene            Predicate = "chronicle.source.scene"
+	ChronicleSourceLocation         Predicate = "chronicle.source.location"
+	ChronicleSourceActor            Predicate = "chronicle.source.actor"
+	ChronicleProvenanceTurnID       Predicate = "chronicle.provenance.turn-id"
+	ChronicleProvenanceNarrationRef Predicate = "chronicle.provenance.narration-ref"
+	ChronicleProvenanceVerdictRef   Predicate = "chronicle.provenance.verdict-ref"
+	ChronicleProvenanceRollRef      Predicate = "chronicle.provenance.roll-ref"
+	ChronicleProvenanceEffectsRef   Predicate = "chronicle.provenance.effects-ref"
 )
 
 // allPredicates is the authoritative list. A predicate constant missing from
@@ -508,6 +526,22 @@ var allPredicates = []Predicate{
 	CompanionBondPolicy,
 	CompanionBondHintLevel,
 	CompanionBondHintResetRevision,
+	SceneSalienceLevel,
+	SceneSalienceMarker,
+	SceneSalienceTurn,
+	SceneSalienceAt,
+	ChronicleVignetteRef,
+	ChronicleEntrySequence,
+	ChronicleSalienceLevel,
+	ChronicleSalienceMarker,
+	ChronicleSourceScene,
+	ChronicleSourceLocation,
+	ChronicleSourceActor,
+	ChronicleProvenanceTurnID,
+	ChronicleProvenanceNarrationRef,
+	ChronicleProvenanceVerdictRef,
+	ChronicleProvenanceRollRef,
+	ChronicleProvenanceEffectsRef,
 }
 
 // AllPredicates returns every predicate identity the engine writes.

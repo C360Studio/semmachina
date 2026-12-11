@@ -595,6 +595,50 @@ func TestLoadPackage_AdmitsAGenuineWorldReaction(t *testing.T) {
 	}
 }
 
+// spec: chronicler / Closed scene salience vocabulary and ordered turn-bound pack rule evaluation
+func TestLoadPackage_RefusesWorldRulesReadingOrWritingSalienceOrChronicle(t *testing.T) {
+	cases := map[string]struct {
+		rule  string
+		names []string
+	}{
+		"condition on scene salience": {
+			rule: ruleJSON("world_reads_salience",
+				`{"field":"scene.salience.level","operator":"eq","value":"high"}`, "on_enter",
+				`{"type":"add_triple","predicate":"world.entity.description","object":"changed","max_iterations":1}`),
+			names: []string{"world_reads_salience", "scene.salience.level", "reserved"},
+		},
+		"write to scene salience": {
+			rule: ruleJSON("world_writes_salience", ``, "on_enter",
+				`{"type":"add_triple","predicate":"scene.salience.marker","object":"critical-outcome","max_iterations":1}`),
+			names: []string{"world_writes_salience", "scene.salience.marker", "reserved"},
+		},
+		"condition on chronicle domain": {
+			rule: ruleJSON("world_reads_chronicle",
+				`{"field":"chronicle.entry.sequence","operator":"gte","value":1}`, "on_enter",
+				`{"type":"add_triple","predicate":"world.entity.description","object":"changed","max_iterations":1}`),
+			names: []string{"world_reads_chronicle", "chronicle.entry.sequence", "reserved"},
+		},
+		"write to chronicle domain": {
+			rule: ruleJSON("world_writes_chronicle", ``, "on_enter",
+				`{"type":"add_triple","predicate":"chronicle.vignette.ref","object":"forged","max_iterations":1}`),
+			names: []string{"world_writes_chronicle", "chronicle.vignette.ref", "reserved"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := loadWithRule(t, tc.rule)
+			if err == nil {
+				t.Fatalf("LoadPackage accepted %s", name)
+			}
+			for _, want := range tc.names {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("refusal %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+}
+
 // A world that reacts to nothing is a legitimate world, and the "at least one
 // rule file" requirement is what put a fake rule in the starter package to
 // begin with. Personas stay required: the turn loop cannot run without an

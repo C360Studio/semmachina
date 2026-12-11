@@ -225,6 +225,7 @@ func TestResolve_SealsCopiedSelectionsIntoDisjointPlans(t *testing.T) {
 	}
 }
 
+// spec: experience-packs / Mechanics packs declare optional salience thresholds and ordered turn-bound rules
 func TestResolve_UsesValidatedCatalogSnapshotAfterPublicMutation(t *testing.T) {
 	pkg, err := world.LoadPackage(catalogPackageFS(), world.LoadOptions{})
 	if err != nil {
@@ -246,10 +247,11 @@ func TestResolve_UsesValidatedCatalogSnapshotAfterPublicMutation(t *testing.T) {
 		t.Fatalf("Resolve defaults after public mutation: %v", err)
 	}
 	if got, want := defaults.Experience, (world.ResolvedExperience{
-		PersonaPack:    "dusk",
-		MechanicsPack:  "quiet",
-		PersonaFiles:   []string{"personas/narrator.json", "personas/shared.json"},
-		MechanicsFiles: []string{},
+		PersonaPack:       "dusk",
+		MechanicsPack:     "quiet",
+		PersonaFiles:      []string{"personas/narrator.json", "personas/shared.json"},
+		MechanicsFiles:    []string{},
+		SalienceThreshold: vocabulary.SalienceThresholdDisabled,
 	}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("defaults followed mutable inspection catalog:\n got %#v\nwant %#v", got, want)
 	}
@@ -261,10 +263,11 @@ func TestResolve_UsesValidatedCatalogSnapshotAfterPublicMutation(t *testing.T) {
 		t.Fatalf("Resolve named after public mutation: %v", err)
 	}
 	if got, want := named.Experience, (world.ResolvedExperience{
-		PersonaPack:    "bright",
-		MechanicsPack:  "reactive",
-		PersonaFiles:   []string{"personas/bright.json", "personas/shared.json"},
-		MechanicsFiles: []string{"rules/00-stub.json"},
+		PersonaPack:       "bright",
+		MechanicsPack:     "reactive",
+		PersonaFiles:      []string{"personas/bright.json", "personas/shared.json"},
+		MechanicsFiles:    []string{"rules/00-stub.json"},
+		SalienceThreshold: vocabulary.SalienceThresholdDisabled,
 	}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("named selection followed mutable inspection catalog:\n got %#v\nwant %#v", got, want)
 	}

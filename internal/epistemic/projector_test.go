@@ -1075,6 +1075,43 @@ func TestProjectionRefusesAnObjectThatCannotBeCanonicallySerialized(t *testing.T
 	}
 }
 
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+func TestPublicChronicleEntitiesProjectThroughPublicAudiences(t *testing.T) {
+	const chronicleID = "acme.semmachina.keep.world.chronicle.turn-1"
+	for name, audience := range map[string]epistemic.AuthenticatedAudience{
+		"public-adjudicator": publicAudience(),
+		"narrator":           narratorAudience(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			scenes, graphReader := fixture()
+			scenes.view.Neighbours = append(scenes.view.Neighbours, sceneEntity(chronicleID,
+				fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindChronicle)),
+				fact(vocabulary.WorldEntityName, "CHRONICLE-TITLE-CANARY"),
+				fact(vocabulary.WorldEntityDescription, "CHRONICLE-SUMMARY-CANARY"),
+				fact(vocabulary.ChronicleVignetteRef, "obj://objectstore/chronicle/turn-1/vignette"),
+				fact(vocabulary.ChronicleEntrySequence, int64(1)),
+				fact(vocabulary.ChronicleSalienceLevel, string(vocabulary.SalienceHigh)),
+				fact(vocabulary.ChronicleSalienceMarker, string(vocabulary.SalienceMarkerCriticalOutcome)),
+				fact(vocabulary.ChronicleSourceScene, sceneID),
+				fact(vocabulary.ChronicleSourceActor, actorID),
+			))
+			projection := mustProject(t, scenes, graphReader, audience)
+			body := string(mustBytes(t, projection))
+			for _, want := range []string{
+				chronicleID,
+				"CHRONICLE-TITLE-CANARY",
+				"CHRONICLE-SUMMARY-CANARY",
+				"obj://objectstore/chronicle/turn-1/vignette",
+			} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("%s projection dropped public chronicle fact %q: %s", name, want, body)
+				}
+			}
+			assertNoDanglingReferences(t, projection)
+		})
+	}
+}
+
 func mustProjector(
 	t *testing.T, scenes *fakeScenes, graphReader *fakeProjectionGraph,
 ) *epistemic.Projector {

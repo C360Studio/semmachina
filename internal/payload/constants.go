@@ -76,6 +76,9 @@ const (
 	// triples, never as a decodable wire type. Registering it would advertise a
 	// message shape nothing sends and nothing reads.
 	CategoryTurnState = "turn_state"
+	// CategoryChronicleEntity is the provenance envelope for runtime chronicle
+	// lore entities created through ChronicleBirthContract.
+	CategoryChronicleEntity = "chronicle_entry_entity"
 
 	// CategoryPlayerTurn is the pointer a player entity carries at the turn they
 	// currently hold, and it is deliberately NOT registered for the reason

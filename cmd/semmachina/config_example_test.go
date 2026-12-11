@@ -105,6 +105,7 @@ func TestQwen35ExampleInstanceConfig_TargetsOneLocalLiveSmokeModel(t *testing.T)
 	}
 }
 
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
 func TestGemini36FlashExampleInstanceConfig_TargetsOneToolCapableWireEndpoint(t *testing.T) {
 	raw, err := os.ReadFile("../../configs/instance.gemini36-flash.example.json")
 	if err != nil {
@@ -130,7 +131,7 @@ func TestGemini36FlashExampleInstanceConfig_TargetsOneToolCapableWireEndpoint(t 
 		!endpoint.SupportsTools || endpoint.ToolFormat != "openai" {
 		t.Fatalf("Gemini live endpoint = %+v, want the explicit Gemini wire configuration", endpoint)
 	}
-	for _, capability := range []string{"casekeeping", "companion_decision", "fiction_adjudication", "narration"} {
+	for _, capability := range []string{"casekeeping", "companion_decision", "fiction_adjudication", "narration", "chronicling"} {
 		declaration := cfg.Models.Capabilities[capability]
 		if declaration == nil {
 			t.Errorf("Gemini live configuration has no %s capability", capability)

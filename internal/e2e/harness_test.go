@@ -488,12 +488,14 @@ func mockModels(baseURL string) *model.Registry {
 		Endpoints: map[string]*model.EndpointConfig{
 			"mock-adjudicator": mockmodel.EndpointConfig(baseURL, "semmachina-mock-adjudicator"),
 			"mock-narrator":    mockmodel.EndpointConfig(baseURL, "semmachina-mock-narrator"),
+			"mock-chronicler":  mockmodel.EndpointConfig(baseURL, "semmachina-mock-chronicler"),
 		},
 		Capabilities: map[string]*model.CapabilityConfig{
 			persona.CapabilityCasekeeping:  {Preferred: []string{"mock-adjudicator"}},
 			persona.CapabilityCompanion:    {Preferred: []string{"mock-adjudicator"}},
 			persona.CapabilityAdjudication: {Preferred: []string{"mock-adjudicator"}},
 			persona.CapabilityNarration:    {Preferred: []string{"mock-narrator"}},
+			persona.CapabilityChronicling:  {Preferred: []string{"mock-chronicler"}},
 		},
 		Defaults: model.DefaultsConfig{Model: "mock-adjudicator"},
 	}

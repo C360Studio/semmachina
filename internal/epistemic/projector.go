@@ -454,7 +454,8 @@ func publicEntityKind(entity scene.Entity) bool {
 	}
 	switch vocabulary.EntityKind(kind) {
 	case vocabulary.EntityKindCharacter, vocabulary.EntityKindItem,
-		vocabulary.EntityKindScene, vocabulary.EntityKindPlayer:
+		vocabulary.EntityKindScene, vocabulary.EntityKindPlayer,
+		vocabulary.EntityKindChronicle:
 		return true
 	default:
 		return false
@@ -544,6 +545,18 @@ var publicWorldPredicates = predicateSet(
 	vocabulary.WorldRelationKnows,
 	vocabulary.WorldRelationCarries,
 	vocabulary.WorldRelationOwesDebt,
+	vocabulary.ChronicleVignetteRef,
+	vocabulary.ChronicleEntrySequence,
+	vocabulary.ChronicleSalienceLevel,
+	vocabulary.ChronicleSalienceMarker,
+	vocabulary.ChronicleSourceScene,
+	vocabulary.ChronicleSourceLocation,
+	vocabulary.ChronicleSourceActor,
+	vocabulary.ChronicleProvenanceTurnID,
+	vocabulary.ChronicleProvenanceNarrationRef,
+	vocabulary.ChronicleProvenanceVerdictRef,
+	vocabulary.ChronicleProvenanceRollRef,
+	vocabulary.ChronicleProvenanceEffectsRef,
 )
 
 var publicTurnPredicates = predicateSet(

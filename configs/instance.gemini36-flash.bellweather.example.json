@@ -57,6 +57,11 @@
         "description": "Bellweather narration routed to Gemini 3.6 Flash.",
         "preferred": ["gemini-flash"],
         "requires_tools": true
+      },
+      "chronicling": {
+        "description": "Bellweather background chronicling routed to Gemini 3.6 Flash.",
+        "preferred": ["gemini-flash"],
+        "requires_tools": true
       }
     },
     "defaults": {

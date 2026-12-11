@@ -321,6 +321,7 @@ func TestParseEntities_HonorsCallerSuppliedAttributeBounds(t *testing.T) {
 // AuthorWritable is the closure boundary a world author actually faces. It has
 // to be exactly the world facts minus engine-owned runtime state, or the error
 // message listing "what you may declare" is lying.
+// spec: chronicler / Closed scene salience vocabulary and ordered turn-bound pack rule evaluation
 func TestAuthorWritablePredicates_AreWorldFactsMinusEngineOwnedState(t *testing.T) {
 	writable := make(map[vocabulary.Predicate]bool)
 	for _, p := range world.AuthorWritablePredicates() {
@@ -358,6 +359,22 @@ func TestAuthorWritablePredicates_AreWorldFactsMinusEngineOwnedState(t *testing.
 		vocabulary.CaseTransitionSource:            true,
 		vocabulary.CaseTransitionAt:                true,
 		vocabulary.CaseTransitionFrom:              true,
+		vocabulary.SceneSalienceLevel:              true,
+		vocabulary.SceneSalienceMarker:             true,
+		vocabulary.SceneSalienceTurn:               true,
+		vocabulary.SceneSalienceAt:                 true,
+		vocabulary.ChronicleVignetteRef:            true,
+		vocabulary.ChronicleEntrySequence:          true,
+		vocabulary.ChronicleSalienceLevel:          true,
+		vocabulary.ChronicleSalienceMarker:         true,
+		vocabulary.ChronicleSourceScene:            true,
+		vocabulary.ChronicleSourceLocation:         true,
+		vocabulary.ChronicleSourceActor:            true,
+		vocabulary.ChronicleProvenanceTurnID:       true,
+		vocabulary.ChronicleProvenanceNarrationRef: true,
+		vocabulary.ChronicleProvenanceVerdictRef:   true,
+		vocabulary.ChronicleProvenanceRollRef:      true,
+		vocabulary.ChronicleProvenanceEffectsRef:   true,
 	}
 	for predicate := range engineOwned {
 		if writable[predicate] {
@@ -398,5 +415,13 @@ func TestParseEntities_RejectsAnOversizedLineAndNamesIt(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("rejection reason %q does not explain the size violation", err)
+	}
+}
+
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+func TestParseEntities_RefusesSeededChronicleEntities(t *testing.T) {
+	err := parseErr(t, `{"local_id":"entry1","type":"chronicle","triples":[{"predicate":"world.entity.name","object":"Forged"}]}`)
+	if !strings.Contains(err.Error(), "chronicle") || !strings.Contains(err.Error(), "runtime") {
+		t.Fatalf("rejection %q does not explain that chronicle entities are runtime-only", err)
 	}
 }

@@ -395,10 +395,10 @@ func validateBellweatherBinding(cfg boot.Config) error {
 		!endpoint.SupportsTools || endpoint.ToolFormat != "openai" || endpoint.MaxTokens != 1048576 {
 		return errors.New("instance must exclusively bind and default to the gemini-3.5-flash-lite endpoint through GEMINI_API_KEY")
 	}
-	if len(cfg.Models.Capabilities) != 4 {
-		return errors.New("instance must declare exactly the four Bellweather smoke capabilities")
+	if len(cfg.Models.Capabilities) != 5 {
+		return errors.New("instance must declare exactly the five Bellweather smoke capabilities")
 	}
-	for _, capability := range []string{"casekeeping", "companion_decision", "fiction_adjudication", "narration"} {
+	for _, capability := range []string{"casekeeping", "companion_decision", "fiction_adjudication", "narration", "chronicling"} {
 		declaration := cfg.Models.Capabilities[capability]
 		if declaration == nil || len(declaration.Preferred) != 1 ||
 			declaration.Preferred[0] != "gemini-flash-lite" || !declaration.RequiresTools {

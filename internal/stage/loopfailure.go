@@ -420,6 +420,11 @@ func (w *LoopFailureWatcher) Handle(ctx context.Context, data []byte) error {
 		// than terminated and the mismatch is loud on every attempt.
 		return err
 	}
+	if role == persona.RoleChronicler {
+		w.logger.Warn("background chronicler loop failed without affecting completed turn",
+			"turn", identity.TurnEntityID, "loop_id", event.LoopID, "reason", event.Reason, "error", event.Error)
+		return nil
+	}
 
 	if event.Reason == ReasonMaxIterations {
 		if role == persona.RoleCompanion {

@@ -29,8 +29,11 @@ var requiredScenarios = []string{
 	"crash-resume",
 	"never-terminates",
 	"prose-instead-of-exit",
+	"chronicler-sequence",
+	"chronicler-dedup-and-exhaustion",
 }
 
+// spec: chronicler / Numeric ledger-append-sequence Markdown chronicle export and startup repair
 func TestTurnLoopScenarios_ShipEveryCaseTheSuiteNeeds(t *testing.T) {
 	fixture, err := mockmodel.TurnLoopScenarios()
 	if err != nil {

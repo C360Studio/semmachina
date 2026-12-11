@@ -231,6 +231,27 @@ func closedSets() []closedSet {
 			nearMiss:  []string{"body_observed", "accusation", "case-solved", "Body-Observed"},
 			sampleBad: "case-solved",
 		},
+		{
+			kind:      vocabulary.KindSalienceLevel,
+			members:   strs(vocabulary.SalienceLevels()),
+			parse:     asStringParser(vocabulary.ParseSalienceLevel),
+			nearMiss:  []string{"medium", "extreme", "critical", "High"},
+			sampleBad: "extreme",
+		},
+		{
+			kind:      vocabulary.KindSalienceMarker,
+			members:   strs(vocabulary.SalienceMarkers()),
+			parse:     asStringParser(vocabulary.ParseSalienceMarker),
+			nearMiss:  []string{"character_death", "critical_outcome", "narrative_turn", "Case-Milestone"},
+			sampleBad: "character_death",
+		},
+		{
+			kind:      vocabulary.KindSalienceThreshold,
+			members:   strs(vocabulary.SalienceThresholds()),
+			parse:     asStringParser(vocabulary.ParseSalienceThreshold),
+			nearMiss:  []string{"none", "off", "medium", "Moderate"},
+			sampleBad: "off",
+		},
 	}
 }
 
@@ -312,6 +333,7 @@ func TestClosedSets_RejectionNamesTheKindValueAndAllowedSet(t *testing.T) {
 // Sets() is what generates the adjudicator's JSON-Schema enums and the rule
 // pack's allowed values. If it drifts from the typed accessors, those two
 // consumers silently disagree with the Go validator.
+// spec: chronicler / Closed scene salience vocabulary and ordered turn-bound pack rule evaluation
 func TestSets_MatchTheTypedAccessorsExactly(t *testing.T) {
 	sets := vocabulary.Sets()
 	if len(sets) != len(closedSets()) {

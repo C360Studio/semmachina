@@ -27,6 +27,8 @@ const (
 	RoleCasekeeper Role = "casekeeper"
 	// RoleCompanion makes a structural intervention from actor-scoped knowledge.
 	RoleCompanion Role = "companion"
+	// RoleChronicler synthesizes a durable background prose vignette for salient completed turns.
+	RoleChronicler Role = "chronicler"
 )
 
 // ModelSlot is the size class a persona expects to run on.
@@ -70,6 +72,8 @@ const (
 	CapabilityCasekeeping = "casekeeping"
 	// CapabilityCompanion resolves the generic companion decision role.
 	CapabilityCompanion = "companion_decision"
+	// CapabilityChronicling resolves the background chronicler prose role.
+	CapabilityChronicling = "chronicling"
 )
 
 // Iteration budgets and per-call timeouts.
@@ -95,6 +99,8 @@ const (
 	// CompanionMaxIterations is exactly one for automatic warnings. Explicit
 	// player hints bypass the model entirely.
 	CompanionMaxIterations = 1
+	// ChroniclerMaxIterations permits one exit and one correction round for background chronicling.
+	ChroniclerMaxIterations = 2
 
 	// AdjudicatorTimeout bounds one adjudication's model calls.
 	AdjudicatorTimeout = 90 * time.Second
@@ -104,6 +110,8 @@ const (
 	// CasekeeperTimeout bounds private structured interpretation.
 	CasekeeperTimeout = 90 * time.Second
 	CompanionTimeout  = 90 * time.Second
+	// ChroniclerTimeout bounds one background chronicler prose model call.
+	ChroniclerTimeout = 120 * time.Second
 )
 
 // Spec is one persona's whole configuration: which model class it expects, how
@@ -207,9 +215,22 @@ func Companion() Spec {
 	}
 }
 
+// Chronicler returns the background chronicler persona's spec.
+func Chronicler() Spec {
+	return Spec{
+		Role:          RoleChronicler,
+		Slot:          SlotLarge,
+		Capability:    CapabilityChronicling,
+		MaxIterations: ChroniclerMaxIterations,
+		Timeout:       ChroniclerTimeout,
+		Artifact:      vocabulary.ChronicleVignetteRef,
+		Tool:          chroniclerToolDefinition(),
+	}
+}
+
 // specs is the authoritative list. A persona missing from it is invisible to
 // boot-time registry checks and to tool registration.
-var specs = []Spec{Casekeeper(), Companion(), Adjudicator(), Narrator()}
+var specs = []Spec{Casekeeper(), Companion(), Adjudicator(), Narrator(), Chronicler()}
 
 // Specs returns every persona this engine runs.
 func Specs() []Spec { return slices.Clone(specs) }

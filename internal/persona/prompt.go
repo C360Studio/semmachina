@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/pkg/types"
 
 	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
@@ -37,6 +38,9 @@ type ArtifactReader interface {
 	GetTestimony(ctx context.Context, ref content.Ref) (*content.Testimony, error)
 	GetCompanionStageRecord(ctx context.Context, ref content.Ref) (*payload.CompanionStageRecord, error)
 	GetCompanionDecision(ctx context.Context, ref content.Ref) (*payload.CompanionDecision, error)
+	GetRoll(ctx context.Context, ref content.Ref) (*payload.RollResult, error)
+	GetEffectBatch(ctx context.Context, ref content.Ref) (*payload.EffectBatch, error)
+	GetNarration(ctx context.Context, ref content.Ref) (*content.Narration, error)
 }
 
 // The claim above, enforced by the compiler rather than by a doc comment.
@@ -291,6 +295,200 @@ func (b *Builder) Narrate(ctx context.Context, view *epistemic.Projection) (Task
 	return TaskRequest{
 		Identity: identity, ResumeAttempt: resumeAttempt, Band: outcome.Band, Prompt: out.String(),
 	}, nil
+}
+
+// Chronicle renders the background chronicler's prompt from an audience-routed
+// epistemic projection (NarratorAudience or DenouementAudience) and the source
+// turn's committed TurnManifest, including only audience-safe fields from
+// committed artifacts and omitting private CaseDecisionRecord and unselected
+// Verdict.Bands.
+func (b *Builder) Chronicle(
+	ctx context.Context,
+	view *epistemic.Projection,
+	manifest *payload.TurnManifest,
+) (TaskRequest, error) {
+	if view == nil {
+		return TaskRequest{}, errors.New("rendering a chronicle prompt requires an assembled view")
+	}
+	if manifest == nil {
+		return TaskRequest{}, errors.New("rendering a chronicle prompt requires a turn manifest")
+	}
+	if view.Purpose != epistemic.PurposeNarrator && view.Purpose != epistemic.PurposeDenouement {
+		return TaskRequest{}, fmt.Errorf("chronicle prompt requires %s or %s projection, got %s",
+			epistemic.PurposeNarrator, epistemic.PurposeDenouement, view.Purpose)
+	}
+	if view.Purpose == epistemic.PurposeNarrator && view.HasSolution {
+		return TaskRequest{}, errors.New("ordinary chronicler projection must not carry canonical solution")
+	}
+	if view.Purpose == epistemic.PurposeDenouement && !view.HasSolution {
+		return TaskRequest{}, errors.New("denouement chronicler projection must carry its authorized canonical solution")
+	}
+	if err := validateProjectionForPrompt(view); err != nil {
+		return TaskRequest{}, err
+	}
+	if manifest.TurnID != view.TurnID {
+		return TaskRequest{}, fmt.Errorf("manifest turn %q disagrees with projection turn %q", manifest.TurnID, view.TurnID)
+	}
+	if manifest.Phase != vocabulary.PhaseComplete {
+		return TaskRequest{}, fmt.Errorf("chronicle prompt requires a complete turn manifest, got phase %q", manifest.Phase)
+	}
+
+	actionRef, err := content.ParseRef(manifest.ActionRef)
+	if err != nil || actionRef.IsZero() {
+		return TaskRequest{}, fmt.Errorf("parse manifest action_ref: %w", err)
+	}
+	action, err := b.artifacts.GetAction(ctx, actionRef)
+	if err != nil {
+		return TaskRequest{}, fmt.Errorf("resolve player action for chronicler turn %s: %w", view.TurnEntityID, err)
+	}
+	identity, err := identityOf(view, action)
+	if err != nil {
+		return TaskRequest{}, err
+	}
+
+	verdictRef, err := content.ParseRef(manifest.VerdictRef)
+	if err != nil || verdictRef.IsZero() {
+		return TaskRequest{}, fmt.Errorf("parse manifest verdict_ref: %w", err)
+	}
+	verdict, err := b.artifacts.GetVerdict(ctx, verdictRef)
+	if err != nil {
+		return TaskRequest{}, fmt.Errorf("resolve verdict for chronicler turn %s: %w", view.TurnEntityID, err)
+	}
+	if verdict.TurnID != view.TurnID {
+		return TaskRequest{}, fmt.Errorf("verdict at %s belongs to turn %s, not %s", verdictRef, verdict.TurnID, view.TurnID)
+	}
+
+	var roll *payload.RollResult
+	if manifest.RollRef != "" {
+		rollRef, parseErr := content.ParseRef(manifest.RollRef)
+		if parseErr != nil || rollRef.IsZero() {
+			return TaskRequest{}, fmt.Errorf("parse manifest roll_ref: %w", parseErr)
+		}
+		roll, err = b.artifacts.GetRoll(ctx, rollRef)
+		if err != nil {
+			return TaskRequest{}, fmt.Errorf("resolve roll result for chronicler turn %s: %w", view.TurnEntityID, err)
+		}
+		if roll.TurnID != view.TurnID {
+			return TaskRequest{}, fmt.Errorf("roll result at %s belongs to turn %s, not %s", rollRef, roll.TurnID, view.TurnID)
+		}
+	}
+
+	var effects *payload.EffectBatch
+	if manifest.EffectBatchRef != "" {
+		effectsRef, parseErr := content.ParseRef(manifest.EffectBatchRef)
+		if parseErr != nil || effectsRef.IsZero() {
+			return TaskRequest{}, fmt.Errorf("parse manifest effect_batch_ref: %w", parseErr)
+		}
+		effects, err = b.artifacts.GetEffectBatch(ctx, effectsRef)
+		if err != nil {
+			return TaskRequest{}, fmt.Errorf("resolve effect batch for chronicler turn %s: %w", view.TurnEntityID, err)
+		}
+		if effects.TurnID != view.TurnID {
+			return TaskRequest{}, fmt.Errorf("effect batch at %s belongs to turn %s, not %s", effectsRef, effects.TurnID, view.TurnID)
+		}
+		for _, intent := range effects.Intents {
+			if err := verifyEffectEntityAudienceSafe(view, intent.Target); err != nil {
+				return TaskRequest{}, err
+			}
+			if intent.Object != "" {
+				if err := verifyEffectEntityAudienceSafe(view, intent.Object); err != nil {
+					return TaskRequest{}, err
+				}
+			}
+		}
+	}
+
+	narrationRef, err := content.ParseRef(manifest.NarrationRef)
+	if err != nil || narrationRef.IsZero() {
+		return TaskRequest{}, fmt.Errorf("parse manifest narration_ref: %w", err)
+	}
+	narration, err := b.artifacts.GetNarration(ctx, narrationRef)
+	if err != nil {
+		return TaskRequest{}, fmt.Errorf("resolve narration for chronicler turn %s: %w", view.TurnEntityID, err)
+	}
+	if narration.TurnID != view.TurnID {
+		return TaskRequest{}, fmt.Errorf("narration at %s belongs to turn %s, not %s", narrationRef, narration.TurnID, view.TurnID)
+	}
+
+	narrationCtx, err := b.narrationContext(ctx, view)
+	if err != nil {
+		return TaskRequest{}, err
+	}
+
+	return TaskRequest{
+		Identity: identity,
+		Prompt:   renderChroniclePrompt(view, action, verdict, roll, effects, narrationCtx, narration),
+	}, nil
+}
+
+func renderChroniclePrompt(
+	view *epistemic.Projection,
+	action *payload.PlayerAction,
+	verdict *payload.Verdict,
+	roll *payload.RollResult,
+	effects *payload.EffectBatch,
+	narrationCtx narrationArtifactContext,
+	narration *content.Narration,
+) string {
+	var out strings.Builder
+	writeWorld(&out, view)
+	out.WriteString("\n# What the player declared\n\n")
+	out.WriteString(quoteAction(action.Text))
+	out.WriteString("\n\n# Adjudicated judgment\n\n")
+	fmt.Fprintf(&out, "plausibility: %s\n", verdict.Scalars.Plausibility)
+	fmt.Fprintf(&out, "risk: %s\n", verdict.Scalars.Risk)
+	fmt.Fprintf(&out, "consequence: %s\n", verdict.Scalars.Consequence)
+	fmt.Fprintf(&out, "requires_roll: %t\n", verdict.Scalars.RequiresRoll)
+	if verdict.Rationale != "" {
+		fmt.Fprintf(&out, "rationale: %s\n", verdict.Rationale)
+	}
+
+	out.WriteString("\n# Resolution\n\n")
+	if roll != nil {
+		fmt.Fprintf(&out, "dice: %v\nmodifier_total: %d\ntotal: %d\nband: %s\n",
+			roll.Dice, roll.ModifierTotal, roll.Total, roll.Band)
+	} else {
+		out.WriteString("band: auto (no roll)\n")
+	}
+
+	out.WriteString("\n# Committed world changes\n\n")
+	if effects == nil || len(effects.Intents) == 0 {
+		out.WriteString("No structural world changes were committed.\n")
+	} else {
+		fmt.Fprintf(&out, "band: %s\n", effects.Band)
+		for _, intent := range effects.Intents {
+			fmt.Fprintf(&out, "- %s\n", describeIntent(intent))
+		}
+	}
+
+	narrationCtx.write(&out)
+
+	out.WriteString("\n# Committed narration\n\n")
+	fmt.Fprintf(&out, "salience: %s\n\n%s\n", narration.Salience, narration.Prose)
+
+	if view.Purpose == epistemic.PurposeDenouement {
+		out.WriteString("\n# Authorized canonical solution\n\n")
+		fmt.Fprintf(&out, "culprit: %s\nmethod: %s\nmotive: %s\n",
+			view.Solution.Culprit, view.Solution.Method, view.Solution.Motive)
+	}
+	out.WriteString("\nChronicle this salient turn into a durable prose vignette and exit through ")
+	out.WriteString(ChroniclerToolName)
+	out.WriteString(".\n")
+	return out.String()
+}
+
+func verifyEffectEntityAudienceSafe(view *epistemic.Projection, entityID string) error {
+	if _, ok := view.Entity(entityID); ok {
+		return nil
+	}
+	parsed, err := types.ParseEntityID(entityID)
+	if err != nil {
+		return fmt.Errorf("effect references invalid entity %q: %w", entityID, err)
+	}
+	if parsed.Domain == vocabulary.DomainWorld {
+		return nil
+	}
+	return fmt.Errorf("effect references non-public entity %s outside the authorized chronicler projection", entityID)
 }
 
 type narrationArtifactContext struct {

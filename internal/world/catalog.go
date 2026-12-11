@@ -22,12 +22,14 @@ const PacksFile = "packs.yaml"
 // PackCatalog is the validated set of package-authored experience choices.
 // File lists are package-relative, sorted, and safe to copy into a Plan.
 type PackCatalog struct {
-	Version              int
-	DefaultPersonaPack   string
-	DefaultMechanicsPack string
-	PersonaPacks         map[string][]string
-	MechanicsPacks       map[string][]string
-	personaCoverage      map[string]personaRoleCoverage
+	Version                     int
+	DefaultPersonaPack          string
+	DefaultMechanicsPack        string
+	PersonaPacks                map[string][]string
+	MechanicsPacks              map[string][]string
+	MechanicsSalienceThresholds map[string]vocabulary.SalienceThreshold
+	MechanicsSalienceRules      map[string][]SalienceRule
+	personaCoverage             map[string]personaRoleCoverage
 }
 
 type personaRoleCoverage uint8
@@ -35,14 +37,15 @@ type personaRoleCoverage uint8
 const (
 	coversAdjudicator personaRoleCoverage = 1 << iota
 	coversNarrator
+	coversChronicler
 	requiredPersonaCoverage = coversAdjudicator | coversNarrator
 )
 
 type catalogWire struct {
-	Version        int                 `yaml:"version"`
-	Defaults       catalogDefaultsWire `yaml:"defaults"`
-	PersonaPacks   map[string]packWire `yaml:"persona_packs"`
-	MechanicsPacks map[string]packWire `yaml:"mechanics_packs"`
+	Version        int                          `yaml:"version"`
+	Defaults       catalogDefaultsWire          `yaml:"defaults"`
+	PersonaPacks   map[string]packWire          `yaml:"persona_packs"`
+	MechanicsPacks map[string]mechanicsPackWire `yaml:"mechanics_packs"`
 }
 
 type catalogDefaultsWire struct {
@@ -52,6 +55,12 @@ type catalogDefaultsWire struct {
 
 type packWire struct {
 	Files []string `yaml:"files"`
+}
+
+type mechanicsPackWire struct {
+	Files             []string           `yaml:"files"`
+	SalienceThreshold string             `yaml:"salience_threshold"`
+	SalienceRules     []salienceRuleWire `yaml:"salience_rules"`
 }
 
 func loadCatalog(
@@ -82,11 +91,13 @@ func implicitCatalog(personaFiles []string) PackCatalog {
 	personas := cloneStrings(personaFiles)
 	sort.Strings(personas)
 	return PackCatalog{
-		Version:              1,
-		DefaultPersonaPack:   "default",
-		DefaultMechanicsPack: "default",
-		PersonaPacks:         map[string][]string{"default": personas},
-		MechanicsPacks:       map[string][]string{"default": {}},
+		Version:                     1,
+		DefaultPersonaPack:          "default",
+		DefaultMechanicsPack:        "default",
+		PersonaPacks:                map[string][]string{"default": personas},
+		MechanicsPacks:              map[string][]string{"default": {}},
+		MechanicsSalienceThresholds: map[string]vocabulary.SalienceThreshold{"default": vocabulary.SalienceThresholdDisabled},
+		MechanicsSalienceRules:      map[string][]SalienceRule{"default": nil},
 	}
 }
 
@@ -125,9 +136,37 @@ func parseCatalog(fsys fs.FS, data []byte) (PackCatalog, error) {
 	if err != nil {
 		return PackCatalog{}, err
 	}
-	mechanics, err := validatePacks(fsys, "mechanics_packs", RulesDir, wire.MechanicsPacks, true, checkRuleFile)
+	mechanicsWireAsPacks := make(map[string]packWire, len(wire.MechanicsPacks))
+	for name, mp := range wire.MechanicsPacks {
+		mechanicsWireAsPacks[name] = packWire{Files: mp.Files}
+	}
+	mechanics, err := validatePacks(fsys, "mechanics_packs", RulesDir, mechanicsWireAsPacks, true, checkRuleFile)
 	if err != nil {
 		return PackCatalog{}, err
+	}
+	thresholds := make(map[string]vocabulary.SalienceThreshold, len(wire.MechanicsPacks))
+	salienceRules := make(map[string][]SalienceRule, len(wire.MechanicsPacks))
+	mechNames := make([]string, 0, len(wire.MechanicsPacks))
+	for name := range wire.MechanicsPacks {
+		mechNames = append(mechNames, name)
+	}
+	sort.Strings(mechNames)
+	for _, name := range mechNames {
+		mp := wire.MechanicsPacks[name]
+		threshold := vocabulary.SalienceThresholdDisabled
+		if mp.SalienceThreshold != "" {
+			parsed, parseErr := vocabulary.ParseSalienceThreshold(mp.SalienceThreshold)
+			if parseErr != nil {
+				return PackCatalog{}, catalogError("mechanics_packs."+name+".salience_threshold", parseErr)
+			}
+			threshold = parsed
+		}
+		compiled, ruleErr := compileSalienceRules(name, mp.SalienceRules)
+		if ruleErr != nil {
+			return PackCatalog{}, ruleErr
+		}
+		thresholds[name] = threshold
+		salienceRules[name] = compiled
 	}
 	if _, ok := personas[wire.Defaults.PersonaPack]; !ok {
 		return PackCatalog{}, catalogError("defaults.persona_pack",
@@ -138,21 +177,41 @@ func parseCatalog(fsys fs.FS, data []byte) (PackCatalog, error) {
 			fmt.Errorf("%q names no mechanics pack", wire.Defaults.MechanicsPack))
 	}
 	personaCoverage := make(map[string]personaRoleCoverage, len(personas))
+	anyCoversChronicler := false
 	for name, files := range personas {
 		coverage, err := personaCoverageForFiles(fsys, files)
 		if err != nil {
 			return PackCatalog{}, err
 		}
 		personaCoverage[name] = coverage
+		if coverage&coversChronicler != 0 {
+			anyCoversChronicler = true
+		}
+	}
+	for _, name := range mechNames {
+		if thresholds[name].Enabled() && !anyCoversChronicler {
+			return PackCatalog{}, catalogError("mechanics_packs."+name+".salience_threshold",
+				fmt.Errorf("mechanics pack %q enables salience_threshold %q, but no persona_packs entry covers role %q",
+					name, thresholds[name], enginepersona.RoleChronicler))
+		}
+	}
+	if defaultThreshold := thresholds[wire.Defaults.MechanicsPack]; defaultThreshold.Enabled() {
+		if err := validatePersonaCoverage(
+			wire.Defaults.PersonaPack, personaCoverage[wire.Defaults.PersonaPack], defaultThreshold,
+		); err != nil {
+			return PackCatalog{}, catalogError("defaults.persona_pack", err)
+		}
 	}
 
 	return PackCatalog{
-		Version:              1,
-		DefaultPersonaPack:   wire.Defaults.PersonaPack,
-		DefaultMechanicsPack: wire.Defaults.MechanicsPack,
-		PersonaPacks:         personas,
-		MechanicsPacks:       mechanics,
-		personaCoverage:      personaCoverage,
+		Version:                     1,
+		DefaultPersonaPack:          wire.Defaults.PersonaPack,
+		DefaultMechanicsPack:        wire.Defaults.MechanicsPack,
+		PersonaPacks:                personas,
+		MechanicsPacks:              mechanics,
+		MechanicsSalienceThresholds: thresholds,
+		MechanicsSalienceRules:      salienceRules,
+		personaCoverage:             personaCoverage,
 	}, nil
 }
 
@@ -267,6 +326,18 @@ func clonePackCatalog(in PackCatalog) PackCatalog {
 			out.MechanicsPacks[name] = cloneStrings(files)
 		}
 	}
+	if in.MechanicsSalienceThresholds != nil {
+		out.MechanicsSalienceThresholds = make(map[string]vocabulary.SalienceThreshold, len(in.MechanicsSalienceThresholds))
+		for name, th := range in.MechanicsSalienceThresholds {
+			out.MechanicsSalienceThresholds[name] = th
+		}
+	}
+	if in.MechanicsSalienceRules != nil {
+		out.MechanicsSalienceRules = make(map[string][]SalienceRule, len(in.MechanicsSalienceRules))
+		for name, rules := range in.MechanicsSalienceRules {
+			out.MechanicsSalienceRules[name] = cloneSalienceRules(rules)
+		}
+	}
 	if in.personaCoverage != nil {
 		out.personaCoverage = make(map[string]personaRoleCoverage, len(in.personaCoverage))
 		for name, coverage := range in.personaCoverage {
@@ -282,6 +353,8 @@ func isZeroCatalog(catalog PackCatalog) bool {
 		catalog.DefaultMechanicsPack == "" &&
 		catalog.PersonaPacks == nil &&
 		catalog.MechanicsPacks == nil &&
+		catalog.MechanicsSalienceThresholds == nil &&
+		catalog.MechanicsSalienceRules == nil &&
 		catalog.personaCoverage == nil
 }
 
@@ -310,6 +383,8 @@ func personaCoverageForRecords(records []enginepersona.Record) personaRoleCovera
 				coverage |= coversAdjudicator
 			case enginepersona.RoleNarrator:
 				coverage |= coversNarrator
+			case enginepersona.RoleChronicler:
+				coverage |= coversChronicler
 			}
 		}
 	}
@@ -317,18 +392,32 @@ func personaCoverageForRecords(records []enginepersona.Record) personaRoleCovera
 }
 
 // ValidatePersonaRoleCoverage rechecks that construction-bound persona values
-// collectively serve both engine-required roles.
+// collectively serve both core engine-required roles.
 func ValidatePersonaRoleCoverage(pack string, records []enginepersona.Record) error {
-	return validatePersonaCoverage(pack, personaCoverageForRecords(records))
+	return validatePersonaCoverage(pack, personaCoverageForRecords(records), vocabulary.SalienceThresholdDisabled)
 }
 
-func validatePersonaCoverage(pack string, coverage personaRoleCoverage) error {
+// ValidatePersonaRoleCoverageForThreshold rechecks that construction-bound
+// persona values serve adjudicator, narrator, and (when threshold is active)
+// chronicler.
+func ValidatePersonaRoleCoverageForThreshold(
+	pack string, threshold vocabulary.SalienceThreshold, records []enginepersona.Record,
+) error {
+	return validatePersonaCoverage(pack, personaCoverageForRecords(records), threshold)
+}
+
+func validatePersonaCoverage(
+	pack string, coverage personaRoleCoverage, threshold vocabulary.SalienceThreshold,
+) error {
 	var missing []string
 	if coverage&coversAdjudicator == 0 {
 		missing = append(missing, string(enginepersona.RoleAdjudicator))
 	}
 	if coverage&coversNarrator == 0 {
 		missing = append(missing, string(enginepersona.RoleNarrator))
+	}
+	if threshold.Enabled() && coverage&coversChronicler == 0 {
+		missing = append(missing, string(enginepersona.RoleChronicler))
 	}
 	if len(missing) != 0 {
 		return fmt.Errorf(
@@ -366,15 +455,19 @@ func (p *Package) resolveExperience(selection ExperienceSelection) (ResolvedExpe
 		return ResolvedExperience{}, fmt.Errorf("instance experience persona pack %q is not declared by %s",
 			personaPack, PacksFile)
 	}
-	if coverage, known := catalog.personaCoverage[personaPack]; known {
-		if err := validatePersonaCoverage(personaPack, coverage); err != nil {
-			return ResolvedExperience{}, err
-		}
-	}
 	mechanicsFiles, ok := catalog.MechanicsPacks[mechanicsPack]
 	if !ok {
 		return ResolvedExperience{}, fmt.Errorf("instance experience mechanics pack %q is not declared by %s",
 			mechanicsPack, PacksFile)
+	}
+	threshold := vocabulary.SalienceThresholdDisabled
+	if th, hasThreshold := catalog.MechanicsSalienceThresholds[mechanicsPack]; hasThreshold && th != "" {
+		threshold = th
+	}
+	if coverage, known := catalog.personaCoverage[personaPack]; known {
+		if err := validatePersonaCoverage(personaPack, coverage, threshold); err != nil {
+			return ResolvedExperience{}, fmt.Errorf("%s: %w", PacksFile, err)
+		}
 	}
 
 	personas := cloneStrings(personaFiles)
@@ -382,9 +475,11 @@ func (p *Package) resolveExperience(selection ExperienceSelection) (ResolvedExpe
 	sort.Strings(personas)
 	sort.Strings(mechanics)
 	return ResolvedExperience{
-		PersonaPack:    personaPack,
-		MechanicsPack:  mechanicsPack,
-		PersonaFiles:   personas,
-		MechanicsFiles: mechanics,
+		PersonaPack:       personaPack,
+		MechanicsPack:     mechanicsPack,
+		PersonaFiles:      personas,
+		MechanicsFiles:    mechanics,
+		SalienceThreshold: threshold,
+		SalienceRules:     cloneSalienceRules(catalog.MechanicsSalienceRules[mechanicsPack]),
 	}, nil
 }
