@@ -1,6 +1,7 @@
 # Persona Dispatch Candidate-Bucket Compatibility Decision
 
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, medium) sha256:f987566c30ae
 
 ## Decisions you are making by approving
 

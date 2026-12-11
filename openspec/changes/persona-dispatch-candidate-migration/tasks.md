@@ -2,7 +2,7 @@
 
 ## 1. Proposal & Design Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — obtain owner/judge proposal approval on `openspec/changes/persona-dispatch-candidate-migration/proposal.md` and `design.md` (with OQ1 resolved to Option A per PR #42 `#issuecomment-7607723501`) at the `ateam state spec-queue` digest before editing repository files; acceptance: `Approved-by:` or `Judged-by:` recorded at the matching digest and this hold removed.
+- [x] 1.1 Obtain owner/judge proposal approval on `openspec/changes/persona-dispatch-candidate-migration/proposal.md` and `design.md` (with OQ1 resolved to Option A per PR #42 `#issuecomment-7607723501`) at the `ateam state spec-queue` digest before editing repository files; acceptance: `Approved-by:` or `Judged-by:` recorded at the matching digest and this hold removed.
 
 ## 2. Execution (Option A)
 
