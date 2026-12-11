@@ -31,6 +31,7 @@ type authorityGraph struct {
 	mu              sync.Mutex
 	states          map[string]*graph.EntityState
 	revisions       map[string]uint64
+	bucketSeq       uint64
 	reconcileLog    []uint64
 	beforeReconcile func(id string, expectedRev uint64)
 }
@@ -40,9 +41,34 @@ func (g *authorityGraph) revOfLocked(id string) uint64 {
 		g.revisions = map[string]uint64{}
 	}
 	if g.revisions[id] == 0 {
-		g.revisions[id] = 1
+		g.bucketSeq++
+		g.revisions[id] = g.bucketSeq
 	}
 	return g.revisions[id]
+}
+
+func (g *authorityGraph) nextBucketRevLocked(id string) uint64 {
+	if g.revisions == nil {
+		g.revisions = map[string]uint64{}
+	}
+	if g.revisions[id] > g.bucketSeq {
+		g.bucketSeq = g.revisions[id]
+	}
+	g.bucketSeq++
+	g.revisions[id] = g.bucketSeq
+	return g.bucketSeq
+}
+
+// touchOtherEntity simulates bucket-wide NATS KV writes to another entity in
+// ENTITY_STATES so subsequent writes to the bond receive a non-sequential revision.
+func (g *authorityGraph) touchOtherEntity(otherID string, writes int) uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var rev uint64
+	for range writes {
+		rev = g.nextBucketRevLocked(otherID)
+	}
+	return rev
 }
 
 func (g *authorityGraph) GetEntityExact(_ context.Context, id string) (*graph.EntityState, uint64, error) {
@@ -80,23 +106,23 @@ func (g *authorityGraph) EntitiesByPredicateValue(_ context.Context, predicate, 
 
 func (g *authorityGraph) ReconcileAt(
 	_ context.Context, target projectioncontract.Target, id string, expectedRevision uint64, triples []message.Triple,
-) (*graph.EntityState, error) {
+) (*graph.EntityState, uint64, error) {
 	if hook := g.beforeReconcile; hook != nil {
 		hook(id, expectedRevision)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if target != projectioncontract.CompanionBondHint {
-		return nil, errors.New("unexpected companion bond projection target")
+		return nil, 0, errors.New("unexpected companion bond projection target")
 	}
 	state := g.states[id]
 	if state == nil {
-		return nil, graphio.ErrEntityNotFound
+		return nil, 0, graphio.ErrEntityNotFound
 	}
 	currentRev := g.revOfLocked(id)
 	g.reconcileLog = append(g.reconcileLog, expectedRevision)
 	if expectedRevision != 0 && expectedRevision != currentRev {
-		return nil, &projection.MutationError{
+		return nil, 0, &projection.MutationError{
 			Operation: projection.MutationOperationReconcile,
 			Kind:      projection.MutationRevisionConflict,
 			Code:      graph.ErrorCodeRevisionMismatch,
@@ -117,17 +143,18 @@ func (g *authorityGraph) ReconcileAt(
 	}
 	for _, incoming := range triples {
 		if !allowed[incoming.Predicate] {
-			return nil, fmt.Errorf("predicate %q outside target %+v", incoming.Predicate, target)
+			return nil, 0, fmt.Errorf("predicate %q outside target %+v", incoming.Predicate, target)
 		}
 		kept = append(kept, incoming)
 	}
 	state.Triples = kept
-	g.revisions[id] = currentRev + 1
-	return state.Clone(), nil
+	rev := g.nextBucketRevLocked(id)
+	return state.Clone(), rev, nil
 }
 
 func (g *authorityGraph) Reconcile(ctx context.Context, target projectioncontract.Target, id string, triples []message.Triple) (*graph.EntityState, error) {
-	return g.ReconcileAt(ctx, target, id, 0, triples)
+	st, _, err := g.ReconcileAt(ctx, target, id, 0, triples)
+	return st, err
 }
 
 func state(id string, kind vocabulary.EntityKind, facts ...message.Triple) *graph.EntityState {

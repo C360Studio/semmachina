@@ -355,7 +355,8 @@ func (s *playerMergeFailingStore) Reconcile(
 	entityID string,
 	triples []message.Triple,
 ) (*graph.EntityState, error) {
-	return s.ReconcileAt(ctx, target, entityID, 0, triples)
+	st, _, err := s.ReconcileAt(ctx, target, entityID, 0, triples)
+	return st, err
 }
 
 func (s *playerMergeFailingStore) ReconcileAt(
@@ -364,9 +365,9 @@ func (s *playerMergeFailingStore) ReconcileAt(
 	entityID string,
 	expectedRevision uint64,
 	triples []message.Triple,
-) (*graph.EntityState, error) {
+) (*graph.EntityState, uint64, error) {
 	if s.fail && entityID == testPlayerID {
-		return nil, errors.New("the player lane is unreachable")
+		return nil, 0, errors.New("the player lane is unreachable")
 	}
 	return s.fakeStore.ReconcileAt(ctx, target, entityID, expectedRevision, triples)
 }

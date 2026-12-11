@@ -88,7 +88,7 @@ type TurnStore interface {
 	EntitiesWithPrefix(ctx context.Context, prefix, cursor string, limit int) (graphio.PrefixPage, error)
 	GetEntityExact(ctx context.Context, id string) (*graph.EntityState, uint64, error)
 	Reconcile(context.Context, projectioncontract.Target, string, []message.Triple) (*graph.EntityState, error)
-	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, error)
+	ReconcileAt(context.Context, projectioncontract.Target, string, uint64, []message.Triple) (*graph.EntityState, uint64, error)
 }
 
 // TriggerPublisher puts a stage trigger back on the stage stream.
@@ -845,7 +845,7 @@ func (r *Reconciler) countAttemptAt(ctx context.Context, turnID, turnEntityID st
 	if err != nil {
 		return err
 	}
-	if _, err := r.turns.ReconcileAt(ctx, projectioncontract.TurnResume, turnEntityID, expectedRevision, triples); err != nil {
+	if _, _, err := r.turns.ReconcileAt(ctx, projectioncontract.TurnResume, turnEntityID, expectedRevision, triples); err != nil {
 		return fmt.Errorf("record fenced resume attempt %d on turn %s: %w", attempt, turnEntityID, err)
 	}
 	return nil

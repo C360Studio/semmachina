@@ -90,8 +90,15 @@ func (g *companionGraph) EntitiesByPredicateValue(_ context.Context, predicate, 
 }
 func (g *companionGraph) ReconcileAt(
 	ctx context.Context, target projectioncontract.Target, id string, _ uint64, triples []message.Triple,
-) (*graph.EntityState, error) {
-	return g.Reconcile(ctx, target, id, triples)
+) (*graph.EntityState, uint64, error) {
+	st, err := g.Reconcile(ctx, target, id, triples)
+	if err != nil {
+		return nil, 0, err
+	}
+	g.mu.Lock()
+	rev := uint64(g.mergeCalls + 1)
+	g.mu.Unlock()
+	return st, rev, nil
 }
 
 func (g *companionGraph) Reconcile(_ context.Context, target projectioncontract.Target, id string, triples []message.Triple) (*graph.EntityState, error) {

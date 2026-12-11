@@ -749,3 +749,86 @@ func TestIntegration_SingleSourceHintReconciliationAndBaseWorldCompatibility(t *
 		}
 	})
 }
+
+// spec: companion-support / Hint ladder is deterministic and bounded
+func TestIntegration_HintMutationsReturnAuthoritativeBucketWideRevision(t *testing.T) {
+	live := prepareLiveCompanion(t)
+	ctx := t.Context()
+
+	writeSiblingTurn := func(attempt int) uint64 {
+		t.Helper()
+		_, turnRev, err := live.graph.GetEntityExact(ctx, live.accepted.TurnEntityID)
+		if err != nil {
+			t.Fatalf("GetEntityExact(turn): %v", err)
+		}
+		rec := &payload.TurnResume{TurnID: live.accepted.TurnID, Attempts: attempt, Cap: 5}
+		triples, err := rec.Triples(live.accepted.TurnEntityID, "integration-bucket-bump", time.Now().UTC())
+		if err != nil {
+			t.Fatalf("TurnResume.Triples: %v", err)
+		}
+		_, newTurnRev, err := live.graph.ReconcileAt(ctx, projectioncontract.TurnResume, live.accepted.TurnEntityID, turnRev, triples)
+		if err != nil {
+			t.Fatalf("ReconcileAt(turn): %v", err)
+		}
+		return newTurnRev
+	}
+
+	// 1. Read bond revision, write to a sibling entity in ENTITY_STATES so bucket revision
+	// jumps past priorBondRev+1, then AdvanceHint and confirm returned Bond.Revision matches
+	// the exact authoritative KV revision.
+	beforeAdv, err := live.authority.ValidateBond(ctx, live.ids.bond, live.ids.player, live.ids.companion)
+	if err != nil {
+		t.Fatalf("ValidateBond before advance: %v", err)
+	}
+	siblingRev := writeSiblingTurn(1)
+	if siblingRev <= beforeAdv.Revision {
+		t.Fatalf("sibling write rev=%d did not exceed bond rev=%d", siblingRev, beforeAdv.Revision)
+	}
+
+	var afterAdv *companion.Bond
+	err = live.authority.WithBondTransaction(ctx, live.ids.bond, live.ids.player, live.ids.companion,
+		func(tx *companion.LadderTransaction) error {
+			var advErr error
+			afterAdv, advErr = tx.AdvanceHint(ctx, vocabulary.HintLevelNudge)
+			return advErr
+		})
+	if err != nil {
+		t.Fatalf("AdvanceHint(nudge): %v", err)
+	}
+	_, exactAfterAdv, err := live.graph.GetEntityExact(ctx, live.ids.bond)
+	if err != nil {
+		t.Fatalf("GetEntityExact after advance: %v", err)
+	}
+	if afterAdv.HintLevel != vocabulary.HintLevelConnect || afterAdv.Revision != exactAfterAdv || afterAdv.Revision <= beforeAdv.Revision+1 {
+		t.Fatalf("AdvanceHint returned %+v, exactRev=%d priorRev=%d (want level=connect, rev==exactRev > priorRev+1)",
+			afterAdv, exactAfterAdv, beforeAdv.Revision)
+	}
+
+	// 2. Write to the sibling entity again so bucket revision jumps past exactAfterAdv+1,
+	// then ResetHint and confirm returned Bond.Revision matches the exact bucket revision.
+	siblingRev = writeSiblingTurn(2)
+	if siblingRev <= exactAfterAdv {
+		t.Fatalf("second sibling write rev=%d did not exceed bond rev=%d", siblingRev, exactAfterAdv)
+	}
+	afterReset, err := live.authority.ResetHint(ctx, live.ids.bond)
+	if err != nil {
+		t.Fatalf("ResetHint: %v", err)
+	}
+	_, exactAfterReset, err := live.graph.GetEntityExact(ctx, live.ids.bond)
+	if err != nil {
+		t.Fatalf("GetEntityExact after reset: %v", err)
+	}
+	if afterReset.HintLevel != vocabulary.HintLevelNudge || afterReset.Revision != exactAfterReset || afterReset.Revision <= exactAfterAdv+1 {
+		t.Fatalf("ResetHint returned %+v, exactRev=%d priorRev=%d (want level=nudge, rev==exactRev > priorRev+1)",
+			afterReset, exactAfterReset, exactAfterAdv)
+	}
+
+	// 3. No-op ResetHint while already at nudge returns exactAfterReset without incrementing.
+	noopReset, err := live.authority.ResetHint(ctx, live.ids.bond)
+	if err != nil {
+		t.Fatalf("no-op ResetHint: %v", err)
+	}
+	if noopReset.HintLevel != vocabulary.HintLevelNudge || noopReset.Revision != exactAfterReset {
+		t.Fatalf("no-op ResetHint returned %+v, want nudge at unchanged rev %d", noopReset, exactAfterReset)
+	}
+}

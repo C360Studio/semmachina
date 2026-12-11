@@ -66,8 +66,8 @@ func (loggingTurnStore) Reconcile(
 
 func (loggingTurnStore) ReconcileAt(
 	context.Context, projectioncontract.Target, string, uint64, []message.Triple,
-) (*graph.EntityState, error) {
-	return &graph.EntityState{}, nil
+) (*graph.EntityState, uint64, error) {
+	return &graph.EntityState{}, 2, nil
 }
 
 func TestAbandonLogsExcludeOpenDiagnostics(t *testing.T) {
