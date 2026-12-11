@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -15,12 +17,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/storage"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/c360studio/semmachina/internal/modelwire"
 	"github.com/c360studio/semmachina/internal/payload"
@@ -1566,4 +1571,226 @@ func TestRunner_CompanionWireCompaction_BoundsCallErrAndStripsExtraContentAndWhi
 			}
 		}
 	})
+}
+
+type scriptedBlobStore struct {
+	openFn func(ctx context.Context, key string) (io.ReadCloser, error)
+}
+
+func (s *scriptedBlobStore) Put(context.Context, string, []byte) error {
+	return errors.New("unexpected Put during read recovery test")
+}
+
+func (s *scriptedBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	return s.openFn(ctx, key)
+}
+
+// spec: companion-support / Companion initiative is capped and idempotent
+func TestRunner_ObjectStoreBlobErrorClassificationAcrossBothSpillForms(t *testing.T) {
+	task := validCompanionTaskForDispatchTest(t, "blob-err-classify")
+	digest, err := taskMessageDigest(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digestHex := encodeDigest(digest)
+	validSpend := []pendingSpend{makeValidPendingSpendForTest(t, task.TaskID, task.TaskID, task.Role)}
+	mustJSON := func(v any) []byte {
+		b, mErr := json.Marshal(v)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		return b
+	}
+
+	respDigest := strings.Repeat("a", 64)
+	respKV := mustJSON(DispatchRecord{
+		TaskID: task.TaskID, LoopID: task.TaskID, Role: task.Role, TaskDigest: digestHex,
+		State: DispatchStateResponded, Iteration: 1, Spends: validSpend,
+		RespRef: &DispatchBlobRef{
+			Key: dispatchRespObjectPrefix("testworld") + respDigest, SHA256: respDigest, Bytes: 256,
+		},
+	})
+	recDigest := strings.Repeat("b", 64)
+	recKV := mustJSON(dispatchKVEnvelope{
+		RecordRef: &DispatchBlobRef{
+			Key: dispatchRecordObjectPrefix("testworld") + recDigest, SHA256: recDigest, Bytes: 512,
+		},
+	})
+
+	spillForms := []struct {
+		name  string
+		rawKV []byte
+	}{
+		{name: "RespRef", rawKV: respKV},
+		{name: "RecordRef", rawKV: recKV},
+	}
+
+	type faultCase struct {
+		name        string
+		site        string // "open" or "read"
+		err         error
+		wantCorrupt bool
+		checkCause  func(t *testing.T, got error)
+	}
+
+	definitiveCases := []faultCase{
+		{
+			name: "open_storage_ErrObjectNotFound", site: "open",
+			err: fmt.Errorf("Store.Open wrapped: %w", storage.ErrObjectNotFound), wantCorrupt: true,
+			checkCause: func(t *testing.T, got error) {
+				if !errors.Is(got, storage.ErrObjectNotFound) {
+					t.Fatalf("missing wrapped cause storage.ErrObjectNotFound in %v", got)
+				}
+			},
+		},
+		{
+			name: "open_jetstream_ErrObjectNotFound", site: "open",
+			err: fmt.Errorf("wrapped: %w", jetstream.ErrObjectNotFound), wantCorrupt: true,
+			checkCause: func(t *testing.T, got error) {
+				if !errors.Is(got, jetstream.ErrObjectNotFound) {
+					t.Fatalf("missing wrapped cause jetstream.ErrObjectNotFound in %v", got)
+				}
+			},
+		},
+		{
+			name: "open_jetstream_ErrBadObjectMeta", site: "open",
+			err: fmt.Errorf("semengine transient wrapper: %w", jetstream.ErrBadObjectMeta), wantCorrupt: true,
+			checkCause: func(t *testing.T, got error) {
+				if !errors.Is(got, jetstream.ErrBadObjectMeta) {
+					t.Fatalf("missing wrapped cause jetstream.ErrBadObjectMeta in %v", got)
+				}
+			},
+		},
+		{
+			name: "open_jetstream_ErrCantGetBucket", site: "open",
+			err: fmt.Errorf("semengine transient wrapper: %w", jetstream.ErrCantGetBucket), wantCorrupt: true,
+			checkCause: func(t *testing.T, got error) {
+				if !errors.Is(got, jetstream.ErrCantGetBucket) {
+					t.Fatalf("missing wrapped cause jetstream.ErrCantGetBucket in %v", got)
+				}
+			},
+		},
+		{
+			name: "open_jetstream_ErrInvalidStoreName", site: "open",
+			err: fmt.Errorf("semengine transient wrapper: %w", jetstream.ErrInvalidStoreName), wantCorrupt: true,
+			checkCause: func(t *testing.T, got error) {
+				if !errors.Is(got, jetstream.ErrInvalidStoreName) {
+					t.Fatalf("missing wrapped cause jetstream.ErrInvalidStoreName in %v", got)
+				}
+			},
+		},
+		{
+			name: "read_jetstream_ErrDigestMismatch", site: "read",
+			err: jetstream.ErrDigestMismatch, wantCorrupt: true,
+			checkCause: func(t *testing.T, got error) {
+				if !errors.Is(got, jetstream.ErrDigestMismatch) {
+					t.Fatalf("missing cause jetstream.ErrDigestMismatch in %v", got)
+				}
+			},
+		},
+		{
+			name: "read_jetstream_ErrInvalidDigestFormat", site: "read",
+			err: fmt.Errorf("wrapped: %w", jetstream.ErrInvalidDigestFormat), wantCorrupt: true,
+			checkCause: func(t *testing.T, got error) {
+				if !errors.Is(got, jetstream.ErrInvalidDigestFormat) {
+					t.Fatalf("missing cause jetstream.ErrInvalidDigestFormat in %v", got)
+				}
+			},
+		},
+		{
+			name: "read_base64_CorruptInputError", site: "read",
+			err: fmt.Errorf("wrapped: %w", base64.CorruptInputError(4)), wantCorrupt: true,
+			checkCause: func(t *testing.T, got error) {
+				var b64Err base64.CorruptInputError
+				if !errors.As(got, &b64Err) || b64Err != base64.CorruptInputError(4) {
+					t.Fatalf("missing cause base64.CorruptInputError(4) in %v", got)
+				}
+			},
+		},
+	}
+
+	transientCases := []faultCase{
+		{
+			name: "open_jetstream_ErrBucketNotFound", site: "open",
+			err: fmt.Errorf("wrapped: %w", jetstream.ErrBucketNotFound), wantCorrupt: false,
+		},
+		{
+			name: "open_io_ErrUnexpectedEOF", site: "open",
+			err: io.ErrUnexpectedEOF, wantCorrupt: false,
+		},
+		{
+			name: "open_context_DeadlineExceeded", site: "open",
+			err: context.DeadlineExceeded, wantCorrupt: false,
+		},
+		{
+			name: "open_context_Canceled", site: "open",
+			err: context.Canceled, wantCorrupt: false,
+		},
+		{
+			name: "read_io_ErrUnexpectedEOF", site: "read",
+			err: io.ErrUnexpectedEOF, wantCorrupt: false,
+		},
+		{
+			name: "read_context_DeadlineExceeded", site: "read",
+			err: context.DeadlineExceeded, wantCorrupt: false,
+		},
+		{
+			name: "read_context_Canceled", site: "read",
+			err: context.Canceled, wantCorrupt: false,
+		},
+	}
+
+	allCases := append(definitiveCases, transientCases...)
+	for _, form := range spillForms {
+		for _, tc := range allCases {
+			t.Run(form.name+"/"+tc.name, func(t *testing.T) {
+				var posts atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					posts.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer srv.Close()
+
+				dispatch := NewMemoryDispatchStore()
+				dispatch.putRaw(task.TaskID, form.rawKV)
+				dispatch.blobs = &scriptedBlobStore{
+					openFn: func(context.Context, string) (io.ReadCloser, error) {
+						if tc.site == "open" {
+							return nil, tc.err
+						}
+						// Emit partial prefix bytes followed by EOF/stream error (mirroring JetStream objResult.Read).
+						return io.NopCloser(io.MultiReader(bytes.NewReader([]byte(`{"partial":`)), iotest.ErrReader(tc.err))), nil
+					},
+				}
+
+				pub := &recordingPublisher{failNext: map[string]int{}}
+				tool := &controllableTool{def: Companion().Tool}
+				runner, _ := newCompanionDispatchRunner(t, srv.URL, dispatch, pub, tool)
+
+				gotErr := runner.ExecuteTask(t.Context(), task)
+				if gotErr == nil {
+					t.Fatal("ExecuteTask returned nil, want error")
+				}
+				var permErr *natsclient.PermanentDeliveryError
+				if tc.wantCorrupt {
+					if !errors.As(gotErr, &permErr) || !errors.Is(gotErr, ErrDispatchCorrupt) {
+						t.Fatalf("err = %v, want PermanentDeliveryError wrapping ErrDispatchCorrupt", gotErr)
+					}
+					if tc.checkCause != nil {
+						tc.checkCause(t, gotErr)
+					}
+				} else {
+					if errors.As(gotErr, &permErr) || errors.Is(gotErr, ErrDispatchCorrupt) {
+						t.Fatalf("transient err = %v, must remain retryable (not PermanentDeliveryError / ErrDispatchCorrupt)", gotErr)
+					}
+				}
+				if posts.Load() != 0 || tool.callCount() != 0 ||
+					len(pub.byPrefix(SpendSubjectPrefix)) != 0 || len(pub.byPrefix(LoopFailedSubjectPrefix)) != 0 {
+					t.Fatalf("side effects on %s/%s: posts=%d tools=%d spends=%d fails=%d",
+						form.name, tc.name, posts.Load(), tool.callCount(),
+						len(pub.byPrefix(SpendSubjectPrefix)), len(pub.byPrefix(LoopFailedSubjectPrefix)))
+				}
+			})
+		}
+	}
 }

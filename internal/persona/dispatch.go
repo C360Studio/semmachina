@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -247,6 +248,23 @@ func putVerifiedBlob(
 	return &DispatchBlobRef{Key: objKey, SHA256: digest, Bytes: len(data)}, nil
 }
 
+func isDefinitiveBlobOpenCorrupt(err error) bool {
+	return errors.Is(err, storage.ErrObjectNotFound) ||
+		errors.Is(err, jetstream.ErrObjectNotFound) ||
+		errors.Is(err, jetstream.ErrBadObjectMeta) ||
+		errors.Is(err, jetstream.ErrCantGetBucket) ||
+		errors.Is(err, jetstream.ErrInvalidStoreName)
+}
+
+func isDefinitiveBlobReadCorrupt(err error) bool {
+	if errors.Is(err, jetstream.ErrDigestMismatch) ||
+		errors.Is(err, jetstream.ErrInvalidDigestFormat) {
+		return true
+	}
+	var corruptB64 base64.CorruptInputError
+	return errors.As(err, &corruptB64)
+}
+
 func readVerifiedBlob(
 	ctx context.Context, blobs DispatchBlobStore, ref *DispatchBlobRef, wantPrefix string, maxBytes int,
 ) ([]byte, error) {
@@ -255,8 +273,8 @@ func readVerifiedBlob(
 	}
 	rc, err := blobs.Open(ctx, ref.Key)
 	if err != nil {
-		if errors.Is(err, storage.ErrObjectNotFound) || errors.Is(err, jetstream.ErrObjectNotFound) {
-			return nil, fmt.Errorf("missing dispatch object %q: %w", ref.Key, ErrDispatchCorrupt)
+		if isDefinitiveBlobOpenCorrupt(err) {
+			return nil, fmt.Errorf("unusable dispatch object %q: %w: %w", ref.Key, ErrDispatchCorrupt, err)
 		}
 		return nil, fmt.Errorf("open dispatch object %q: %w", ref.Key, err)
 	}
@@ -264,6 +282,9 @@ func readVerifiedBlob(
 
 	data, err := io.ReadAll(io.LimitReader(rc, int64(ref.Bytes)+1))
 	if err != nil {
+		if isDefinitiveBlobReadCorrupt(err) {
+			return nil, fmt.Errorf("corrupt dispatch object stream %q: %w: %w", ref.Key, ErrDispatchCorrupt, err)
+		}
 		return nil, fmt.Errorf("read dispatch object %q: %w", ref.Key, err)
 	}
 	if len(data) != ref.Bytes {
