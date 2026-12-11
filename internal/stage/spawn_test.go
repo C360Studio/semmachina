@@ -621,3 +621,87 @@ func (stubSubscriber) Subscribe(
 ) (*natsclient.Subscription, error) {
 	return nil, errors.New("this stub never binds a subscription")
 }
+
+type fakeProjectionStore struct {
+	journal *journal
+	saved   map[string]*epistemic.Projection
+	err     error
+}
+
+func (f *fakeProjectionStore) PutTurnProjectionBytes(_ context.Context, turnID string, data []byte) error {
+	if f.journal != nil {
+		f.journal.note("freeze_projection")
+	}
+	if f.err != nil {
+		return f.err
+	}
+	if f.saved == nil {
+		f.saved = map[string]*epistemic.Projection{}
+	}
+	decoded, err := epistemic.UnmarshalTurnProjection(turnID, data)
+	if err != nil {
+		return err
+	}
+	f.saved[turnID] = decoded
+	return nil
+}
+
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+func TestSpawner_NarratorFreezesTurnProjectionBeforePublishingTask(t *testing.T) {
+	j := &journal{}
+	projStore := &fakeProjectionStore{journal: j}
+	wantProj := &epistemic.Projection{
+		Purpose:      epistemic.PurposeNarrator,
+		TurnID:       testTurnID,
+		TurnEntityID: testTurnEntityID,
+		SceneID:      testSceneID,
+		LocationID:   "acme.semmachina.keep.world.location.gatehouse-place",
+		Actor:        epistemic.Actor{PlayerID: "acme.semmachina.keep.world.player.one", CharacterID: "acme.semmachina.keep.world.character.rook"},
+	}
+	pub := &fakePublisher{journal: j}
+	narratorSpawner, err := stage.NewSpawner(
+		persona.Narrator(),
+		&fakeRecorder{journal: j, transition: turn.Transition{Phase: vocabulary.PhaseNarrating, Outcome: turn.OutcomeAdvanced}},
+		&fakeGuard{journal: j, resumption: persona.Resumption{Decision: persona.DecisionRun}},
+		&fakeProjector{journal: j, projection: wantProj},
+		&fakePrompter{journal: j},
+		pub,
+		stage.WithTurnProjectionStore(projStore),
+	)
+	if err != nil {
+		t.Fatalf("NewSpawner(narrator): %v", err)
+	}
+	if err := narratorSpawner.Run(t.Context(), testTrigger()); err != nil {
+		t.Fatalf("narrator Run: %v", err)
+	}
+	if projStore.saved[testTurnID] == nil || projStore.saved[testTurnID].LocationID != wantProj.LocationID {
+		t.Fatalf("saved turn projection = %+v, want LocationID %q", projStore.saved[testTurnID], wantProj.LocationID)
+	}
+	freezeIdx := slices.Index(j.calls, "freeze_projection")
+	pubIdx := slices.Index(j.calls, "publish:"+stage.TaskSubjectFor(persona.RoleNarrator))
+	if freezeIdx < 0 || pubIdx < 0 || freezeIdx > pubIdx {
+		t.Fatalf("journal order = %v, want freeze_projection before publish", j.calls)
+	}
+
+	// Sibling check: Adjudicator spawner never overwrites narrator turn projections.
+	adjJournal := &journal{}
+	adjStore := &fakeProjectionStore{journal: adjJournal}
+	adjSpawner, err := stage.NewSpawner(
+		persona.Adjudicator(),
+		&fakeRecorder{journal: adjJournal, transition: turn.Transition{Phase: vocabulary.PhaseAdjudicating, Outcome: turn.OutcomeAdvanced}},
+		&fakeGuard{journal: adjJournal, resumption: persona.Resumption{Decision: persona.DecisionRun}},
+		&fakeProjector{journal: adjJournal, projection: wantProj},
+		&fakePrompter{journal: adjJournal},
+		&fakePublisher{journal: adjJournal},
+		stage.WithTurnProjectionStore(adjStore),
+	)
+	if err != nil {
+		t.Fatalf("NewSpawner(adjudicator): %v", err)
+	}
+	if err := adjSpawner.Run(t.Context(), testTrigger()); err != nil {
+		t.Fatalf("adjudicator Run: %v", err)
+	}
+	if len(adjStore.saved) != 0 {
+		t.Fatalf("adjudicator unexpectedly saved turn projection: %+v", adjStore.saved)
+	}
+}

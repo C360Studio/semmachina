@@ -709,6 +709,245 @@ func checkStaleRepairReferenceHistory(t *testing.T, rules []world.SalienceRule, 
 	}
 }
 
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+// spec: chronicler / Numeric ledger-append-sequence Markdown chronicle export and startup repair
+func TestIntake_LiveAndDelayedManifestAgreeAcrossLocationAndCastChange(t *testing.T) {
+	if err := vocabulary.RegisterPredicates(); err != nil {
+		t.Fatalf("RegisterPredicates: %v", err)
+	}
+	const (
+		worldPrefix = "c360.local.world1"
+		sceneID     = worldPrefix + ".world.scene.gatehouse"
+		loc1ID      = worldPrefix + ".world.location.gatehouse-place"
+		loc2ID      = worldPrefix + ".world.location.courtyard-place"
+		playerID    = worldPrefix + ".world.player.one"
+		rookID      = worldPrefix + ".world.character.rook"
+		charXID     = worldPrefix + ".world.character.wren-present-on-turn-a"
+		charYID     = worldPrefix + ".world.character.stranger-arrived-later"
+	)
+	rules := mustCompileSalienceRules(t)
+	baseTime := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+
+	runScenario := func(t *testing.T, mutateRoomBeforeIntake bool) (string, *graph.EntityState, string) {
+		t.Helper()
+		store := newMemContentStore(t)
+		g := newFakeChroniclerGraph()
+		g.putScene(sceneID, loc1ID)
+
+		manifestA := seedCompletedTurn(t, store, g, seededTurnInput{
+			actionID:      "act-cast-a",
+			sceneID:       sceneID,
+			playerID:      playerID,
+			recordedAt:    baseTime,
+			plausibility:  vocabulary.PlausibilityPlausible,
+			risk:          vocabulary.RiskHigh,
+			consequence:   vocabulary.ConsequenceEscalation,
+			requiresRoll:  false,
+			narrationMark: vocabulary.SalienceHigh,
+		})
+		turnEntityID := worldPrefix + ".engine.turn." + manifestA.TurnID
+
+		// Freeze Turn A's resolved narrator projection while Rook and Character X are at loc1ID.
+		projSurface := &recordingWorldProjector{
+			graph:      g,
+			sceneID:    sceneID,
+			locationID: loc1ID,
+			playerID:   playerID,
+			actorID:    rookID,
+		}
+		frozenA, err := projSurface.Project(t.Context(), epistemic.NarratorAudience(manifestA.TurnID, turnEntityID))
+		if err != nil {
+			t.Fatalf("project Turn A at resolution: %v", err)
+		}
+		frozenA.LocationID = loc1ID
+		frozenA.Members = append(frozenA.Members, epistemic.Entity{
+			ID: charXID,
+			Facts: []epistemic.Fact{
+				{Predicate: vocabulary.WorldEntityKind, Object: string(vocabulary.EntityKindCharacter)},
+				{Predicate: vocabulary.WorldEntityName, Object: "Wren"},
+			},
+		})
+		frozenA.Neighbours = append(frozenA.Neighbours, epistemic.Entity{
+			ID: loc1ID,
+			Facts: []epistemic.Fact{
+				{Predicate: vocabulary.WorldEntityKind, Object: string(vocabulary.EntityKindLocation)},
+				{Predicate: vocabulary.WorldEntityName, Object: "Gatehouse Place"},
+			},
+		})
+		frozenBytes, err := epistemic.MarshalTurnProjection(manifestA.TurnID, frozenA)
+		if err != nil {
+			t.Fatalf("MarshalTurnProjection: %v", err)
+		}
+		if err := store.PutTurnProjectionBytes(t.Context(), manifestA.TurnID, frozenBytes); err != nil {
+			t.Fatalf("PutTurnProjectionBytes: %v", err)
+		}
+
+		// In the delayed path, Character X leaves, Character Y arrives, and scene.location.current
+		// moves to loc2ID BEFORE Turn A's manifest reaches chronicler.Intake.
+		liveProjector := &castChangingProjector{
+			inner:        projSurface,
+			presentActor: charXID,
+			presentName:  "Wren",
+			locationID:   loc1ID,
+		}
+		if mutateRoomBeforeIntake {
+			g.putScene(sceneID, loc2ID)
+			liveProjector.presentActor = charYID
+			liveProjector.presentName = "LaterStranger"
+			liveProjector.locationID = loc2ID
+		}
+
+		builder, err := persona.NewBuilder(store)
+		if err != nil {
+			t.Fatalf("NewBuilder: %v", err)
+		}
+		expDir := t.TempDir()
+		exporter, err := chronicler.NewExporter(expDir, "c360", "local", "world1", g, store)
+		if err != nil {
+			t.Fatalf("NewExporter: %v", err)
+		}
+		pub := &recordingTaskPublisher{}
+		intake, err := chronicler.NewIntake(chronicler.IntakeConfig{
+			Graph:     g,
+			Artifacts: store,
+			Projector: liveProjector,
+			Builder:   builder,
+			Publisher: pub,
+			Exporter:  exporter,
+			Threshold: vocabulary.SalienceThresholdModerate,
+			Rules:     rules,
+		})
+		if err != nil {
+			t.Fatalf("NewIntake: %v", err)
+		}
+		if err := intake.HandleManifest(t.Context(), manifestA, 1); err != nil {
+			t.Fatalf("HandleManifest: %v", err)
+		}
+		if len(pub.published) != 1 {
+			t.Fatalf("published %d chronicler tasks, want 1", len(pub.published))
+		}
+		task := decodePublishedTask(t, pub.published[0].data)
+
+		exec, err := chronicler.NewExecutor(store, g, exporter, chronicler.WithClock(func() time.Time { return baseTime }))
+		if err != nil {
+			t.Fatalf("NewExecutor: %v", err)
+		}
+		res, err := exec.Execute(t.Context(), persona.ToolCall{
+			ID:   "call-1",
+			Name: persona.ChroniclerToolName,
+			Arguments: map[string]any{
+				"title":   "Watch at the Gate",
+				"summary": "Rook and Wren held the arch.",
+				"prose":   "Torchlight caught the iron bar as Wren leaned on the winch.",
+			},
+			Metadata: task.Metadata,
+		})
+		if err != nil || res.Error != "" {
+			t.Fatalf("Executor.Execute: res=%+v err=%v", res, err)
+		}
+
+		chronID := worldPrefix + ".world.chronicle." + manifestA.TurnID
+		chronState, err := g.GetEntity(t.Context(), chronID)
+		if err != nil {
+			t.Fatalf("GetEntity(%s): %v", chronID, err)
+		}
+		mdBytes, err := os.ReadFile(filepath.Join(expDir, "world1", "0001-watch-at-the-gate.md"))
+		if err != nil {
+			t.Fatalf("read exported Markdown: %v", err)
+		}
+		return task.Prompt, chronState, string(mdBytes)
+	}
+
+	livePrompt, liveEntity, liveMD := runScenario(t, false)
+	delayedPrompt, delayedEntity, delayedMD := runScenario(t, true)
+
+	if livePrompt != delayedPrompt {
+		t.Fatalf("delayed chronicler prompt drifted after cast/location change:\n--- live ---\n%s\n--- delayed ---\n%s",
+			livePrompt, delayedPrompt)
+	}
+	if strings.Contains(delayedPrompt, charYID) || strings.Contains(delayedPrompt, "LaterStranger") ||
+		strings.Contains(delayedPrompt, loc2ID) {
+		t.Fatalf("delayed chronicler prompt leaked present-day cast or location:\n%s", delayedPrompt)
+	}
+	if !strings.Contains(delayedPrompt, charXID) || !strings.Contains(delayedPrompt, loc1ID) {
+		t.Fatalf("delayed chronicler prompt lost source-turn participant or location:\n%s", delayedPrompt)
+	}
+
+	if got := tripleString(delayedEntity, vocabulary.ChronicleSourceLocation); got != loc1ID {
+		t.Fatalf("delayed chronicle.source.location = %q, want source-turn %q", got, loc1ID)
+	}
+	wantActors := []string{rookID, charXID}
+	slices.Sort(wantActors)
+	gotLiveActors := tripleStrings(liveEntity, vocabulary.ChronicleSourceActor)
+	gotDelayedActors := tripleStrings(delayedEntity, vocabulary.ChronicleSourceActor)
+	if !slices.Equal(gotDelayedActors, wantActors) || !slices.Equal(gotLiveActors, gotDelayedActors) {
+		t.Fatalf("chronicle.source.actor live=%v delayed=%v, want %v", gotLiveActors, gotDelayedActors, wantActors)
+	}
+
+	if liveMD != delayedMD {
+		t.Fatalf("exported Markdown drifted between live and delayed intake:\n--- live ---\n%s\n--- delayed ---\n%s",
+			liveMD, delayedMD)
+	}
+	if strings.Contains(delayedMD, charYID) || strings.Contains(delayedMD, loc2ID) {
+		t.Fatalf("exported Markdown leaked present-day cast or location:\n%s", delayedMD)
+	}
+}
+
+type castChangingProjector struct {
+	inner        *recordingWorldProjector
+	presentActor string
+	presentName  string
+	locationID   string
+}
+
+func (c *castChangingProjector) Project(
+	ctx context.Context,
+	audience epistemic.AuthenticatedAudience,
+) (*epistemic.Projection, error) {
+	p, err := c.inner.Project(ctx, audience)
+	if err != nil {
+		return nil, err
+	}
+	p.LocationID = c.locationID
+	p.Scene.Facts = []epistemic.Fact{
+		{Predicate: vocabulary.WorldEntityKind, Object: string(vocabulary.EntityKindScene)},
+		{Predicate: vocabulary.SceneLocationCurrent, Object: c.locationID},
+	}
+	p.Members = append(p.Members, epistemic.Entity{
+		ID: c.presentActor,
+		Facts: []epistemic.Fact{
+			{Predicate: vocabulary.WorldEntityKind, Object: string(vocabulary.EntityKindCharacter)},
+			{Predicate: vocabulary.WorldEntityName, Object: c.presentName},
+		},
+	})
+	return p, nil
+}
+
+func decodePublishedTask(t *testing.T, raw []byte) payload.TaskMessage {
+	t.Helper()
+	var env struct {
+		Payload payload.TaskMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("decode task envelope: %v", err)
+	}
+	return env.Payload
+}
+
+func tripleStrings(state *graph.EntityState, pred vocabulary.Predicate) []string {
+	var out []string
+	for _, tr := range state.Triples {
+		if tr.Predicate == pred.String() {
+			if s, ok := tr.Object.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // test doubles ---------------------------------------------------------------
 
 type journalVignetteWriter struct {

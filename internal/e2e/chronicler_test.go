@@ -16,6 +16,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -344,6 +345,10 @@ func TestE2E_MysteryChroniclerPreservesTurnBoundEligibilityAndAudienceIsolationA
 	culpritID := w.entity("character", "judith-bell")
 	methodID := w.entity("item", "bell-wire")
 	motiveID := w.entity("evidence", "evidence-motive")
+	beatriceID := w.entity("character", "beatrice-crome")
+	arthurID := w.entity("character", "arthur-fenwick")
+	feteLocID := w.entity("location", "fete-green-place")
+	parishLocID := w.entity("location", "parish-hall-place")
 
 	// Turn 0 (ordinary investigation turn, narrator salience "none", ledger seq 1):
 	// evaluated live during discovery -> ineligible (case.accusation_outcome == "").
@@ -482,6 +487,97 @@ func TestE2E_MysteryChroniclerPreservesTurnBoundEligibilityAndAudienceIsolationA
 		t.Fatalf("scene.salience.turn after repairing older turn A = %q, want newer turn B %q",
 			got, turnBEntityID)
 	}
+
+	// Delayed chronicler intake across a real-broker cast change + off-view move destination:
+	// Pause semmachina-chronicler-intake while Turn C completes with beatrice-crome present and
+	// arthur-fenwick absent; then run Turn D moving beatrice-crome to off-view parish-hall-place
+	// and arthur-fenwick onto fete-green-place; then unpause chronicler intake so Turn C is
+	// processed AFTER the cast change.
+	playerAfterBoot := w.dial(t)
+	releaseChronicler := pauseConsumer(t, ledger.Stream, chronicler.ConsumerName)
+
+	respC := playerAfterBoot.submit(t, "mys-chron-c", "I take Beatrice Crome's final statement by the marquee.")
+	if respC.Status != payload.StatusAccepted {
+		t.Fatalf("turn C refused: %+v", respC.Refusal)
+	}
+	turnCEntityID := w.turnEntity(t, respC.TurnID)
+	if phase := awaitTerminal(t, turnCEntityID); phase != vocabulary.PhaseComplete {
+		t.Fatalf("turn C ended in %s", phase)
+	}
+	_ = playerAfterBoot.await(t, playersocket.FrameTurnDelivery, turnBudget)
+	_ = awaitManifest(t, respC.TurnID)
+
+	respD := playerAfterBoot.submit(t, "mys-chron-d", "Beatrice withdraws to the parish hall as Arthur Fenwick steps onto the green.")
+	if respD.Status != payload.StatusAccepted {
+		t.Fatalf("turn D refused: %+v", respD.Refusal)
+	}
+	turnDEntityID := w.turnEntity(t, respD.TurnID)
+	if phase := awaitTerminal(t, turnDEntityID); phase != vocabulary.PhaseComplete {
+		t.Fatalf("turn D ended in %s", phase)
+	}
+	_ = playerAfterBoot.await(t, playersocket.FrameTurnDelivery, turnBudget)
+	_ = awaitManifest(t, respD.TurnID)
+
+	releaseChronicler()
+
+	chronCID := w.entity(string(vocabulary.EntityKindChronicle), respC.TurnID)
+	chronDID := w.entity(string(vocabulary.EntityKindChronicle), respD.TurnID)
+	awaitFact(t, chronCID, vocabulary.ChronicleVignetteRef, turnBudget)
+	awaitFact(t, chronDID, vocabulary.ChronicleVignetteRef, turnBudget)
+	awaitConsumerAckFloor(t, ledger.Stream, chronicler.ConsumerName, 5, turnBudget)
+
+	pathC := filepath.Join(exportDir, "0004-statement-by-the-marquee.md")
+	pathD := filepath.Join(exportDir, "0005-changing-witnesses.md")
+	awaitFile(t, pathC, turnBudget)
+	awaitFile(t, pathD, turnBudget)
+
+	if got := len(w.mock.CallsFor("chronicler")); got != 4 {
+		t.Fatalf("total chronicler calls = %d, want 4", got)
+	}
+	chronCCallBody := w.mock.CallsFor("chronicler")[2].Body
+	chronDCallBody := w.mock.CallsFor("chronicler")[3].Body
+
+	// Delayed Turn C must preserve source-turn participant beatrice-crome and exclude later-arriving arthur-fenwick.
+	for _, wantC := range []string{beatriceID, "Dr Beatrice Crome", feteLocID} {
+		if !bytes.Contains(chronCCallBody, []byte(wantC)) {
+			t.Fatalf("delayed turn C chronicler prompt lost source-turn fact %q:\n%s", wantC, chronCCallBody)
+		}
+	}
+	for _, forbiddenC := range []string{arthurID, "Arthur Fenwick", parishLocID} {
+		if bytes.Contains(chronCCallBody, []byte(forbiddenC)) {
+			t.Fatalf("delayed turn C chronicler prompt leaked present-day cast or off-view place %q:\n%s",
+				forbiddenC, chronCCallBody)
+		}
+	}
+	// Turn D moved beatrice-crome to off-view parish-hall-place; destination ID must be omitted from prompt!
+	if bytes.Contains(chronDCallBody, []byte(parishLocID)) {
+		t.Fatalf("turn D chronicler prompt leaked off-view move destination %q:\n%s",
+			parishLocID, chronDCallBody)
+	}
+
+	chronCState := entityState(t, chronCID)
+	chronDState := entityState(t, chronDID)
+	if got := stringObject(t, chronCState, vocabulary.ChronicleSourceLocation); got != feteLocID {
+		t.Fatalf("delayed chronicle C source location = %q, want %q", got, feteLocID)
+	}
+	chronCActors := stringObjects(t, chronCState, vocabulary.ChronicleSourceActor)
+	chronDActors := stringObjects(t, chronDState, vocabulary.ChronicleSourceActor)
+	if !slices.Contains(chronCActors, beatriceID) || slices.Contains(chronCActors, arthurID) {
+		t.Fatalf("delayed chronicle C source actors = %v, want %s present and later-arriving %s absent",
+			chronCActors, beatriceID, arthurID)
+	}
+	if !slices.Contains(chronDActors, arthurID) || slices.Contains(chronDActors, beatriceID) {
+		t.Fatalf("turn D chronicle source actors = %v, want %s present and departed %s absent",
+			chronDActors, arthurID, beatriceID)
+	}
+	mdCBytes, err := os.ReadFile(pathC)
+	if err != nil {
+		t.Fatalf("read exported Turn C Markdown %s: %v", pathC, err)
+	}
+	if !bytes.Contains(mdCBytes, []byte(beatriceID)) || bytes.Contains(mdCBytes, []byte(arthurID)) ||
+		!bytes.Contains(mdCBytes, []byte(`location_id: "`+feteLocID+`"`)) {
+		t.Fatalf("exported delayed Turn C Markdown drifted from source-turn cast/location:\n%s", mdCBytes)
+	}
 	for _, call := range w.mock.Calls() {
 		if call.Refusal != "" {
 			t.Fatalf("scripted mystery model refused call [%s] (role %q)", call.Refusal, call.Role)
@@ -490,6 +586,20 @@ func TestE2E_MysteryChroniclerPreservesTurnBoundEligibilityAndAudienceIsolationA
 }
 
 // helpers --------------------------------------------------------------------
+
+func stringObjects(t *testing.T, state *graph.EntityState, pred vocabulary.Predicate) []string {
+	t.Helper()
+	var out []string
+	for _, tr := range state.Triples {
+		if tr.Predicate == pred.String() {
+			if s, ok := tr.Object.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
 
 func awaitFile(t *testing.T, path string, budget time.Duration) {
 	t.Helper()
@@ -842,7 +952,9 @@ const mysteryChroniclerScenarioJSON = `{
         "steps": [
           {"kind": "tool_call", "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "tool_calls": [{"name": "submit_case_decision", "arguments": {"kind": "observe", "target_refs": ["c360.local.world1.world.character.victim-harold-wren"], "reveal_refs": [], "culprit_ref": "", "method_ref": "", "motive_ref": ""}}]},
           {"kind": "tool_call", "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "tool_calls": [{"name": "submit_case_decision", "arguments": {"kind": "investigate", "target_refs": ["c360.local.world1.world.scene.fete-green", "c360.local.world1.world.location.fete-green-place"], "reveal_refs": ["c360.local.world1.mystery.evidence.evidence-wire"], "culprit_ref": "", "method_ref": "", "motive_ref": ""}}]},
-          {"kind": "tool_call", "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "tool_calls": [{"name": "submit_case_decision", "arguments": {"kind": "accuse", "target_refs": [], "reveal_refs": [], "culprit_ref": "c360.local.world1.world.character.judith-bell", "method_ref": "c360.local.world1.world.item.bell-wire", "motive_ref": "c360.local.world1.mystery.evidence.evidence-motive"}}]}
+          {"kind": "tool_call", "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "tool_calls": [{"name": "submit_case_decision", "arguments": {"kind": "accuse", "target_refs": [], "reveal_refs": [], "culprit_ref": "c360.local.world1.world.character.judith-bell", "method_ref": "c360.local.world1.world.item.bell-wire", "motive_ref": "c360.local.world1.mystery.evidence.evidence-motive"}}]},
+          {"kind": "tool_call", "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "tool_calls": [{"name": "submit_case_decision", "arguments": {"kind": "question", "target_refs": ["c360.local.world1.world.character.beatrice-crome"], "reveal_refs": [], "culprit_ref": "", "method_ref": "", "motive_ref": ""}}]},
+          {"kind": "tool_call", "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "tool_calls": [{"name": "submit_case_decision", "arguments": {"kind": "observe", "target_refs": ["c360.local.world1.world.character.arthur-fenwick"], "reveal_refs": [], "culprit_ref": "", "method_ref": "", "motive_ref": ""}}]}
         ]
       },
       {
@@ -850,7 +962,9 @@ const mysteryChroniclerScenarioJSON = `{
         "steps": [
           {"kind": "tool_call", "usage": {"prompt_tokens": 80, "completion_tokens": 16}, "tool_calls": [{"name": "submit_verdict", "arguments": {"scalars": {"plausibility": "certain", "risk": "none", "consequence": "none", "requires_roll": false}, "modifiers": [], "bands": {"auto": []}, "rationale": "Direct observation needs no roll."}}]},
           {"kind": "tool_call", "usage": {"prompt_tokens": 80, "completion_tokens": 16}, "tool_calls": [{"name": "submit_verdict", "arguments": {"scalars": {"plausibility": "certain", "risk": "none", "consequence": "none", "requires_roll": false}, "modifiers": [], "bands": {"auto": []}, "rationale": "Careful investigation needs no roll."}}]},
-          {"kind": "tool_call", "usage": {"prompt_tokens": 80, "completion_tokens": 16}, "tool_calls": [{"name": "submit_verdict", "arguments": {"scalars": {"plausibility": "certain", "risk": "none", "consequence": "none", "requires_roll": false}, "modifiers": [], "bands": {"auto": []}, "rationale": "The complete accusation is structurally accepted."}}]}
+          {"kind": "tool_call", "usage": {"prompt_tokens": 80, "completion_tokens": 16}, "tool_calls": [{"name": "submit_verdict", "arguments": {"scalars": {"plausibility": "certain", "risk": "none", "consequence": "none", "requires_roll": false}, "modifiers": [], "bands": {"auto": []}, "rationale": "The complete accusation is structurally accepted."}}]},
+          {"kind": "tool_call", "usage": {"prompt_tokens": 80, "completion_tokens": 16}, "tool_calls": [{"name": "submit_verdict", "arguments": {"scalars": {"plausibility": "certain", "risk": "none", "consequence": "none", "requires_roll": false}, "modifiers": [], "bands": {"auto": []}, "rationale": "Taking a final witness statement needs no roll."}}]},
+          {"kind": "tool_call", "usage": {"prompt_tokens": 80, "completion_tokens": 16}, "tool_calls": [{"name": "submit_verdict", "arguments": {"scalars": {"plausibility": "certain", "risk": "none", "consequence": "none", "requires_roll": false}, "modifiers": [], "bands": {"auto": [{"type": "move_entity", "target": "c360.local.world1.world.character.beatrice-crome", "location": "c360.local.world1.world.location.parish-hall-place"}, {"type": "move_entity", "target": "c360.local.world1.world.character.arthur-fenwick", "location": "c360.local.world1.world.location.fete-green-place"}]}, "rationale": "Witnesses shift across the fete green."}}]}
         ]
       },
       {
@@ -858,14 +972,18 @@ const mysteryChroniclerScenarioJSON = `{
         "steps": [
           {"kind": "tool_call", "usage": {"prompt_tokens": 90, "completion_tokens": 18}, "tool_calls": [{"name": "submit_narration", "arguments": {"prose": "Harold Wren lies still where the maze path bends.", "salience": "none"}}]},
           {"kind": "tool_call", "usage": {"prompt_tokens": 90, "completion_tokens": 18}, "tool_calls": [{"name": "submit_narration", "arguments": {"prose": "A bright cut wire end glints beside the maze entrance.", "salience": "high"}}]},
-          {"kind": "tool_call", "usage": {"prompt_tokens": 90, "completion_tokens": 18}, "tool_calls": [{"name": "submit_narration", "arguments": {"prose": "Judith Bell's composure finally breaks as the cut bell wire and threatened churchwarden dismissal are laid bare.", "salience": "high"}}]}
+          {"kind": "tool_call", "usage": {"prompt_tokens": 90, "completion_tokens": 18}, "tool_calls": [{"name": "submit_narration", "arguments": {"prose": "Judith Bell's composure finally breaks as the cut bell wire and threatened churchwarden dismissal are laid bare.", "salience": "high"}}]},
+          {"kind": "tool_call", "usage": {"prompt_tokens": 90, "completion_tokens": 18}, "tool_calls": [{"name": "submit_narration", "arguments": {"prose": "Dr Beatrice Crome signs her statement beside the striped marquee.", "salience": "high"}}]},
+          {"kind": "tool_call", "usage": {"prompt_tokens": 90, "completion_tokens": 18}, "tool_calls": [{"name": "submit_narration", "arguments": {"prose": "Beatrice withdraws toward the hall as Arthur Fenwick arrives on the green.", "salience": "high"}}]}
         ]
       },
       {
         "role": "chronicler",
         "steps": [
           {"kind": "tool_call", "usage": {"prompt_tokens": 140, "completion_tokens": 40}, "tool_calls": [{"name": "submit_chronicle", "arguments": {"title": "Bellweather Unmasked", "summary": "Rowan exposes Judith Bell on the fete green.", "prose": "Before the gathered village, Rowan laid the cut bell wire beside the threat of dismissal, and Judith Bell offered no further denial."}}]},
-          {"kind": "tool_call", "usage": {"prompt_tokens": 140, "completion_tokens": 40}, "tool_calls": [{"name": "submit_chronicle", "arguments": {"title": "Wire by the Maze", "summary": "Rowan uncovers a freshly cut wire end at the maze entrance.", "prose": "Half-hidden in the clipped boxwood shadow at the maze entrance, a bright severed wire caught the afternoon light."}}]}
+          {"kind": "tool_call", "usage": {"prompt_tokens": 140, "completion_tokens": 40}, "tool_calls": [{"name": "submit_chronicle", "arguments": {"title": "Wire by the Maze", "summary": "Rowan uncovers a freshly cut wire end at the maze entrance.", "prose": "Half-hidden in the clipped boxwood shadow at the maze entrance, a bright severed wire caught the afternoon light."}}]},
+          {"kind": "tool_call", "usage": {"prompt_tokens": 140, "completion_tokens": 40}, "tool_calls": [{"name": "submit_chronicle", "arguments": {"title": "Statement by the Marquee", "summary": "Beatrice Crome gives her closing account on the green.", "prose": "Beside the striped marquee, Dr Beatrice Crome set her signature to the final page before taking her leave."}}]},
+          {"kind": "tool_call", "usage": {"prompt_tokens": 140, "completion_tokens": 40}, "tool_calls": [{"name": "submit_chronicle", "arguments": {"title": "Changing Witnesses", "summary": "Arthur Fenwick arrives on the fete green.", "prose": "As the afternoon lengthened, Arthur Fenwick crossed onto the fete green."}}]}
         ]
       }
     ]

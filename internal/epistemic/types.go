@@ -4,9 +4,11 @@ package epistemic
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/vocabulary"
 )
 
@@ -183,6 +185,7 @@ type Projection struct {
 	TurnID       string   `json:"turn_id,omitempty"`
 	TurnEntityID string   `json:"turn_entity_id,omitempty"`
 	SceneID      string   `json:"scene_id,omitempty"`
+	LocationID   string   `json:"location_id,omitempty"`
 	ContextRef   string   `json:"context_ref,omitempty"`
 	CompanionID  string   `json:"companion_id,omitempty"`
 	BondID       string   `json:"bond_id,omitempty"`
@@ -220,3 +223,63 @@ func (p Projection) Entity(id string) (Entity, bool) {
 
 // Bytes serializes the already-sorted value projection deterministically.
 func (p Projection) Bytes() ([]byte, error) { return json.Marshal(p) }
+
+// MarshalTurnProjection validates and encodes a resolution-time narrator or
+// denouement projection snapshot for durable ObjectStore persistence.
+func MarshalTurnProjection(turnID string, projection *Projection) ([]byte, error) {
+	if projection == nil {
+		return nil, errors.New("turn projection is nil")
+	}
+	if err := vocabulary.ValidateIDSegment(turnID); err != nil {
+		return nil, fmt.Errorf("turn_id: %w", err)
+	}
+	if projection.TurnID != turnID {
+		return nil, fmt.Errorf("projection turn_id %q does not match %q", projection.TurnID, turnID)
+	}
+	if err := payload.RequireTurnEntityID(turnID, projection.TurnEntityID); err != nil {
+		return nil, err
+	}
+	if projection.SceneID == "" {
+		return nil, errors.New("projection scene_id is required")
+	}
+	if projection.Actor.PlayerID == "" || projection.Actor.CharacterID == "" {
+		return nil, errors.New("projection acting player and character are required")
+	}
+	switch projection.Purpose {
+	case PurposeNarrator:
+		if projection.HasSolution {
+			return nil, errors.New("ordinary narrator turn projection must not carry canonical solution")
+		}
+	case PurposeDenouement:
+		if !projection.HasSolution {
+			return nil, errors.New("denouement turn projection must carry authorized canonical solution")
+		}
+	default:
+		return nil, fmt.Errorf("turn projection purpose %q must be %s or %s",
+			projection.Purpose, PurposeNarrator, PurposeDenouement)
+	}
+	data, err := projection.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > DefaultMaxProjectionBytes {
+		return nil, fmt.Errorf("turn projection is %d bytes; limit is %d", len(data), DefaultMaxProjectionBytes)
+	}
+	return data, nil
+}
+
+// UnmarshalTurnProjection decodes and validates a durable narrator or
+// denouement projection snapshot bound to turnID.
+func UnmarshalTurnProjection(turnID string, data []byte) (*Projection, error) {
+	if len(data) > DefaultMaxProjectionBytes {
+		return nil, fmt.Errorf("turn projection is %d bytes; limit is %d", len(data), DefaultMaxProjectionBytes)
+	}
+	var projection Projection
+	if err := json.Unmarshal(data, &projection); err != nil {
+		return nil, fmt.Errorf("decode turn projection: %w", err)
+	}
+	if _, err := MarshalTurnProjection(turnID, &projection); err != nil {
+		return nil, err
+	}
+	return &projection, nil
+}

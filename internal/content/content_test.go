@@ -725,3 +725,26 @@ func TestChronicleVignetteAndNarrationSalience_RoundTripAndValidate(t *testing.T
 		t.Fatalf("legacy narration Salience = %q, want none", gotNarration.Salience)
 	}
 }
+
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+func TestTurnProjectionBytes_RoundTripAndContractValidation(t *testing.T) {
+	store, _ := newTestStore(t)
+	turnID := "turn-act-proj"
+	raw := []byte(`{"purpose":"narrator","turn_id":"turn-act-proj"}`)
+	if _, err := store.GetTurnProjectionBytes(t.Context(), turnID); !errors.Is(err, content.ErrArtifactNotFound) {
+		t.Fatalf("absent turn projection err = %v, want ErrArtifactNotFound", err)
+	}
+	if err := store.PutTurnProjectionBytes(t.Context(), turnID, raw); err != nil {
+		t.Fatalf("PutTurnProjectionBytes: %v", err)
+	}
+	got, err := store.GetTurnProjectionBytes(t.Context(), turnID)
+	if err != nil {
+		t.Fatalf("GetTurnProjectionBytes: %v", err)
+	}
+	if string(got) != string(raw) {
+		t.Fatalf("round-trip turn projection bytes = %q, want %q", got, raw)
+	}
+	if err := store.PutTurnProjectionBytes(t.Context(), turnID, []byte("not-json")); err == nil {
+		t.Fatal("PutTurnProjectionBytes accepted invalid JSON")
+	}
+}

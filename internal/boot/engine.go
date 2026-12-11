@@ -1000,7 +1000,8 @@ func (e *Engine) startStages(ctx context.Context) error {
 	}
 	narrator, err := stage.NewSpawner(
 		persona.Narrator(), e.recorder, guard, stageProjector, builder, e.client,
-		stage.WithSpawnerLogger(e.log()))
+		stage.WithSpawnerLogger(e.log()),
+		stage.WithTurnProjectionStore(e.content))
 	if err != nil {
 		return err
 	}

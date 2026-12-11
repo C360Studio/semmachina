@@ -1112,6 +1112,46 @@ func TestPublicChronicleEntitiesProjectThroughPublicAudiences(t *testing.T) {
 	}
 }
 
+// spec: epistemic-projection / One audience selector controls persona context
+func TestProjectorExposesSceneLocationAndConnectedPublicLocations(t *testing.T) {
+	const (
+		locID    = "acme.semmachina.keep.world.location.library-place"
+		adjLocID = "acme.semmachina.keep.world.location.courtyard-place"
+	)
+	scenes, graphReader := fixture()
+	scenes.view.LocationID = locID
+	scenes.view.Scene = sceneEntity(sceneID,
+		fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindScene)),
+		fact(vocabulary.WorldEntityName, "Bellweather Library"),
+		fact(vocabulary.SceneLocationCurrent, locID),
+	)
+	scenes.view.Location = sceneEntity(locID,
+		fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindLocation)),
+		fact(vocabulary.WorldEntityName, "Library Place"),
+		fact(vocabulary.LocationRelationConnectsTo, adjLocID),
+		fact(vocabulary.GeoLocationLatitude, 41.8819),
+	)
+	scenes.view.Neighbours = append(scenes.view.Neighbours, sceneEntity(adjLocID,
+		fact(vocabulary.WorldEntityKind, string(vocabulary.EntityKindLocation)),
+		fact(vocabulary.WorldEntityName, "Courtyard Place"),
+	))
+	projection := mustProject(t, scenes, graphReader, narratorAudience())
+	if projection.LocationID != locID {
+		t.Fatalf("projection.LocationID = %q, want %q", projection.LocationID, locID)
+	}
+	if _, ok := projection.Entity(locID); !ok {
+		t.Fatalf("scene location %s missing from projection", locID)
+	}
+	if _, ok := projection.Entity(adjLocID); !ok {
+		t.Fatalf("connected location %s missing from projection", adjLocID)
+	}
+	body := string(mustBytes(t, projection))
+	if strings.Contains(body, string(vocabulary.GeoLocationLatitude)) {
+		t.Fatalf("public projection unexpectedly included raw geo coordinates: %s", body)
+	}
+	assertNoDanglingReferences(t, projection)
+}
+
 func mustProjector(
 	t *testing.T, scenes *fakeScenes, graphReader *fakeProjectionGraph,
 ) *epistemic.Projector {

@@ -74,6 +74,7 @@ type TurnArtifactReader interface {
 	GetNarration(ctx context.Context, ref content.Ref) (*content.Narration, error)
 	GetAccusationRecord(ctx context.Context, ref content.Ref) (*content.AccusationRecord, error)
 	GetCaseProgressRecord(ctx context.Context, ref content.Ref) (*content.CaseProgressRecord, error)
+	GetTurnProjectionBytes(ctx context.Context, turnID string) ([]byte, error)
 }
 
 // WorldProjector projects source-turn world context (via accusation.NarrationRouter
@@ -331,21 +332,9 @@ func (i *Intake) HandleManifest(ctx context.Context, manifest *payload.TurnManif
 		return fmt.Errorf("check chronicle entity %s: %w", chronicleID, err)
 	}
 
-	sceneState, err := i.graph.GetEntity(ctx, manifest.SceneID)
+	view, locationID, actorIDs, err := i.resolveSourceTurnContext(ctx, manifest, turnEntityID, facts)
 	if err != nil {
-		return fmt.Errorf("read source scene %s for chronicle: %w", manifest.SceneID, err)
-	}
-	locationID, err := requiredStringTriple(sceneState, vocabulary.SceneLocationCurrent)
-	if err != nil {
-		return fmt.Errorf("resolve chronicle location for scene %s: %w", manifest.SceneID, err)
-	}
-	view, err := i.projector.Project(ctx, epistemic.NarratorAudience(manifest.TurnID, turnEntityID))
-	if err != nil {
-		return fmt.Errorf("project source-turn world view for chronicle %s: %w", manifest.TurnID, err)
-	}
-	actorIDs, err := chronicleActorsFromView(view)
-	if err != nil {
-		return fmt.Errorf("resolve chronicle source actors for turn %s: %w", manifest.TurnID, err)
+		return err
 	}
 
 	taskReq, err := i.builder.Chronicle(ctx, view, manifest)
@@ -581,6 +570,111 @@ func turnEntityIDFromScene(sceneID, turnID string) (string, error) {
 		parsed.Org, parsed.Platform, parsed.System,
 		vocabulary.DomainEngine, ledger.TurnTypeSegment, turnID,
 	)
+}
+
+func (i *Intake) resolveSourceTurnContext(
+	ctx context.Context,
+	manifest *payload.TurnManifest,
+	turnEntityID string,
+	facts world.SalienceTurnFacts,
+) (*epistemic.Projection, string, []string, error) {
+	rawFrozen, err := i.artifacts.GetTurnProjectionBytes(ctx, manifest.TurnID)
+	switch {
+	case err == nil:
+		frozen, decodeErr := epistemic.UnmarshalTurnProjection(manifest.TurnID, rawFrozen)
+		if decodeErr != nil {
+			return nil, "", nil, fmt.Errorf("%w: frozen turn projection for %s: %v",
+				content.ErrArtifactCorrupt, manifest.TurnID, decodeErr)
+		}
+		if verifyErr := verifyFrozenTurnProjection(frozen, manifest, turnEntityID, facts); verifyErr != nil {
+			return nil, "", nil, verifyErr
+		}
+		locationID, locErr := locationFromProjection(frozen)
+		if locErr != nil {
+			return nil, "", nil, fmt.Errorf("resolve source-turn location for turn %s: %w", manifest.TurnID, locErr)
+		}
+		actorIDs, actErr := chronicleActorsFromView(frozen)
+		if actErr != nil {
+			return nil, "", nil, fmt.Errorf("resolve source-turn actors for turn %s: %w", manifest.TurnID, actErr)
+		}
+		return frozen, locationID, actorIDs, nil
+	case errors.Is(err, content.ErrArtifactNotFound):
+	default:
+		return nil, "", nil, fmt.Errorf("read frozen turn projection for %s: %w", manifest.TurnID, err)
+	}
+
+	view, err := i.projector.Project(ctx, epistemic.NarratorAudience(manifest.TurnID, turnEntityID))
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("project source-turn world view for chronicle %s: %w", manifest.TurnID, err)
+	}
+	locationID, locErr := locationFromProjection(view)
+	if locErr != nil {
+		sceneState, sceneErr := i.graph.GetEntity(ctx, manifest.SceneID)
+		if sceneErr != nil {
+			return nil, "", nil, fmt.Errorf("read source scene %s for chronicle: %w", manifest.SceneID, sceneErr)
+		}
+		locationID, locErr = requiredStringTriple(sceneState, vocabulary.SceneLocationCurrent)
+		if locErr != nil {
+			return nil, "", nil, fmt.Errorf("resolve chronicle location for scene %s: %w", manifest.SceneID, locErr)
+		}
+	}
+	actorIDs, err := chronicleActorsFromView(view)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("resolve chronicle source actors for turn %s: %w", manifest.TurnID, err)
+	}
+	return view, locationID, actorIDs, nil
+}
+
+func verifyFrozenTurnProjection(
+	frozen *epistemic.Projection,
+	manifest *payload.TurnManifest,
+	turnEntityID string,
+	facts world.SalienceTurnFacts,
+) error {
+	if frozen == nil {
+		return errors.New("frozen turn projection is nil")
+	}
+	if frozen.TurnID != manifest.TurnID || frozen.TurnEntityID != turnEntityID ||
+		frozen.SceneID != manifest.SceneID || frozen.Actor.PlayerID != manifest.PlayerID {
+		return fmt.Errorf("frozen turn projection identity (%s/%s/%s) disagrees with manifest (%s/%s/%s)",
+			frozen.TurnID, frozen.SceneID, frozen.Actor.PlayerID,
+			manifest.TurnID, manifest.SceneID, manifest.PlayerID)
+	}
+	solvedOnTurn := facts.Accusation != nil &&
+		facts.Accusation.Status == content.AccusationResultRecorded &&
+		facts.Accusation.Result != nil &&
+		facts.Accusation.Result.Outcome == payload.AccusationCorrect
+	if !solvedOnTurn && (frozen.Purpose == epistemic.PurposeDenouement || frozen.HasSolution) {
+		return fmt.Errorf("frozen turn projection for non-solving turn %s carries unauthorized denouement disclosure",
+			manifest.TurnID)
+	}
+	if solvedOnTurn && (frozen.Purpose != epistemic.PurposeDenouement || !frozen.HasSolution) {
+		return fmt.Errorf("frozen turn projection for solving turn %s lacks authorized denouement disclosure",
+			manifest.TurnID)
+	}
+	return nil
+}
+
+func locationFromProjection(view *epistemic.Projection) (string, error) {
+	if view == nil {
+		return "", errors.New("world projection is nil")
+	}
+	if view.LocationID != "" {
+		if err := types.ValidateEntityID(view.LocationID); err != nil {
+			return "", fmt.Errorf("projection location_id %q: %w", view.LocationID, err)
+		}
+		return view.LocationID, nil
+	}
+	locs := view.Scene.Objects(vocabulary.SceneLocationCurrent)
+	if len(locs) == 1 {
+		if locStr, ok := locs[0].(string); ok && locStr != "" {
+			if err := types.ValidateEntityID(locStr); err != nil {
+				return "", fmt.Errorf("projection scene.location.current %q: %w", locStr, err)
+			}
+			return locStr, nil
+		}
+	}
+	return "", errors.New("projection carries no source-turn location_id")
 }
 
 func chronicleActorsFromView(view *epistemic.Projection) ([]string, error) {

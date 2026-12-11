@@ -215,6 +215,12 @@ func Companion() Spec {
 	}
 }
 
+// ChroniclerTaskID returns the single stable background task identity for one
+// turn's chronicler execution.
+func ChroniclerTaskID(turnID string) string {
+	return fmt.Sprintf("%s-%s", RoleChronicler, turnID)
+}
+
 // Chronicler returns the background chronicler persona's spec.
 func Chronicler() Spec {
 	return Spec{
@@ -394,6 +400,10 @@ func (s Spec) Task(request TaskRequest) (payload.TaskMessage, error) {
 	if request.ResumeAttempt < 0 {
 		return payload.TaskMessage{}, fmt.Errorf(
 			"persona %q was spawned with negative resume attempt %d", s.Role, request.ResumeAttempt)
+	}
+	if s.Role == RoleChronicler && request.ResumeAttempt != 0 {
+		return payload.TaskMessage{}, fmt.Errorf(
+			"persona %q uses stable task identity and cannot carry resume attempt %d", s.Role, request.ResumeAttempt)
 	}
 	if request.Prompt == "" {
 		return payload.TaskMessage{}, fmt.Errorf(

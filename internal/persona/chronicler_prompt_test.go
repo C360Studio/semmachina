@@ -260,3 +260,149 @@ func TestBuilderChronicle_AudienceSafeArtifactsNoRollAndNarrationRouterIsolation
 		t.Fatalf("solving Turn B missing authorized denouement solution (purpose=%s):\n%s", projB.Purpose, reqB.Prompt)
 	}
 }
+
+// spec: chronicler / ObjectStore-first vignette, source-turn accusation routing, and audience-safe fields
+// spec: epistemic-projection / One audience selector controls persona context
+func TestBuilderChronicleAndNarrate_EnforceEffectAudienceAuthorizationAcrossAllIntentTypes(t *testing.T) {
+	const (
+		authLocID       = "c360.local.world1.world.location.gatehouse-authorized"
+		offViewLocID    = "c360.local.world1.world.location.secret-vault-canary"
+		offViewTargetID = "c360.local.world1.world.character.offview-culprit-canary"
+		offViewObjectID = "c360.local.world1.world.item.offview-murder-wire-canary"
+		offViewCompID   = "c360.local.world1.world.character.offview-companion-canary"
+	)
+
+	f := newPromptFixture(t,
+		fact(vocabulary.TurnEffectsBatch, payload.BatchIDForTurn(testTurnID)),
+	)
+	f.view.Purpose = epistemic.PurposeNarrator
+	f.view.LocationID = authLocID
+	f.view.Neighbours = append(f.view.Neighbours, entityWith(authLocID,
+		triple(authLocID, vocabulary.WorldEntityKind, string(vocabulary.EntityKindLocation)),
+		triple(authLocID, vocabulary.WorldEntityName, "Authorized Gatehouse Place"),
+	))
+
+	stamina := 3
+	intents := []payload.EffectIntent{
+		// Authorized controls across all 5 closed EffectTypes:
+		{Type: vocabulary.EffectSetAttribute, Target: testCharacterID, Attribute: vocabulary.AttributeStamina, Value: &stamina},
+		{Type: vocabulary.EffectSetStatus, Target: testSentryID, Status: vocabulary.StatusWounded},
+		{Type: vocabulary.EffectMoveEntity, Target: testCharacterID, Location: authLocID},
+		{Type: vocabulary.EffectAddRelationship, Target: testCharacterID, Relation: vocabulary.RelationAlliedWith, Object: testSentryID},
+		{Type: vocabulary.EffectRemoveRelationship, Target: testCharacterID, Relation: vocabulary.RelationCarries, Object: testCrowbarID},
+		// Off-view destination on visible actor (exact reviewer overlay probe):
+		{Type: vocabulary.EffectMoveEntity, Target: testSentryID, Location: offViewLocID},
+		// Off-view target across status, attribute, move, and relationship intents:
+		{Type: vocabulary.EffectSetStatus, Target: offViewTargetID, Status: vocabulary.StatusDead},
+		{Type: vocabulary.EffectSetAttribute, Target: offViewTargetID, Attribute: vocabulary.AttributeHealth, Value: &stamina},
+		{Type: vocabulary.EffectMoveEntity, Target: offViewTargetID, Location: authLocID},
+		{Type: vocabulary.EffectAddRelationship, Target: offViewTargetID, Relation: vocabulary.RelationKnows, Object: testCharacterID},
+		// Off-view relationship object on visible actor (add + remove):
+		{Type: vocabulary.EffectAddRelationship, Target: testCharacterID, Relation: vocabulary.RelationCarries, Object: offViewObjectID},
+		{Type: vocabulary.EffectRemoveRelationship, Target: testSentryID, Relation: vocabulary.RelationKnows, Object: offViewObjectID},
+	}
+
+	verdict := &payload.Verdict{
+		TurnID: testTurnID, ActionID: testActionID, SceneID: testSceneID,
+		Scalars: payload.VerdictScalars{
+			Plausibility: vocabulary.PlausibilityCertain,
+			Risk:         vocabulary.RiskNone,
+			Consequence:  vocabulary.ConsequenceNone,
+			RequiresRoll: false,
+		},
+		Bands:     payload.EffectBands{vocabulary.BandAuto: intents},
+		Rationale: "Testing effect audience filtering.",
+	}
+	verdictRef := f.storeVerdict(t, verdict)
+	effectsRef := refFor(t, vocabulary.TurnEffectsRef)
+	narrationRef := refFor(t, vocabulary.TurnNarrationRef)
+	f.artifacts.effects[effectsRef.Key] = &payload.EffectBatch{
+		BatchID: payload.BatchIDForTurn(testTurnID),
+		TurnID:  testTurnID,
+		Band:    vocabulary.BandAuto,
+		Intents: intents,
+	}
+	f.artifacts.narrations[narrationRef.Key] = &content.Narration{
+		TurnID:   testTurnID,
+		Band:     vocabulary.BandAuto,
+		Prose:    "The scuffle settles.",
+		Salience: vocabulary.SalienceModerate,
+	}
+	manifest := &payload.TurnManifest{
+		TurnID:         testTurnID,
+		ActionID:       testActionID,
+		CampaignID:     "c360.semmachina.world1.engine.campaign.main",
+		SceneID:        testSceneID,
+		PlayerID:       testPlayerID,
+		Phase:          vocabulary.PhaseComplete,
+		ActionRef:      refFor(t, vocabulary.TurnActionRef).String(),
+		VerdictRef:     verdictRef.String(),
+		EffectBatchRef: effectsRef.String(),
+		NarrationRef:   narrationRef.String(),
+		RecordedAt:     testTime,
+	}
+
+	chronReq, err := f.builder.Chronicle(t.Context(), f.view, manifest)
+	if err != nil {
+		t.Fatalf("Builder.Chronicle: %v", err)
+	}
+	narrReq, err := f.builder.Narrate(t.Context(), f.view)
+	if err != nil {
+		t.Fatalf("Builder.Narrate: %v", err)
+	}
+
+	wantAuthorizedLines := []string{
+		"- " + testCharacterID + ": stamina is now 3",
+		"- " + testSentryID + ": is now wounded",
+		"- " + testCharacterID + ": is now at " + authLocID,
+		"- " + testCharacterID + ": now allied-with " + testSentryID,
+		"- " + testCharacterID + ": no longer carries " + testCrowbarID,
+		"- " + testSentryID + ": moved",
+	}
+	forbiddenOffViewIDs := []string{
+		offViewLocID,
+		offViewTargetID,
+		offViewObjectID,
+	}
+	for surface, prompt := range map[string]string{
+		"Builder.Chronicle": chronReq.Prompt,
+		"Builder.Narrate":   narrReq.Prompt,
+	} {
+		for _, wantLine := range wantAuthorizedLines {
+			if !strings.Contains(prompt, wantLine) {
+				t.Fatalf("%s omitted authorized intent line %q:\n%s", surface, wantLine, prompt)
+			}
+		}
+		for _, forbidden := range forbiddenOffViewIDs {
+			if strings.Contains(prompt, forbidden) {
+				t.Fatalf("%s leaked off-view entity %q:\n%s", surface, forbidden, prompt)
+			}
+		}
+	}
+
+	// Sibling narrationContext check: off-view CompanionDecision.CompanionID must fail closed.
+	compDecisionRef := refFor(t, vocabulary.TurnCompanionDecisionRef)
+	compStageRef := refFor(t, vocabulary.TurnCompanionStageRef)
+	dec := &payload.CompanionDecision{
+		TurnID: testTurnID, ContextRef: testSceneID, PlayerID: testPlayerID,
+		CompanionID: offViewCompID, Kind: payload.CompanionDecisionHint,
+		HintLevel: vocabulary.HintLevelNudge,
+	}
+	dec.DecisionID = payload.CompanionDecisionID(dec.TurnID, dec.ContextRef, dec.PlayerID, dec.CompanionID)
+	f.artifacts.companionDecisions[compDecisionRef.Key] = dec
+	f.artifacts.companionStages[compStageRef.Key] = &payload.CompanionStageRecord{
+		TurnID: testTurnID, PlayerID: testPlayerID, CompanionID: offViewCompID,
+		BondID: "c360.local.world1.companion.companion-bond.offview",
+		Status: payload.CompanionStageDecision, TriggerKind: vocabulary.CompanionTriggerPlayerHint,
+		TriggerSource: vocabulary.CompanionTriggerSourceCaseDecision, DecisionRef: compDecisionRef.String(),
+	}
+	f.view.Turn.Facts = append(f.view.Turn.Facts, epistemic.Fact{
+		Predicate: vocabulary.TurnCompanionDecisionRef, Object: compDecisionRef.String(),
+	})
+	if _, err := f.builder.Chronicle(t.Context(), f.view, manifest); err == nil {
+		t.Fatal("Builder.Chronicle accepted off-view CompanionDecision.CompanionID")
+	}
+	if _, err := f.builder.Narrate(t.Context(), f.view); err == nil {
+		t.Fatal("Builder.Narrate accepted off-view CompanionDecision.CompanionID")
+	}
+}

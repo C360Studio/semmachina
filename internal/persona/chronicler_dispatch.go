@@ -85,6 +85,13 @@ func (r *Runner) executeChroniclerTask(
 	if err != nil {
 		return err
 	}
+	startIter := 1
+	currentRev := rev
+	var (
+		lastErr        string
+		replayMessages []modelwire.Message
+	)
+
 	if hasDurable {
 		switch rec.State {
 		case DispatchStateCompleted:
@@ -97,43 +104,19 @@ func (r *Runner) executeChroniclerTask(
 			}
 			return r.recoverAbandonedChroniclerReservation(ctx, task, loopID, spendSubject, rec, rev)
 		case DispatchStateResponded:
-			// Handled below after initializing messages so multi-iteration
-			// correction rounds have full prompt history if iteration 1 was correctable.
+			done, nextIter, errMsg, resumeErr := r.resumeChroniclerResponded(
+				ctx, task, loopID, digestHex, spendSubject, rec, currentRev, allowedTools, &replayMessages,
+			)
+			if resumeErr != nil || done {
+				return resumeErr
+			}
+			if errMsg != "" {
+				lastErr = errMsg
+			}
+			startIter = nextIter
 		default:
 			return fmt.Errorf("unknown chronicler dispatch state %q for task %q", rec.State, task.TaskID)
 		}
-	}
-
-	resolved, chatClient, messages, ready, err := r.initProvider(ctx, task, loopID, budget, nil)
-	if err != nil {
-		return err
-	}
-	if !ready {
-		if err := r.completeChroniclerDispatch(ctx, task, loopID, digestHex, 1, rev, hasDurable); err != nil {
-			return err
-		}
-		r.clearBufferedTurn(task.TaskID)
-		return nil
-	}
-	if wireClient, ok := chatClient.(*modelwire.Client); ok {
-		chatClient = wireClient.SingleAttemptNoRedirect()
-	}
-
-	startIter := 1
-	currentRev := rev
-	var lastErr string
-
-	if hasDurable && rec.State == DispatchStateResponded {
-		done, nextIter, errMsg, resumeErr := r.resumeChroniclerResponded(
-			ctx, task, loopID, digestHex, spendSubject, rec, currentRev, allowedTools, &messages,
-		)
-		if resumeErr != nil || done {
-			return resumeErr
-		}
-		if errMsg != "" {
-			lastErr = errMsg
-		}
-		startIter = nextIter
 	}
 
 	callTimeout := perCallTimeout
@@ -141,20 +124,40 @@ func (r *Runner) executeChroniclerTask(
 		callTimeout = ChroniclerTimeout
 	}
 
-	for iteration := startIter; iteration <= budget; iteration++ {
-		done, nextRev, errMsg, iterErr := r.runChroniclerIteration(
-			ctx, chatClient, resolved.Model, task, loopID, digestHex, spendSubject,
-			iteration, callTimeout, currentRev, &hasDurable, wireTools, allowedTools, toolChoice, &messages,
-		)
-		if iterErr != nil {
-			return iterErr
+	if startIter <= budget {
+		resolved, chatClient, messages, ready, initErr := r.initProvider(ctx, task, loopID, budget, nil)
+		if initErr != nil {
+			return initErr
 		}
-		currentRev = nextRev
-		if done {
+		if !ready {
+			if err := r.completeChroniclerDispatch(ctx, task, loopID, digestHex, startIter, currentRev, hasDurable); err != nil {
+				return err
+			}
+			r.clearBufferedTurn(task.TaskID)
 			return nil
 		}
-		if errMsg != "" {
-			lastErr = errMsg
+		if wireClient, ok := chatClient.(*modelwire.Client); ok {
+			chatClient = wireClient.SingleAttemptNoRedirect()
+		}
+		if len(replayMessages) > 0 {
+			messages = append(messages, replayMessages...)
+		}
+
+		for iteration := startIter; iteration <= budget; iteration++ {
+			done, nextRev, errMsg, iterErr := r.runChroniclerIteration(
+				ctx, chatClient, resolved.Model, task, loopID, digestHex, spendSubject,
+				iteration, callTimeout, currentRev, &hasDurable, wireTools, allowedTools, toolChoice, &messages,
+			)
+			if iterErr != nil {
+				return iterErr
+			}
+			currentRev = nextRev
+			if done {
+				return nil
+			}
+			if errMsg != "" {
+				lastErr = errMsg
+			}
 		}
 	}
 

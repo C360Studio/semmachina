@@ -478,3 +478,225 @@ func TestRunner_ChroniclerYieldsToInFlightInteractiveTurn(t *testing.T) {
 		t.Fatalf("execution order = %v, want %v", finalOrder, wantOrder)
 	}
 }
+
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
+func TestRunner_ChroniclerRespondedReplaySucceedsWithFailingClientFactory(t *testing.T) {
+	dispatch := NewMemoryDispatchStore()
+	task := makeChroniclerTask(t, "act-crash-replay")
+	digest, err := taskMessageDigest(&task)
+	if err != nil {
+		t.Fatalf("taskMessageDigest: %v", err)
+	}
+	spendEvent := &payload.ModelCallEvent{
+		LoopID:       task.TaskID,
+		TaskID:       task.TaskID,
+		TurnID:       stringMeta(task.Metadata, MetadataKeyTurnID),
+		TurnEntityID: stringMeta(task.Metadata, MetadataKeyTurnEntityID),
+		Role:         task.Role,
+		Capability:   task.Model,
+		Model:        "mock-large",
+		Iteration:    1,
+		Attempt:      1,
+		Status:       "ok",
+		RecordedAt:   time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC),
+	}
+	spendBytes, err := json.Marshal(message.NewBaseMessage(spendEvent.Schema(), spendEvent, RunnerSource))
+	if err != nil {
+		t.Fatalf("marshal spend event: %v", err)
+	}
+
+	// Seed a durably persisted DispatchStateResponded record simulating a crash
+	// right after the paid model response landed in PERSONA_DISPATCH and before
+	// spend flush or submit_chronicle execution ran.
+	if _, err := dispatch.Create(t.Context(), task.TaskID, DispatchRecord{
+		TaskID:     task.TaskID,
+		LoopID:     task.TaskID,
+		Role:       task.Role,
+		TaskDigest: encodeDigest(digest),
+		OwnerID:    "crashed-instance",
+		State:      DispatchStateResponded,
+		Iteration:  1,
+		Spends: []pendingSpend{{
+			MsgID: newSpendMsgID(task.TaskID, 1, 1),
+			Data:  spendBytes,
+		}},
+		Resp: &modelwire.ChatCompletionResponse{
+			ID:    "resp-paid",
+			Model: "mock-large",
+			Choices: []modelwire.Choice{{
+				FinishReason: "tool_calls",
+				Message: &modelwire.Message{
+					Role: "assistant",
+					ToolCalls: []modelwire.ToolCall{{
+						ID:   "call-paid",
+						Type: "function",
+						Function: modelwire.Function{
+							Name:      ChroniclerToolName,
+							Arguments: `{"title":"Paid Vignette","summary":"Saved summary.","prose":"Saved prose."}`,
+						},
+					}},
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("seed DispatchStateResponded: %v", err)
+	}
+
+	var clientCreations atomic.Int32
+	exec := &scriptedChroniclerTool{def: Chronicler().Tool}
+	runner, pub := buildChroniclerTestRunner(t, nil, dispatch, exec)
+	runner.newClient = func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error) {
+		clientCreations.Add(1)
+		return nil, errors.New("provider client factory offline during crash recovery")
+	}
+
+	rawTask, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "chronicler-intake"))
+	if err != nil {
+		t.Fatalf("marshal TaskMessage envelope: %v", err)
+	}
+	if err := runner.HandleTask(t.Context(), rawTask); err != nil {
+		t.Fatalf("HandleTask replay failed when client factory was unavailable: %v", err)
+	}
+
+	if got := clientCreations.Load(); got != 0 {
+		t.Fatalf("client creations during DispatchStateResponded replay = %d, want 0", got)
+	}
+	if got := exec.calls.Load(); got != 1 {
+		t.Fatalf("submit_chronicle tool executions = %d, want 1", got)
+	}
+	if got := pub.countPrefix("agent.spend.chronicler"); got != 1 {
+		t.Fatalf("flushed agent.spend.chronicler events = %d, want 1", got)
+	}
+	if got := pub.countPrefix(LoopFailedSubjectPrefix); got != 0 {
+		t.Fatalf("unexpected loop failed events = %d, want 0", got)
+	}
+	rec, _, err := dispatch.Get(t.Context(), task.TaskID)
+	if err != nil || rec.State != DispatchStateCompleted {
+		t.Fatalf("dispatch state after replay = (%+v, %v), want completed", rec, err)
+	}
+}
+
+// spec: chronicler / CAMPAIGN_LEDGER intake, PERSONA_DISPATCH duplicate suppression, and background execution
+func TestRunner_HandleTaskRefusesMalformedChroniclerTasksBeforeReservationOrBilling(t *testing.T) {
+	malformedCases := map[string]func(*payload.TaskMessage){
+		"missing ledger_sequence": func(tm *payload.TaskMessage) {
+			delete(tm.Metadata, MetadataKeyLedgerSequence)
+		},
+		"missing location_id": func(tm *payload.TaskMessage) {
+			delete(tm.Metadata, MetadataKeyLocationID)
+		},
+		"mismatched chronicler task_id": func(tm *payload.TaskMessage) {
+			tm.TaskID = "chronicler-foreign-turn"
+		},
+		"resumed task_id suffix on chronicler": func(tm *payload.TaskMessage) {
+			tm.TaskID = "chronicler/" + stringMeta(tm.Metadata, MetadataKeyTurnID) + "/resume/1"
+		},
+		"wrongly typed actor_ids slice": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyActorIDs] = []any{"c360.local.w1.world.character.rook"}
+		},
+		"nil actor_ids": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyActorIDs] = nil
+		},
+		"empty entry in actor_ids": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyActorIDs] = "c360.local.w1.world.character.rook,"
+		},
+		"wrongly typed numeric roll_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyRollRef] = 42
+		},
+		"explicit empty roll_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyRollRef] = ""
+		},
+		"wrongly typed bool effects_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyEffectsRef] = true
+		},
+		"nil effects_ref": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyEffectsRef] = nil
+		},
+		"forbidden cross-role outcome band": func(tm *payload.TaskMessage) {
+			tm.Metadata[MetadataKeyBand] = "full"
+		},
+	}
+
+	for name, mutate := range malformedCases {
+		t.Run(name, func(t *testing.T) {
+			dispatch := NewMemoryDispatchStore()
+			var clientCreations atomic.Int32
+			chat := &scriptedChroniclerChat{}
+			exec := &scriptedChroniclerTool{def: Chronicler().Tool}
+			runner, pub := buildChroniclerTestRunner(t, chat, dispatch, exec)
+			runner.newClient = func(*model.ResolvedEndpoint, *model.EndpointConfig) (ChatClient, error) {
+				clientCreations.Add(1)
+				return chat, nil
+			}
+
+			task := makeChroniclerTask(t, "act-bad-meta")
+			mutate(&task)
+			rawTask, err := json.Marshal(message.NewBaseMessage(task.Schema(), &task, "chronicler-intake"))
+			if err != nil {
+				t.Fatalf("marshal TaskMessage envelope: %v", err)
+			}
+
+			handleErr := runner.HandleTask(t.Context(), rawTask)
+			var permErr *natsclient.PermanentDeliveryError
+			if !errors.As(handleErr, &permErr) {
+				t.Fatalf("HandleTask(%s) err = %v, want PermanentDeliveryError", name, handleErr)
+			}
+			if got := clientCreations.Load(); got != 0 {
+				t.Fatalf("client creations for malformed task (%s) = %d, want 0", name, got)
+			}
+			if got := chat.calls.Load(); got != 0 {
+				t.Fatalf("model calls for malformed task (%s) = %d, want 0", name, got)
+			}
+			if got := exec.calls.Load(); got != 0 {
+				t.Fatalf("tool executions for malformed task (%s) = %d, want 0", name, got)
+			}
+			if len(pub.messages) != 0 {
+				t.Fatalf("published %d message(s) for malformed task (%s), want 0", len(pub.messages), name)
+			}
+			if _, _, getErr := dispatch.Get(t.Context(), task.TaskID); !errors.Is(getErr, ErrDispatchNotFound) {
+				t.Fatalf("malformed task (%s) reserved PERSONA_DISPATCH key %q (err=%v)", name, task.TaskID, getErr)
+			}
+		})
+	}
+
+	// Positive control: genuinely absent optional keys (actor_ids, roll_ref, effects_ref)
+	// remain valid and execute normally.
+	dispatch := NewMemoryDispatchStore()
+	chat := &scriptedChroniclerChat{
+		handler: func(_ int, _ modelwire.ChatCompletionRequest) (*modelwire.ChatCompletionResponse, error) {
+			return &modelwire.ChatCompletionResponse{
+				ID: "resp-absent-opt", Model: "mock-large",
+				Choices: []modelwire.Choice{{
+					FinishReason: "tool_calls",
+					Message: &modelwire.Message{
+						Role: "assistant",
+						ToolCalls: []modelwire.ToolCall{{
+							ID: "c-opt", Type: "function",
+							Function: modelwire.Function{
+								Name:      ChroniclerToolName,
+								Arguments: `{"title":"No Roll","summary":"Clean.","prose":"Prose."}`,
+							},
+						}},
+					},
+				}},
+			}, nil
+		},
+	}
+	exec := &scriptedChroniclerTool{def: Chronicler().Tool}
+	runner, pub := buildChroniclerTestRunner(t, chat, dispatch, exec)
+	validTask := makeChroniclerTask(t, "act-absent-opt")
+	delete(validTask.Metadata, MetadataKeyActorIDs)
+	delete(validTask.Metadata, MetadataKeyRollRef)
+	delete(validTask.Metadata, MetadataKeyEffectsRef)
+	rawValid, err := json.Marshal(message.NewBaseMessage(validTask.Schema(), &validTask, "chronicler-intake"))
+	if err != nil {
+		t.Fatalf("marshal valid TaskMessage: %v", err)
+	}
+	if err := runner.HandleTask(t.Context(), rawValid); err != nil {
+		t.Fatalf("HandleTask with absent optional keys failed: %v", err)
+	}
+	if exec.calls.Load() != 1 || pub.countPrefix("agent.spend.chronicler") != 1 {
+		t.Fatalf("absent-optional control calls=%d spends=%d, want 1 and 1",
+			exec.calls.Load(), pub.countPrefix("agent.spend.chronicler"))
+	}
+}

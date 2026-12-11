@@ -398,11 +398,19 @@ func (r *Runner) validateTaskBoundary(task *payload.TaskMessage) error {
 				task.Role, task.ToolChoice.FunctionName, spec.Tool.Name)
 		}
 	}
-	return validateTaskIdentity(spec, task.Metadata)
+	return validateTaskIdentity(spec, task.TaskID, task.Metadata)
 }
 
-func validateTaskIdentity(spec Spec, metadata map[string]any) error {
+func validateTaskIdentity(spec Spec, taskID string, metadata map[string]any) error {
 	switch {
+	case spec.Role == RoleChronicler:
+		meta, err := ChroniclerMetadataFrom(metadata)
+		if err != nil {
+			return err
+		}
+		if wantTaskID := ChroniclerTaskID(meta.Identity.TurnID); taskID != wantTaskID {
+			return fmt.Errorf("chronicler task_id %q does not match stable turn identity %q", taskID, wantTaskID)
+		}
 	case spec.NeedsCase:
 		if _, err := CaseIdentityFrom(metadata); err != nil {
 			return err

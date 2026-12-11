@@ -9,6 +9,7 @@ import (
 
 	"github.com/c360studio/semengine/message"
 
+	"github.com/c360studio/semmachina/internal/content"
 	"github.com/c360studio/semmachina/internal/epistemic"
 	"github.com/c360studio/semmachina/internal/payload"
 	"github.com/c360studio/semmachina/internal/persona"
@@ -60,11 +61,18 @@ type TaskPublisher interface {
 	PublishToStreamWithMsgID(ctx context.Context, subject string, data []byte, msgID string) error
 }
 
+// TurnProjectionStore freezes the narrator's resolution-time world projection
+// so delayed chronicler intake sees the source turn's exact room and cast.
+type TurnProjectionStore interface {
+	PutTurnProjectionBytes(ctx context.Context, turnID string, data []byte) error
+}
+
 // The claims above, enforced by the compiler rather than by doc comments.
 var (
-	_ ResumeGuard      = (*persona.Guard)(nil)
-	_ ContextProjector = (*epistemic.Projector)(nil)
-	_ Prompter         = (*persona.Builder)(nil)
+	_ ResumeGuard         = (*persona.Guard)(nil)
+	_ ContextProjector    = (*epistemic.Projector)(nil)
+	_ Prompter            = (*persona.Builder)(nil)
+	_ TurnProjectionStore = (*content.Store)(nil)
 )
 
 // spawnPhases pairs each persona with the phase its stage enters.
@@ -91,11 +99,12 @@ type Spawner struct {
 	tasks     TaskPublisher
 	logger    *slog.Logger
 
-	caseConfigured bool
-	caseScope      epistemic.Scope
-	caseStore      persona.CaseDecisionStore
-	caseWriter     persona.TurnWriter
-	now            func() time.Time
+	caseConfigured  bool
+	caseScope       epistemic.Scope
+	caseStore       persona.CaseDecisionStore
+	caseWriter      persona.TurnWriter
+	projectionStore TurnProjectionStore
+	now             func() time.Time
 }
 
 // SpawnerOption configures a Spawner.
@@ -122,6 +131,14 @@ func WithCaseInterpretation(
 		s.caseScope = scope
 		s.caseStore = store
 		s.caseWriter = writer
+	}
+}
+
+// WithTurnProjectionStore freezes the narrator stage's resolved world
+// projection in ObjectStore before spawning narration.
+func WithTurnProjectionStore(store TurnProjectionStore) SpawnerOption {
+	return func(s *Spawner) {
+		s.projectionStore = store
 	}
 }
 
@@ -242,6 +259,15 @@ func (s *Spawner) Run(ctx context.Context, trigger Trigger) error {
 	projection, err := s.projector.Project(ctx, audience)
 	if err != nil {
 		return fmt.Errorf("project %s context for turn %s: %w", s.spec.Role, trigger.TurnEntityID, err)
+	}
+	if s.spec.Role == persona.RoleNarrator && s.projectionStore != nil {
+		frozenBytes, marshalErr := epistemic.MarshalTurnProjection(trigger.TurnID, projection)
+		if marshalErr != nil {
+			return fmt.Errorf("encode narrator projection for turn %s: %w", trigger.TurnEntityID, marshalErr)
+		}
+		if err := s.projectionStore.PutTurnProjectionBytes(ctx, trigger.TurnID, frozenBytes); err != nil {
+			return fmt.Errorf("freeze narrator projection for turn %s: %w", trigger.TurnEntityID, err)
+		}
 	}
 	request, err := s.request(ctx, projection)
 	if err != nil {

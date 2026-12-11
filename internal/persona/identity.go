@@ -286,6 +286,26 @@ func metadataString(metadata map[string]any, key string) (string, error) {
 	return value, nil
 }
 
+// optionalMetadataString reads an optional string key, distinguishing an absent
+// key from nil, wrong-typed, or empty/whitespace values.
+func optionalMetadataString(metadata map[string]any, key string) (string, bool, error) {
+	raw, present := metadata[key]
+	if !present {
+		return "", false, nil
+	}
+	if raw == nil {
+		return "", true, fmt.Errorf("tool call metadata %q is nil, want a non-empty string or absent key", key)
+	}
+	value, ok := raw.(string)
+	if !ok {
+		return "", true, fmt.Errorf("tool call metadata %q is a %T, want a string", key, raw)
+	}
+	if strings.TrimSpace(value) == "" {
+		return "", true, fmt.Errorf("tool call metadata %q is empty; omit optional key when absent", key)
+	}
+	return value, true, nil
+}
+
 // ChroniclerMetadata carries the runtime-injected provenance and source-edge
 // coordinates for one background chronicler execution.
 type ChroniclerMetadata struct {
@@ -365,7 +385,11 @@ func (m ChroniclerMetadata) StampTo(dst map[string]any) error {
 	slices.Sort(actors)
 	actors = slices.Compact(actors)
 	dst[MetadataKeyLocationID] = m.LocationID
-	dst[MetadataKeyActorIDs] = strings.Join(actors, ",")
+	if len(actors) > 0 {
+		dst[MetadataKeyActorIDs] = strings.Join(actors, ",")
+	} else {
+		delete(dst, MetadataKeyActorIDs)
+	}
 	dst[MetadataKeyLedgerSequence] = strconv.FormatInt(m.LedgerSequence, 10)
 	dst[MetadataKeySalienceLevel] = string(m.SalienceLevel)
 	dst[MetadataKeySalienceMarker] = string(m.SalienceMarker)
@@ -373,15 +397,32 @@ func (m ChroniclerMetadata) StampTo(dst map[string]any) error {
 	dst[MetadataKeyVerdictRef] = m.VerdictRef
 	if m.RollRef != "" {
 		dst[MetadataKeyRollRef] = m.RollRef
+	} else {
+		delete(dst, MetadataKeyRollRef)
 	}
 	if m.EffectsRef != "" {
 		dst[MetadataKeyEffectsRef] = m.EffectsRef
+	} else {
+		delete(dst, MetadataKeyEffectsRef)
 	}
 	return nil
 }
 
 // ChroniclerMetadataFrom extracts and validates chronicler provenance off tool-call metadata.
 func ChroniclerMetadataFrom(metadata map[string]any) (ChroniclerMetadata, error) {
+	for _, forbiddenKey := range []string{
+		MetadataKeyCaseID,
+		MetadataKeyActorID,
+		MetadataKeyContextRef,
+		MetadataKeyPlayerID,
+		MetadataKeyCompanionID,
+		MetadataKeyBondID,
+		MetadataKeyBand,
+	} {
+		if _, present := metadata[forbiddenKey]; present {
+			return ChroniclerMetadata{}, fmt.Errorf("chronicler metadata must not carry %q", forbiddenKey)
+		}
+	}
 	id, err := IdentityFrom(metadata)
 	if err != nil {
 		return ChroniclerMetadata{}, err
@@ -415,17 +456,29 @@ func ChroniclerMetadataFrom(metadata map[string]any) (ChroniclerMetadata, error)
 		return ChroniclerMetadata{}, err
 	}
 	var actors []string
-	if rawActors, ok := metadata[MetadataKeyActorIDs].(string); ok && strings.TrimSpace(rawActors) != "" {
+	rawActors, hasActors, err := optionalMetadataString(metadata, MetadataKeyActorIDs)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	if hasActors {
 		for _, part := range strings.Split(rawActors, ",") {
-			if trimmed := strings.TrimSpace(part); trimmed != "" {
-				actors = append(actors, trimmed)
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				return ChroniclerMetadata{}, fmt.Errorf("tool call metadata %q contains an empty actor entry", MetadataKeyActorIDs)
 			}
+			actors = append(actors, trimmed)
 		}
 		slices.Sort(actors)
 		actors = slices.Compact(actors)
 	}
-	rollRef, _ := metadata[MetadataKeyRollRef].(string)
-	effectsRef, _ := metadata[MetadataKeyEffectsRef].(string)
+	rollRef, _, err := optionalMetadataString(metadata, MetadataKeyRollRef)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
+	effectsRef, _, err := optionalMetadataString(metadata, MetadataKeyEffectsRef)
+	if err != nil {
+		return ChroniclerMetadata{}, err
+	}
 	out := ChroniclerMetadata{
 		Identity:       id,
 		LocationID:     locationID,
