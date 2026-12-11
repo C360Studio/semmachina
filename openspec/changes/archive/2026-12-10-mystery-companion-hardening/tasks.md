@@ -21,5 +21,5 @@
 
 ## 5. Quality Gates & Archive
 
-- [ ] 5.1 Confirm `task verify` and the candidate-revision `task default` run pass (including `smoke:surface:isolation` and all five Docker real-infrastructure Go lanes) and obtain an approving independent cross-provider review record; acceptance: full CI gate green and approving commit-bound review record posted.
-- [ ] 5.2 Archive `openspec/changes/mystery-companion-hardening/` to `openspec/changes/archive/<date>-mystery-companion-hardening/` in one docs-only commit after review approval; acceptance: `task spec:check` passes with every task ticked.
+- [x] 5.1 Confirm `task verify` and the candidate-revision `task default` run pass (including `smoke:surface:isolation` and all five Docker real-infrastructure Go lanes) and obtain an approving independent cross-provider review record; acceptance: full CI gate green and approving commit-bound review record posted.
+- [x] 5.2 Archive `openspec/changes/mystery-companion-hardening/` to `openspec/changes/archive/<date>-mystery-companion-hardening/` in one docs-only commit after review approval; acceptance: `task spec:check` passes with every task ticked.
